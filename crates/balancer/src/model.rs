@@ -116,6 +116,9 @@ pub struct UnitSpec {
     pub labels: BTreeMap<String, LabelValue>,
     #[serde(default)]
     pub groups: BTreeMap<String, String>,
+    /// Admission priority when scarce targets are overloaded (higher value is placed first).
+    #[serde(default)]
+    pub priority: i32,
     #[serde(default)]
     pub assigned: Option<String>,
     #[serde(default)]
@@ -533,6 +536,19 @@ pub enum ConstraintSpec {
         max_total_moves: Option<usize>,
         #[serde(default)]
         max_moves_per_target: Option<usize>,
+    },
+    /// Limits the aggregate resource (or `"units"` count) that units matching `where_unit`
+    /// may consume on targets matching `where_target` (all targets if `where_target` is empty).
+    Quota {
+        #[serde(default)]
+        where_unit: Vec<UnitExpr>,
+        #[serde(default)]
+        where_target: Vec<LabelExpr>,
+        resource: String,
+        #[serde(default)]
+        max_absolute: Option<f64>,
+        #[serde(default)]
+        max_share: Option<f64>,
     },
 }
 

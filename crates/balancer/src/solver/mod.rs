@@ -1,5 +1,6 @@
 pub mod exhaustive;
 pub mod greedy;
+pub mod local_search;
 
 use crate::compiled::{CompileError, CompiledModel};
 use crate::model::Problem;
@@ -9,6 +10,7 @@ use thiserror::Error;
 
 pub use exhaustive::ExhaustiveEngine;
 pub use greedy::GreedyEngine;
+pub use local_search::LocalSearchEngine;
 
 /// Resource limits and determinism controls for a solver run.
 #[derive(Clone, Debug)]
@@ -16,6 +18,9 @@ pub struct Budget {
     pub max_duration: Option<Duration>,
     pub max_evaluations: Option<u64>,
     pub seed: u64,
+    /// When `None`, explanations are collected automatically for small problems
+    /// (`units <= 256 && targets <= 64`) and skipped at large scale to avoid O(N*M) report overhead.
+    pub collect_explanations: Option<bool>,
 }
 
 impl Default for Budget {
@@ -24,6 +29,7 @@ impl Default for Budget {
             max_duration: Some(Duration::from_secs(5)),
             max_evaluations: None,
             seed: 0,
+            collect_explanations: None,
         }
     }
 }
@@ -34,6 +40,16 @@ impl Budget {
             max_duration: Some(Duration::from_millis(ms)),
             ..Self::default()
         }
+    }
+
+    pub fn with_explanations(mut self, enabled: bool) -> Self {
+        self.collect_explanations = Some(enabled);
+        self
+    }
+
+    pub(crate) fn should_explain(&self, model: &CompiledModel) -> bool {
+        self.collect_explanations
+            .unwrap_or_else(|| model.num_units() <= 256 && model.num_targets() <= 64)
     }
 }
 

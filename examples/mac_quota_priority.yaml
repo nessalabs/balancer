@@ -1,0 +1,70 @@
+version: 1
+mode: place_pending
+
+targets:
+  mac-1:
+    capacity: { cpu: 12, ram_gb: 64 }
+    labels: { os: macos }
+  mac-2:
+    capacity: { cpu: 12, ram_gb: 64 }
+    labels: { os: macos }
+  linux-1:
+    capacity: { cpu: 32, ram_gb: 128 }
+    labels: { os: linux }
+
+units:
+  alpha-1:
+    demand: { cpu: 4, ram_gb: 16 }
+    labels: { project: alpha }
+    priority: 100
+    require:
+      - { label: os, op: eq, value: macos }
+  alpha-2:
+    demand: { cpu: 4, ram_gb: 16 }
+    labels: { project: alpha }
+    priority: 100
+    require:
+      - { label: os, op: eq, value: macos }
+  alpha-3:
+    demand: { cpu: 4, ram_gb: 16 }
+    labels: { project: alpha }
+    priority: 100
+    require:
+      - { label: os, op: eq, value: macos }
+  beta-1:
+    demand: { cpu: 4, ram_gb: 16 }
+    labels: { project: beta }
+    priority: 10
+    require:
+      - { label: os, op: eq, value: macos }
+  beta-2:
+    demand: { cpu: 4, ram_gb: 16 }
+    labels: { project: beta }
+    priority: 10
+    require:
+      - { label: os, op: eq, value: macos }
+  beta-3:
+    demand: { cpu: 4, ram_gb: 16 }
+    labels: { project: beta }
+    priority: 10
+    require:
+      - { label: os, op: eq, value: macos }
+
+constraints:
+  - kind: capacity
+    resource: cpu
+    max_utilization: 1.0
+  # Cap project beta to 40% of total macos CPU (9.6 CPU -> max 2 tasks)
+  - kind: quota
+    where_unit:
+      - { field: label.project, op: eq, value: beta }
+    where_target:
+      - { label: os, op: eq, value: macos }
+    resource: cpu
+    max_share: 0.40
+
+goals:
+  - priority: 0
+    kind: balance
+    resource: cpu
+    formula: squares

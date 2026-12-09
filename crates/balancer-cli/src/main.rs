@@ -1,9 +1,12 @@
 use balancer::scenarios::{self, ScenarioKind};
-use balancer::{Budget, CompiledModel, ExhaustiveEngine, GreedyEngine, Problem, Solver};
+use balancer::{
+    Budget, CompiledModel, ExhaustiveEngine, GreedyEngine, LocalSearchEngine, Problem, Solver,
+};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Instant;
 
 #[derive(Parser)]
 #[command(
@@ -19,6 +22,7 @@ struct Cli {
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum EngineArg {
     Greedy,
+    LocalSearch,
     Exhaustive,
 }
 
@@ -95,6 +99,12 @@ enum Commands {
         #[arg(long)]
         explain: bool,
     },
+    /// Benchmark compile and solve throughput across Nessa-scale and 100k-unit fleets.
+    Bench {
+        /// PRNG seed for synthetic benchmark fleets.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+    },
     /// Emit the JSON Schema for Problem specs (useful for agents and editors).
     Schema,
 }
@@ -112,10 +122,12 @@ fn run_solver(
     problem: &Problem,
     engine: EngineArg,
     timeout_ms: u64,
+    explain: bool,
 ) -> Result<balancer::Solution, String> {
-    let budget = Budget::millis(timeout_ms);
+    let budget = Budget::millis(timeout_ms).with_explanations(explain);
     let res = match engine {
         EngineArg::Greedy => GreedyEngine.solve(problem, budget),
+        EngineArg::LocalSearch => LocalSearchEngine.solve(problem, budget),
         EngineArg::Exhaustive => ExhaustiveEngine.solve(problem, budget),
     };
     res.map_err(|e| e.to_string())
@@ -216,7 +228,7 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            match run_solver(&problem, engine, timeout_ms) {
+            match run_solver(&problem, engine, timeout_ms, explain) {
                 Ok(sol) => {
                     if json {
                         println!("{}", serde_json::to_string_pretty(&sol).unwrap());
@@ -268,7 +280,7 @@ fn main() -> ExitCode {
         } => {
             let problem = scenarios::generate(scenario.into(), seed, targets, units);
             if solve {
-                match run_solver(&problem, engine, 5000) {
+                match run_solver(&problem, engine, 5000, explain) {
                     Ok(sol) => {
                         print_human_solution(&sol, explain);
                         ExitCode::SUCCESS
@@ -290,6 +302,49 @@ fn main() -> ExitCode {
                     }
                 }
             }
+        }
+        Commands::Bench { seed } => {
+            println!(
+                "{:<16} {:<14} {:>10} {:>10} {:>10} {:>10} {:>8}",
+                "scale (N x M)", "engine", "compile_ms", "solve_ms", "placed", "evals", "status"
+            );
+            for (n_units, n_targets) in [(500, 64), (10_000, 500), (100_000, 2_000)] {
+                let problem = scenarios::random_fleet(seed, n_targets, n_units);
+                let t0 = Instant::now();
+                let model = match CompiledModel::compile(problem) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        eprintln!("compile error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+                for (name, engine) in [
+                    ("greedy", EngineArg::Greedy),
+                    ("local_search", EngineArg::LocalSearch),
+                ] {
+                    let budget = Budget::millis(3000).with_explanations(false);
+                    let sol = match engine {
+                        EngineArg::Greedy => GreedyEngine.solve_compiled(&model, budget).unwrap(),
+                        EngineArg::LocalSearch => {
+                            LocalSearchEngine.solve_compiled(&model, budget).unwrap()
+                        }
+                        EngineArg::Exhaustive => unreachable!(),
+                    };
+                    println!(
+                        "{:<16} {:<14} {:>10.2} {:>10.2} {:>10} {:>10} {:>8}",
+                        format!("{n_units} x {n_targets}"),
+                        name,
+                        compile_ms,
+                        sol.stats.elapsed_micros as f64 / 1000.0,
+                        sol.assignments.len(),
+                        sol.stats.evaluations,
+                        format!("{:?}", sol.status),
+                    );
+                }
+            }
+            ExitCode::SUCCESS
         }
         Commands::Schema => {
             let schema = Problem::json_schema();

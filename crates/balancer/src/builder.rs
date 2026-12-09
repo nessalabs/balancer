@@ -230,6 +230,24 @@ impl ProblemBuilder {
         })
     }
 
+    /// Caps the share (`0.0..=1.0`) of a target pool's `resource` that units matching `where_unit`
+    /// may consume (e.g., cap project-beta to 40% of `os == macos` CPU).
+    pub fn quota_share(
+        self,
+        where_unit: impl IntoIterator<Item = UnitExpr>,
+        where_target: impl IntoIterator<Item = LabelExpr>,
+        resource: impl Into<String>,
+        max_share: f64,
+    ) -> Self {
+        self.constraint(ConstraintSpec::Quota {
+            where_unit: where_unit.into_iter().collect(),
+            where_target: where_target.into_iter().collect(),
+            resource: resource.into(),
+            max_absolute: None,
+            max_share: Some(max_share),
+        })
+    }
+
     /// Adds a named goal with explicit `.priority(...)` and `.weight(...)`.
     pub fn goal(mut self, goal: GoalSpec) -> Self {
         self.goals.push(goal);
@@ -322,6 +340,12 @@ impl UnitBuilder {
 
     pub fn group(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.spec.groups.insert(key.into(), value.into());
+        self
+    }
+
+    /// Sets admission priority (higher values are placed first when scarce pools are overloaded).
+    pub fn priority(mut self, priority: i32) -> Self {
+        self.spec.priority = priority;
         self
     }
 

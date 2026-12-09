@@ -11,6 +11,10 @@ Describe your placement problem once — in **YAML** (human-readable + JSON Sche
 cargo run -p balancer-cli -- solve examples/os_specialization.yaml --explain
 cargo run -p balancer-cli -- solve examples/task_property_rules.yaml --explain
 cargo run -p balancer-cli -- solve examples/consistent_damped.yaml --explain
+cargo run -p balancer-cli -- solve examples/mac_quota_priority.yaml --explain
+
+# Benchmark compile + solve throughput up to 100,000 units x 2,000 targets
+cargo run --release -p balancer-cli -- bench
 
 # Generate and solve synthetic scenarios
 cargo run -p balancer-cli -- gen os-specialization --solve --explain
@@ -72,7 +76,6 @@ println!("status={:?} assignments={:?}", solution.status, solution.assignments);
 ## Engines
 
 Every engine implements `balancer::Solver`:
-- **`GreedyEngine`**: Sub-millisecond placement with MRV (most-constrained-first) ordering and full candidate-by-candidate explanations.
+- **`GreedyEngine`**: Sub-millisecond placement with Priority-first + MRV ordering, $O(D)$ incremental scoring, and lazy candidate-by-candidate explanations.
+- **`LocalSearchEngine`**: Incremental 1-move and 2-swap local search with Tier `-1` violation repair and best-improvement move selection under `MaxChurn`.
 - **`ExhaustiveEngine`**: Exact branch-and-bound solver for small problems and ground-truth oracle for testing heuristic engines.
-- *(Phase 2)* **`LocalSearchEngine`**: Fast hill-climbing / simulated annealing over single-move and swap neighborhoods.
-- *(Phase 3)* **`MipEngine`**: Optional exact MIP backend (HiGHS).

@@ -77,11 +77,7 @@ fn score_for_assignments(
     assignments: &BTreeMap<String, String>,
     violations: &mut Vec<ConstraintViolation>,
 ) -> TieredScore {
-    let mut state = AssignmentState::new(
-        model.num_units(),
-        model.num_targets(),
-        model.num_resources(),
-    );
+    let mut state = AssignmentState::new(model);
     for (u_name, t_name) in assignments {
         match (model.unit_index.get(u_name), model.target_index.get(t_name)) {
             (Some(&u_idx), Some(&t_idx)) => state.place(model, u_idx, t_idx),
@@ -230,6 +226,19 @@ pub fn verify_independent(
                 kind: "cooldown".to_string(),
                 detail: format!(
                     "cooldown unit '{u_name}' must stay on '{init_t}', found {:?}",
+                    assignments.get(u_name)
+                ),
+            });
+        }
+        if problem.mode == crate::model::SolveMode::PlacePending
+            && let Some(ref init_t) = u_spec.assigned
+            && !drained_targets.contains(init_t.as_str())
+            && assignments.get(u_name) != Some(init_t)
+        {
+            violations.push(ConstraintViolation {
+                kind: "place_pending".to_string(),
+                detail: format!(
+                    "unit '{u_name}' on healthy target '{init_t}' cannot move in place_pending mode, found {:?}",
                     assignments.get(u_name)
                 ),
             });
@@ -573,6 +582,56 @@ pub fn verify_independent(
                             });
                         }
                     }
+                }
+            }
+            ConstraintSpec::Quota {
+                where_unit,
+                where_target,
+                resource,
+                max_absolute,
+                max_share,
+            } => {
+                let mut used = 0.0;
+                for (u_name, t_name) in assignments {
+                    if let (Some(u_spec), Some(t_spec)) =
+                        (problem.units.get(u_name), problem.targets.get(t_name))
+                        && where_unit.iter().all(|e| e.matches(u_name, u_spec))
+                        && where_target.iter().all(|e| e.matches(&t_spec.labels))
+                    {
+                        used += if resource == "units" {
+                            1.0
+                        } else {
+                            u_spec.demand.get(resource).copied().unwrap_or(0.0)
+                        };
+                    }
+                }
+                let mut limit = f64::INFINITY;
+                if let Some(a) = max_absolute {
+                    limit = limit.min(*a);
+                }
+                if let Some(s) = max_share {
+                    let pool_total: f64 = problem
+                        .targets
+                        .iter()
+                        .filter(|(t_name, t_spec)| {
+                            !drained_targets.contains(t_name.as_str())
+                                && where_target.iter().all(|e| e.matches(&t_spec.labels))
+                        })
+                        .map(|(_, t_spec)| {
+                            if resource == "units" {
+                                1.0
+                            } else {
+                                t_spec.capacity.get(resource).copied().unwrap_or(0.0)
+                            }
+                        })
+                        .sum();
+                    limit = limit.min(pool_total * s);
+                }
+                if used > limit + EPSILON {
+                    violations.push(ConstraintViolation {
+                        kind: "quota".to_string(),
+                        detail: format!("quota({resource}) exceeded: {used:.2} > {limit:.2}"),
+                    });
                 }
             }
         }

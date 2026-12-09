@@ -1,10 +1,10 @@
 use crate::model::{
-    values_equal, BalanceFormula, ConstraintSpec, GoalKind, LabelOp, LabelValue, Problem,
-    SolveMode, TargetTier,
+    values_equal, BalanceFormula, ConstraintSpec, GoalKind, LabelExpr, LabelOp, Problem, SolveMode,
+    TargetTier,
 };
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use thiserror::Error;
 
 pub const EPSILON: f64 = 1e-9;
@@ -96,6 +96,17 @@ impl TieredScore {
     }
 }
 
+/// Compare two dense tier-score slices lexicographically (zero allocation).
+#[inline]
+pub fn cmp_dense_lex(a: &[f64], b: &[f64]) -> Ordering {
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        if (x - y).abs() > EPSILON {
+            return x.partial_cmp(&y).unwrap_or(Ordering::Equal);
+        }
+    }
+    Ordering::Equal
+}
+
 #[derive(Clone, Debug)]
 pub enum CompiledConstraint {
     Capacity {
@@ -104,22 +115,20 @@ pub enum CompiledConstraint {
         max_utilization: Option<f64>,
         max_absolute: Option<f64>,
         scope_key: Option<String>,
+        /// Precomputed per-target hard limit when `scope_key.is_none()`.
+        target_limits: Vec<f64>,
     },
     Spread {
         label: String,
-        /// Per-unit cohort bucket (None if unit does not participate in this rule).
         unit_bucket: Vec<Option<String>>,
         max_per_target: Option<usize>,
-        /// Optional location key (scope or target label) and per-target location value.
         location_key: Option<String>,
         target_location: Vec<Option<String>>,
         max_per_scope: Option<usize>,
     },
     Colocate {
         label: String,
-        /// Per-unit cohort bucket (None if unit does not participate in this rule).
         unit_bucket: Vec<Option<String>>,
-        /// Optional location key (scope or target label) and per-target location value.
         location_key: Option<String>,
         target_location: Vec<Option<String>>,
     },
@@ -130,11 +139,21 @@ pub enum CompiledConstraint {
         max_total_moves: Option<usize>,
         max_moves_per_target: Option<usize>,
     },
+    Quota {
+        quota_idx: usize,
+        label: String,
+        unit_mask: Vec<bool>,
+        target_mask: Vec<bool>,
+        /// `None` means unit count (`resource == "units"`).
+        resource_idx: Option<usize>,
+        limit: f64,
+    },
 }
 
 #[derive(Clone, Debug)]
 pub struct CompiledGoal {
     pub priority: u32,
+    pub tier_idx: usize,
     pub weight: f64,
     pub kind: CompiledGoalKind,
 }
@@ -144,15 +163,19 @@ pub enum CompiledGoalKind {
     LastResort {
         target_penalties: Vec<f64>,
     },
+    /// Factored O(N + M) representation (zero N x M allocation).
     ReserveSpecialized {
-        label: String,
-        value: LabelValue,
-        /// penalty[u][t] = penalty if target t has capability and unit u does not require it.
-        unit_target_penalty: Vec<Vec<f64>>,
+        unit_exempt: Vec<bool>,
+        target_has_cap: Vec<bool>,
+        penalty: f64,
     },
-    /// Rendezvous (HRW) consistent hashing rank cost: 0.0 for preferred home target, 1.0 for 2nd, etc.
+    /// Deduplicated Rendezvous (HRW) consistent hashing.
     ConsistentHash {
-        unit_target_rank_cost: Vec<Vec<f64>>,
+        unit_key_id: Vec<usize>,
+        /// Either precomputed `[unique_key][target]` rank (when `unique_keys <= 2048`),
+        /// or on-the-fly normalized hash score when every unit has a unique key.
+        key_ranks: Option<Vec<Vec<u32>>>,
+        unique_keys: Vec<String>,
     },
     Affinity,
     Balance {
@@ -161,13 +184,13 @@ pub enum CompiledGoalKind {
     },
     Pack,
     MinimizeMovement,
-    /// Damping switching cost (`base_penalty + unit.stickiness` per moved unit).
     DampingMoveCost {
         base_penalty: f64,
     },
 }
 
-/// Indexed, validated representation of a [`Problem`] shared by all solver engines.
+/// Indexed, validated, zero-$N\times M$-matrix representation of a [`Problem`] shared by all
+/// solver engines.
 #[derive(Clone, Debug)]
 pub struct CompiledModel {
     pub problem: Problem,
@@ -179,32 +202,33 @@ pub struct CompiledModel {
     pub resource_names: Vec<String>,
     pub resource_index: HashMap<String, usize>,
 
-    /// capacity[t][r]
-    pub target_capacity: Vec<Vec<f64>>,
-    /// demand[u][r]
-    pub unit_demand: Vec<Vec<f64>>,
-    /// initial_assignment[u]
+    /// Flat `[t * num_resources + r]` capacity slab.
+    pub target_capacity: Vec<f64>,
+    /// Flat `[t * num_resources + r]` precomputed `1.0 / (cap * cap)` (0.0 if cap == 0).
+    pub target_cap_inv_sq: Vec<f64>,
+    /// Flat `[u * num_resources + r]` demand slab.
+    pub unit_demand: Vec<f64>,
     pub initial_assignment: Vec<Option<usize>>,
-    /// pinned[u]
     pub pinned: Vec<bool>,
-    /// cooldown[u]
     pub cooldown: Vec<bool>,
-    /// stickiness[u]
     pub stickiness: Vec<f64>,
-    /// drained[t]
+    pub unit_priority: Vec<i32>,
     pub drained: Vec<bool>,
-    /// target_scopes[t] -> scope_key -> scope_value
     pub target_scopes: Vec<BTreeMap<String, String>>,
-    /// unit_groups[u] -> group_key -> group_value
     pub unit_groups: Vec<BTreeMap<String, String>>,
-    /// affinity[u][t]
-    pub unit_affinity: Vec<Vec<f64>>,
-    /// static_rejections[u][t] = reasons target t fails unit u's static rules (Require, Drain)
-    pub static_rejections: Vec<Vec<Vec<String>>>,
-    /// eligible_targets[u] = targets with empty static_rejections[u][t]
-    pub eligible_targets: Vec<Vec<usize>>,
+    /// Sparse per-unit affinity entries `[(target_idx, score)]` (zero N x M matrix).
+    pub unit_affinity_sparse: Vec<Vec<(usize, f64)>>,
+
+    /// Deduplicated static eligibility groups: each signature stores its eligible targets once.
+    pub elig_groups: Vec<Vec<usize>>,
+    pub unit_elig_group: Vec<usize>,
+    /// Effective target predicates per eligibility group (for lazy explanation strings).
+    pub elig_group_requires: Vec<Vec<LabelExpr>>,
 
     pub constraints: Vec<CompiledConstraint>,
+    pub num_quotas: usize,
+    pub has_non_separable_goals: bool,
+    pub tier_priorities: Vec<u32>,
     pub goals: Vec<CompiledGoal>,
     pub damping_min_improvement: f64,
 }
@@ -232,8 +256,7 @@ impl CompiledModel {
             .map(|(i, n)| (n.clone(), i))
             .collect();
 
-        // Collect all resource names across targets, units, constraints, and goals.
-        let mut resource_set = std::collections::BTreeSet::new();
+        let mut resource_set = BTreeSet::new();
         for t in problem.targets.values() {
             for r in t.capacity.keys() {
                 resource_set.insert(r.clone());
@@ -245,8 +268,14 @@ impl CompiledModel {
             }
         }
         for c in &problem.constraints {
-            if let ConstraintSpec::Capacity { resource, .. } = c {
-                resource_set.insert(resource.clone());
+            match c {
+                ConstraintSpec::Capacity { resource, .. } => {
+                    resource_set.insert(resource.clone());
+                }
+                ConstraintSpec::Quota { resource, .. } if resource != "units" => {
+                    resource_set.insert(resource.clone());
+                }
+                _ => {}
             }
         }
         for g in &problem.goals {
@@ -266,7 +295,8 @@ impl CompiledModel {
         let num_units = unit_names.len();
         let num_resources = resource_names.len();
 
-        let mut target_capacity = vec![vec![0.0; num_resources]; num_targets];
+        let mut target_capacity = vec![0.0; num_targets * num_resources];
+        let mut target_cap_inv_sq = vec![0.0; num_targets * num_resources];
         let mut target_scopes = Vec::with_capacity(num_targets);
         for (t_idx, t_name) in target_names.iter().enumerate() {
             let spec = &problem.targets[t_name];
@@ -279,18 +309,23 @@ impl CompiledModel {
                     });
                 }
                 let r_idx = resource_index[r_name];
-                target_capacity[t_idx][r_idx] = cap;
+                let slot = t_idx * num_resources + r_idx;
+                target_capacity[slot] = cap;
+                if cap > 0.0 {
+                    target_cap_inv_sq[slot] = 1.0 / (cap * cap);
+                }
             }
             target_scopes.push(spec.scopes.clone());
         }
 
-        let mut unit_demand = vec![vec![0.0; num_resources]; num_units];
+        let mut unit_demand = vec![0.0; num_units * num_resources];
         let mut initial_assignment = vec![None; num_units];
         let mut pinned = vec![false; num_units];
         let mut cooldown = vec![false; num_units];
         let mut stickiness = vec![0.0; num_units];
+        let mut unit_priority = vec![0; num_units];
         let mut unit_groups = Vec::with_capacity(num_units);
-        let mut unit_affinity = vec![vec![0.0; num_targets]; num_units];
+        let mut unit_affinity_sparse: Vec<Vec<(usize, f64)>> = Vec::with_capacity(num_units);
 
         for (u_idx, u_name) in unit_names.iter().enumerate() {
             let spec = &problem.units[u_name];
@@ -303,7 +338,7 @@ impl CompiledModel {
                     });
                 }
                 let r_idx = resource_index[r_name];
-                unit_demand[u_idx][r_idx] = dem;
+                unit_demand[u_idx * num_resources + r_idx] = dem;
             }
             if let Some(ref assigned_name) = spec.assigned {
                 let Some(&t_idx) = target_index.get(assigned_name) else {
@@ -325,6 +360,7 @@ impl CompiledModel {
             pinned[u_idx] = spec.pinned;
             cooldown[u_idx] = spec.cooldown;
             stickiness[u_idx] = spec.stickiness;
+            unit_priority[u_idx] = spec.priority;
             unit_groups.push(spec.groups.clone());
 
             for expr in &spec.require {
@@ -336,6 +372,7 @@ impl CompiledModel {
                 }
             }
 
+            let mut aff_map: BTreeMap<usize, f64> = BTreeMap::new();
             for pref in &spec.prefer {
                 if !pref.score.is_finite() {
                     return Err(CompileError::InvalidPreference {
@@ -345,13 +382,13 @@ impl CompiledModel {
                 match (&pref.target, &pref.scope, &pref.scope_value) {
                     (Some(t_name), None, None) => {
                         if let Some(&t_idx) = target_index.get(t_name) {
-                            unit_affinity[u_idx][t_idx] += pref.score;
+                            *aff_map.entry(t_idx).or_insert(0.0) += pref.score;
                         }
                     }
                     (None, Some(s_key), Some(s_val)) => {
                         for (t_idx, scopes) in target_scopes.iter().enumerate() {
                             if scopes.get(s_key).is_some_and(|v| v == s_val) {
-                                unit_affinity[u_idx][t_idx] += pref.score;
+                                *aff_map.entry(t_idx).or_insert(0.0) += pref.score;
                             }
                         }
                     }
@@ -362,17 +399,16 @@ impl CompiledModel {
                     }
                 }
             }
+            unit_affinity_sparse.push(aff_map.into_iter().collect());
         }
 
-        // Compile constraints and collect drained targets.
+        // Compile constraints and collect drained targets + rule-level requires.
         let mut drained = vec![false; num_targets];
-        // Effective target `require` predicates per unit (unit's own `require` + matching rule-level `Require`).
-        let mut effective_requires: Vec<Vec<crate::model::LabelExpr>> = unit_names
+        let mut effective_requires: Vec<Vec<LabelExpr>> = unit_names
             .iter()
             .map(|n| problem.units[n].require.clone())
             .collect();
 
-        // Helper closure to compute per-unit bucket from optional `group` + `where_unit` filter.
         let build_unit_buckets =
             |group: &Option<String>, where_unit: &[crate::model::UnitExpr]| -> Vec<Option<String>> {
                 unit_names
@@ -390,7 +426,6 @@ impl CompiledModel {
                     .collect()
             };
 
-        // Helper closure to compute per-target location from `scope` or `on_target_label`.
         let build_target_locations =
             |scope: &Option<String>,
              on_target_label: &Option<String>|
@@ -418,6 +453,7 @@ impl CompiledModel {
             };
 
         let mut constraints = Vec::with_capacity(problem.constraints.len());
+        let mut num_quotas = 0usize;
         for c in &problem.constraints {
             match c {
                 ConstraintSpec::Capacity {
@@ -447,12 +483,31 @@ impl CompiledModel {
                             detail: format!("max_absolute must be >= 0, got {abs}"),
                         });
                     }
+                    let r_idx = resource_index[resource];
+                    let target_limits = if scope.is_none() {
+                        (0..num_targets)
+                            .map(|t| {
+                                let cap = target_capacity[t * num_resources + r_idx];
+                                let mut lim = f64::INFINITY;
+                                if let Some(u) = max_util {
+                                    lim = lim.min(cap * u);
+                                }
+                                if let Some(a) = max_absolute {
+                                    lim = lim.min(*a);
+                                }
+                                lim
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                     constraints.push(CompiledConstraint::Capacity {
-                        resource_idx: resource_index[resource],
+                        resource_idx: r_idx,
                         resource_name: resource.clone(),
                         max_utilization: max_util,
                         max_absolute: *max_absolute,
                         scope_key: scope.clone(),
+                        target_limits,
                     });
                 }
                 ConstraintSpec::Require {
@@ -507,9 +562,7 @@ impl CompiledModel {
                     let unit_bucket = build_unit_buckets(group, where_unit);
                     let (location_key, target_location) =
                         build_target_locations(scope, on_target_label);
-                    let label = group
-                        .clone()
-                        .unwrap_or_else(|| "where_unit".to_string());
+                    let label = group.clone().unwrap_or_else(|| "where_unit".to_string());
                     constraints.push(CompiledConstraint::Spread {
                         label,
                         unit_bucket,
@@ -534,9 +587,7 @@ impl CompiledModel {
                     let unit_bucket = build_unit_buckets(group, where_unit);
                     let (location_key, target_location) =
                         build_target_locations(scope, on_target_label);
-                    let label = group
-                        .clone()
-                        .unwrap_or_else(|| "where_unit".to_string());
+                    let label = group.clone().unwrap_or_else(|| "where_unit".to_string());
                     constraints.push(CompiledConstraint::Colocate {
                         label,
                         unit_bucket,
@@ -573,31 +624,163 @@ impl CompiledModel {
                         max_moves_per_target: *max_moves_per_target,
                     });
                 }
+                ConstraintSpec::Quota {
+                    where_unit,
+                    where_target,
+                    resource,
+                    max_absolute,
+                    max_share,
+                } => {
+                    if max_absolute.is_none() && max_share.is_none() {
+                        return Err(CompileError::InvalidConstraint {
+                            kind: "quota",
+                            detail: "specify max_absolute and/or max_share".to_string(),
+                        });
+                    }
+                    if let Some(a) = max_absolute
+                        && (!a.is_finite() || *a < 0.0)
+                    {
+                        return Err(CompileError::InvalidConstraint {
+                            kind: "quota",
+                            detail: format!("max_absolute must be >= 0, got {a}"),
+                        });
+                    }
+                    if let Some(s) = max_share
+                        && (!s.is_finite() || *s < 0.0 || *s > 1.0)
+                    {
+                        return Err(CompileError::InvalidConstraint {
+                            kind: "quota",
+                            detail: format!("max_share must be in 0.0..=1.0, got {s}"),
+                        });
+                    }
+                    let unit_mask: Vec<bool> = unit_names
+                        .iter()
+                        .map(|u_name| {
+                            let u_spec = &problem.units[u_name];
+                            where_unit.iter().all(|e| e.matches(u_name, u_spec))
+                        })
+                        .collect();
+                    let target_mask: Vec<bool> = target_names
+                        .iter()
+                        .map(|t_name| {
+                            let t_spec = &problem.targets[t_name];
+                            where_target.iter().all(|e| e.matches(&t_spec.labels))
+                        })
+                        .collect();
+                    let r_idx = if resource == "units" {
+                        None
+                    } else {
+                        Some(resource_index[resource])
+                    };
+                    let mut limit = f64::INFINITY;
+                    if let Some(a) = max_absolute {
+                        limit = limit.min(*a);
+                    }
+                    if let Some(s) = max_share {
+                        let pool_total: f64 = match r_idx {
+                            Some(ri) => (0..num_targets)
+                                .filter(|&t| target_mask[t] && !drained[t])
+                                .map(|t| target_capacity[t * num_resources + ri])
+                                .sum(),
+                            None => target_mask
+                                .iter()
+                                .enumerate()
+                                .filter(|&(t, &m)| m && !drained[t])
+                                .count() as f64,
+                        };
+                        limit = limit.min(pool_total * s);
+                    }
+                    let quota_idx = num_quotas;
+                    num_quotas += 1;
+                    constraints.push(CompiledConstraint::Quota {
+                        quota_idx,
+                        label: format!("quota({resource})"),
+                        unit_mask,
+                        target_mask,
+                        resource_idx: r_idx,
+                        limit,
+                    });
+                }
             }
         }
 
-        // Precompute static eligibility (unit + rule Require + Drain).
-        let mut static_rejections = vec![vec![Vec::new(); num_targets]; num_units];
-        let mut eligible_targets = vec![Vec::new(); num_units];
-        for u_idx in 0..num_units {
-            for (t_idx, t_name) in target_names.iter().enumerate() {
-                let t_spec = &problem.targets[t_name];
-                if drained[t_idx] {
-                    static_rejections[u_idx][t_idx].push("target is draining".to_string());
-                }
-                for expr in &effective_requires[u_idx] {
-                    if !expr.matches(&t_spec.labels) {
-                        static_rejections[u_idx][t_idx]
-                            .push(format!("require failed: {expr}"));
+        // Deduplicate static eligibility signatures (eliminates N x M String/Vec explosion).
+        let mut sig_to_group: HashMap<String, usize> = HashMap::new();
+        let mut elig_groups: Vec<Vec<usize>> = Vec::new();
+        let mut elig_group_requires: Vec<Vec<LabelExpr>> = Vec::new();
+        let mut unit_elig_group = Vec::with_capacity(num_units);
+
+        for reqs in &effective_requires {
+            let sig: String = if reqs.is_empty() {
+                String::new()
+            } else {
+                let mut parts: Vec<String> = reqs.iter().map(ToString::to_string).collect();
+                parts.sort();
+                parts.dedup();
+                parts.join(" && ")
+            };
+            let g_idx = if let Some(&existing) = sig_to_group.get(&sig) {
+                existing
+            } else {
+                let idx = elig_groups.len();
+                let mut elig = Vec::new();
+                for (t_idx, t_name) in target_names.iter().enumerate() {
+                    if drained[t_idx] {
+                        continue;
+                    }
+                    let t_spec = &problem.targets[t_name];
+                    if reqs.iter().all(|expr| expr.matches(&t_spec.labels)) {
+                        elig.push(t_idx);
                     }
                 }
-                if static_rejections[u_idx][t_idx].is_empty() {
-                    eligible_targets[u_idx].push(t_idx);
-                }
-            }
+                elig_groups.push(elig);
+                elig_group_requires.push(reqs.clone());
+                sig_to_group.insert(sig, idx);
+                idx
+            };
+            unit_elig_group.push(g_idx);
         }
 
-        // Compile goals.
+        // Collect dense priority tiers (including optional damping tier).
+        let mut tier_set: BTreeSet<u32> = problem.goals.iter().map(|g| g.priority).collect();
+        let mut damping_min_improvement = 0.0;
+        let mut damping_goal_spec: Option<(u32, f64)> = None;
+        if let Some(ref damping) = problem.damping {
+            if !damping.move_penalty.is_finite() || damping.move_penalty < 0.0 {
+                return Err(CompileError::InvalidGoal {
+                    detail: format!(
+                        "damping.move_penalty must be finite and >= 0, got {}",
+                        damping.move_penalty
+                    ),
+                });
+            }
+            if !damping.min_improvement.is_finite() || damping.min_improvement < 0.0 {
+                return Err(CompileError::InvalidGoal {
+                    detail: format!(
+                        "damping.min_improvement must be finite and >= 0, got {}",
+                        damping.min_improvement
+                    ),
+                });
+            }
+            damping_min_improvement = damping.min_improvement;
+            let any_stickiness = stickiness.iter().any(|&s| s > 0.0);
+            if damping.move_penalty > 0.0 || any_stickiness {
+                let p = damping
+                    .penalty_priority
+                    .unwrap_or_else(|| tier_set.iter().next_back().copied().unwrap_or(0));
+                tier_set.insert(p);
+                damping_goal_spec = Some((p, damping.move_penalty));
+            }
+        }
+        let tier_priorities: Vec<u32> = tier_set.into_iter().collect();
+        let priority_to_tier: HashMap<u32, usize> = tier_priorities
+            .iter()
+            .enumerate()
+            .map(|(idx, &p)| (p, idx))
+            .collect();
+
+        // Compile goals using O(N + M) factored representations.
+        let mut has_non_separable_goals = false;
         let mut goals = Vec::with_capacity(problem.goals.len() + 1);
         for g in &problem.goals {
             if !g.weight.is_finite() || g.weight < 0.0 {
@@ -636,7 +819,9 @@ impl CompiledModel {
                 } => {
                     if !penalty.is_finite() || *penalty < 0.0 {
                         return Err(CompileError::InvalidGoal {
-                            detail: format!("reserve_specialized penalty must be >= 0, got {penalty}"),
+                            detail: format!(
+                                "reserve_specialized penalty must be >= 0, got {penalty}"
+                            ),
                         });
                     }
                     let target_has_cap: Vec<bool> = target_names
@@ -648,93 +833,88 @@ impl CompiledModel {
                                 .is_some_and(|v| values_equal(v, value))
                         })
                         .collect();
-                    let mut unit_target_penalty = vec![vec![0.0; num_targets]; num_units];
-                    for u_idx in 0..num_units {
-                        let unit_needs_it = effective_requires[u_idx]
-                            .iter()
-                            .any(|expr| expr.requires_capability(label, value));
-                        if !unit_needs_it {
-                            for t_idx in 0..num_targets {
-                                if target_has_cap[t_idx] {
-                                    unit_target_penalty[u_idx][t_idx] = *penalty;
-                                }
-                            }
-                        }
-                    }
+                    let unit_exempt: Vec<bool> = effective_requires
+                        .iter()
+                        .map(|reqs| reqs.iter().any(|expr| expr.requires_capability(label, value)))
+                        .collect();
                     CompiledGoalKind::ReserveSpecialized {
-                        label: label.clone(),
-                        value: value.clone(),
-                        unit_target_penalty,
+                        unit_exempt,
+                        target_has_cap,
+                        penalty: *penalty,
                     }
                 }
                 GoalKind::ConsistentHash { key_field } => {
-                    let mut unit_target_rank_cost = vec![vec![0.0; num_targets]; num_units];
-                    for (u_idx, u_name) in unit_names.iter().enumerate() {
+                    let mut key_to_id: HashMap<String, usize> = HashMap::new();
+                    let mut unique_keys: Vec<String> = Vec::new();
+                    let mut unit_key_id = Vec::with_capacity(num_units);
+                    for u_name in &unit_names {
                         let u_spec = &problem.units[u_name];
                         let key = resolve_hash_key(key_field, u_name, u_spec);
-                        let mut ranked: Vec<(u64, usize)> = target_names
-                            .iter()
-                            .enumerate()
-                            .map(|(t_idx, t_name)| (hrw_hash(&key, t_name), t_idx))
-                            .collect();
-                        // Highest hash wins (rank 0 = cost 0.0, rank 1 = cost 1.0, ...).
-                        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-                        for (rank, &(_, t_idx)) in ranked.iter().enumerate() {
-                            unit_target_rank_cost[u_idx][t_idx] = rank as f64;
-                        }
+                        let id = if let Some(&existing) = key_to_id.get(&key) {
+                            existing
+                        } else {
+                            let new_id = unique_keys.len();
+                            unique_keys.push(key.clone());
+                            key_to_id.insert(key, new_id);
+                            new_id
+                        };
+                        unit_key_id.push(id);
                     }
+                    // Precompute exact integer ranks when unique keys are small; otherwise compute
+                    // normalized HRW score on-the-fly in O(1) with zero matrix memory.
+                    let key_ranks = if unique_keys.len() * num_targets <= 2_000_000 {
+                        let mut ranks = Vec::with_capacity(unique_keys.len());
+                        for key in &unique_keys {
+                            let mut ranked: Vec<(u64, usize)> = target_names
+                                .iter()
+                                .enumerate()
+                                .map(|(t_idx, t_name)| (hrw_hash(key, t_name), t_idx))
+                                .collect();
+                            ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                            let mut row = vec![0u32; num_targets];
+                            for (rank, &(_, t_idx)) in ranked.iter().enumerate() {
+                                row[t_idx] = rank as u32;
+                            }
+                            ranks.push(row);
+                        }
+                        Some(ranks)
+                    } else {
+                        None
+                    };
                     CompiledGoalKind::ConsistentHash {
-                        unit_target_rank_cost,
+                        unit_key_id,
+                        key_ranks,
+                        unique_keys,
                     }
                 }
                 GoalKind::Affinity => CompiledGoalKind::Affinity,
-                GoalKind::Balance { resource, formula } => CompiledGoalKind::Balance {
-                    resource_idx: resource_index[resource],
-                    formula: *formula,
-                },
+                GoalKind::Balance { resource, formula } => {
+                    if !matches!(formula, BalanceFormula::Squares) {
+                        has_non_separable_goals = true;
+                    }
+                    CompiledGoalKind::Balance {
+                        resource_idx: resource_index[resource],
+                        formula: *formula,
+                    }
+                }
                 GoalKind::Pack => CompiledGoalKind::Pack,
                 GoalKind::MinimizeMovement => CompiledGoalKind::MinimizeMovement,
             };
             goals.push(CompiledGoal {
                 priority: g.priority,
+                tier_idx: priority_to_tier[&g.priority],
                 weight: g.weight,
                 kind,
             });
         }
 
-        // Compile optional anti-oscillation damping policy.
-        let mut damping_min_improvement = 0.0;
-        if let Some(ref damping) = problem.damping {
-            if !damping.move_penalty.is_finite() || damping.move_penalty < 0.0 {
-                return Err(CompileError::InvalidGoal {
-                    detail: format!(
-                        "damping.move_penalty must be finite and >= 0, got {}",
-                        damping.move_penalty
-                    ),
-                });
-            }
-            if !damping.min_improvement.is_finite() || damping.min_improvement < 0.0 {
-                return Err(CompileError::InvalidGoal {
-                    detail: format!(
-                        "damping.min_improvement must be finite and >= 0, got {}",
-                        damping.min_improvement
-                    ),
-                });
-            }
-            damping_min_improvement = damping.min_improvement;
-            let any_stickiness = stickiness.iter().any(|&s| s > 0.0);
-            if damping.move_penalty > 0.0 || any_stickiness {
-                let priority = damping
-                    .penalty_priority
-                    .unwrap_or_else(|| goals.iter().map(|g| g.priority).max().unwrap_or(0));
-                goals.push(CompiledGoal {
-                    priority,
-                    weight: 1.0,
-                    kind: CompiledGoalKind::DampingMoveCost {
-                        base_penalty: damping.move_penalty,
-                    },
-                });
-            }
+        if let Some((priority, base_penalty)) = damping_goal_spec {
+            goals.push(CompiledGoal {
+                priority,
+                tier_idx: priority_to_tier[&priority],
+                weight: 1.0,
+                kind: CompiledGoalKind::DampingMoveCost { base_penalty },
+            });
         }
 
         let mode = problem.mode;
@@ -748,33 +928,99 @@ impl CompiledModel {
             resource_names,
             resource_index,
             target_capacity,
+            target_cap_inv_sq,
             unit_demand,
             initial_assignment,
             pinned,
             cooldown,
             stickiness,
+            unit_priority,
             drained,
             target_scopes,
             unit_groups,
-            unit_affinity,
-            static_rejections,
-            eligible_targets,
+            unit_affinity_sparse,
+            elig_groups,
+            unit_elig_group,
+            elig_group_requires,
             constraints,
+            num_quotas,
+            has_non_separable_goals,
+            tier_priorities,
             goals,
             damping_min_improvement,
         })
     }
 
+    #[inline]
     pub fn num_targets(&self) -> usize {
         self.target_names.len()
     }
 
+    #[inline]
     pub fn num_units(&self) -> usize {
         self.unit_names.len()
     }
 
+    #[inline]
     pub fn num_resources(&self) -> usize {
         self.resource_names.len()
+    }
+
+    #[inline]
+    pub fn num_tiers(&self) -> usize {
+        self.tier_priorities.len()
+    }
+
+    #[inline]
+    pub fn capacity(&self, t: usize, r: usize) -> f64 {
+        self.target_capacity[t * self.num_resources() + r]
+    }
+
+    #[inline]
+    pub fn cap_inv_sq(&self, t: usize, r: usize) -> f64 {
+        self.target_cap_inv_sq[t * self.num_resources() + r]
+    }
+
+    #[inline]
+    pub fn demand(&self, u: usize, r: usize) -> f64 {
+        self.unit_demand[u * self.num_resources() + r]
+    }
+
+    #[inline]
+    pub fn eligible_targets_for(&self, u: usize) -> &[usize] {
+        &self.elig_groups[self.unit_elig_group[u]]
+    }
+
+    #[inline]
+    pub fn affinity_for(&self, u: usize, t: usize) -> f64 {
+        let sparse = &self.unit_affinity_sparse[u];
+        if sparse.is_empty() {
+            return 0.0;
+        }
+        match sparse.binary_search_by_key(&t, |&(tid, _)| tid) {
+            Ok(idx) => sparse[idx].1,
+            Err(_) => 0.0,
+        }
+    }
+
+    /// Lazily computes static rejection reasons (`Drain` / `Require`) for `(u, t)`.
+    pub fn static_rejection_reasons(&self, u: usize, t: usize) -> Vec<String> {
+        let mut reasons = Vec::new();
+        if self.drained[t] {
+            reasons.push("target is draining".to_string());
+        }
+        let t_spec = &self.problem.targets[&self.target_names[t]];
+        for expr in &self.elig_group_requires[self.unit_elig_group[u]] {
+            if !expr.matches(&t_spec.labels) {
+                reasons.push(format!("require failed: {expr}"));
+            }
+        }
+        reasons
+    }
+
+    #[inline]
+    pub fn is_statically_eligible(&self, u: usize, t: usize) -> bool {
+        self.eligible_targets_for(u).binary_search(&t).is_ok()
     }
 
     /// Returns the list of unit indices the solver is responsible for placing/moving.
@@ -789,7 +1035,6 @@ impl CompiledModel {
                     if self.pinned[u] {
                         return false;
                     }
-                    // Units on cooldown resist voluntary rebalancing, but still evacuate drained targets.
                     if self.cooldown[u]
                         && let Some(t) = self.initial_assignment[u]
                         && !self.drained[t]
@@ -804,75 +1049,245 @@ impl CompiledModel {
 
     /// Creates an initial [`AssignmentState`] with fixed/kept units placed and units-to-place unassigned.
     pub fn initial_state_for_solving(&self) -> AssignmentState {
-        let mut state = AssignmentState::new(self.num_units(), self.num_targets(), self.num_resources());
-        let to_place: Vec<bool> = {
-            let mut m = vec![false; self.num_units()];
-            for u in self.units_to_place() {
-                m[u] = true;
+        let mut state = AssignmentState::new(self);
+        let mut to_place = vec![false; self.num_units()];
+        for u in self.units_to_place() {
+            to_place[u] = true;
+        }
+        for (u, &in_place) in to_place.iter().enumerate() {
+            if !in_place
+                && let Some(t) = self.initial_assignment[u]
+            {
+                state.place(self, u, t);
             }
-            m
-        };
-        for u in 0..self.num_units() {
-            if !to_place[u]
-                && let Some(t) = self.initial_assignment[u] {
-                    state.place(self, u, t);
-                }
         }
         state
     }
+
+    /// Converts a dense tier-score slice back into a [`TieredScore`] map.
+    pub fn dense_to_tiered(&self, dense: &[f64]) -> TieredScore {
+        let mut score = TieredScore::default();
+        for (&p, &v) in self.tier_priorities.iter().zip(dense.iter()) {
+            score.tiers.insert(p, v);
+        }
+        score
+    }
 }
 
-/// Mutable assignment state tracking per-target resource usage and counts for fast evaluation.
+/// Mutable assignment state tracking flat per-target resource usage, quota usage, churn counts,
+/// and incremental separable tier scores for $O(D)$ zero-allocation evaluation.
 #[derive(Clone, Debug)]
 pub struct AssignmentState {
     pub unit_to_target: Vec<Option<usize>>,
-    /// used[t][r]
-    pub target_used: Vec<Vec<f64>>,
+    /// Flat `[t * num_resources + r]` resource usage slab.
+    pub target_used: Vec<f64>,
     pub target_unit_count: Vec<usize>,
+    pub quota_used: Vec<f64>,
+    pub total_moves: usize,
+    pub outgoing_moves: Vec<usize>,
+    pub incoming_moves: Vec<usize>,
+    /// Running dense tier scores for all separable goals.
+    pub separable_scores: Vec<f64>,
 }
 
 impl AssignmentState {
-    pub fn new(num_units: usize, num_targets: usize, num_resources: usize) -> Self {
+    pub fn new(model: &CompiledModel) -> Self {
         Self {
-            unit_to_target: vec![None; num_units],
-            target_used: vec![vec![0.0; num_resources]; num_targets],
-            target_unit_count: vec![0; num_targets],
+            unit_to_target: vec![None; model.num_units()],
+            target_used: vec![0.0; model.num_targets() * model.num_resources()],
+            target_unit_count: vec![0; model.num_targets()],
+            quota_used: vec![0.0; model.num_quotas],
+            total_moves: 0,
+            outgoing_moves: vec![0; model.num_targets()],
+            incoming_moves: vec![0; model.num_targets()],
+            separable_scores: vec![0.0; model.num_tiers()],
+        }
+    }
+
+    #[inline]
+    pub fn used(&self, model: &CompiledModel, t: usize, r: usize) -> f64 {
+        self.target_used[t * model.num_resources() + r]
+    }
+
+    /// Computes exact separable tier deltas for placing unassigned `u` onto `t` in $O(D + |G|)$.
+    #[inline]
+    pub fn delta_place_separable(&self, model: &CompiledModel, u: usize, t: usize, out: &mut [f64]) {
+        out.fill(0.0);
+        let nr = model.num_resources();
+        for g in &model.goals {
+            let delta = match &g.kind {
+                CompiledGoalKind::LastResort { target_penalties } => target_penalties[t],
+                CompiledGoalKind::ReserveSpecialized {
+                    unit_exempt,
+                    target_has_cap,
+                    penalty,
+                } => {
+                    if !unit_exempt[u] && target_has_cap[t] {
+                        *penalty
+                    } else {
+                        0.0
+                    }
+                }
+                CompiledGoalKind::ConsistentHash {
+                    unit_key_id,
+                    key_ranks,
+                    unique_keys,
+                } => {
+                    let kid = unit_key_id[u];
+                    if let Some(ranks) = key_ranks {
+                        ranks[kid][t] as f64
+                    } else {
+                        // Normalized inverse HRW score in [0.0, 1.0]: higher hash = lower cost.
+                        let h = hrw_hash(&unique_keys[kid], &model.target_names[t]);
+                        1.0 - (h as f64) / (u64::MAX as f64)
+                    }
+                }
+                CompiledGoalKind::Affinity => -model.affinity_for(u, t),
+                CompiledGoalKind::Balance {
+                    resource_idx,
+                    formula: BalanceFormula::Squares,
+                } => {
+                    if model.drained[t] {
+                        0.0
+                    } else {
+                        let inv_sq = model.target_cap_inv_sq[t * nr + *resource_idx];
+                        if inv_sq > 0.0 {
+                            let d = model.unit_demand[u * nr + *resource_idx];
+                            let cur = self.target_used[t * nr + *resource_idx];
+                            d * (d + 2.0 * cur) * inv_sq
+                        } else {
+                            0.0
+                        }
+                    }
+                }
+                CompiledGoalKind::Balance { .. } => 0.0,
+                CompiledGoalKind::Pack => {
+                    if self.target_unit_count[t] == 0 {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                }
+                CompiledGoalKind::MinimizeMovement => {
+                    if model.initial_assignment[u].is_some_and(|init_t| init_t != t) {
+                        1.0 + model.stickiness[u]
+                    } else {
+                        0.0
+                    }
+                }
+                CompiledGoalKind::DampingMoveCost { base_penalty } => {
+                    if model.initial_assignment[u].is_some_and(|init_t| init_t != t) {
+                        *base_penalty + model.stickiness[u]
+                    } else {
+                        0.0
+                    }
+                }
+            };
+            out[g.tier_idx] += delta * g.weight;
         }
     }
 
     pub fn place(&mut self, model: &CompiledModel, u: usize, t: usize) {
         debug_assert!(self.unit_to_target[u].is_none());
+        let mut deltas = vec![0.0; model.num_tiers()];
+        self.delta_place_separable(model, u, t, &mut deltas);
+        for (s, d) in self.separable_scores.iter_mut().zip(deltas.iter()) {
+            *s += *d;
+        }
+
         self.unit_to_target[u] = Some(t);
         self.target_unit_count[t] += 1;
-        for r in 0..model.num_resources() {
-            self.target_used[t][r] += model.unit_demand[u][r];
+        let nr = model.num_resources();
+        for r in 0..nr {
+            self.target_used[t * nr + r] += model.unit_demand[u * nr + r];
+        }
+
+        if let Some(init_t) = model.initial_assignment[u]
+            && init_t != t
+        {
+            self.total_moves += 1;
+            self.outgoing_moves[init_t] += 1;
+            self.incoming_moves[t] += 1;
+        }
+
+        for c in &model.constraints {
+            if let CompiledConstraint::Quota {
+                quota_idx,
+                unit_mask,
+                target_mask,
+                resource_idx,
+                ..
+            } = c
+                && unit_mask[u]
+                && target_mask[t]
+            {
+                let inc = match resource_idx {
+                    Some(ri) => model.unit_demand[u * nr + *ri],
+                    None => 1.0,
+                };
+                self.quota_used[*quota_idx] += inc;
+            }
         }
     }
 
     pub fn unplace(&mut self, model: &CompiledModel, u: usize) -> Option<usize> {
         let t = self.unit_to_target[u].take()?;
         self.target_unit_count[t] -= 1;
-        for r in 0..model.num_resources() {
-            self.target_used[t][r] -= model.unit_demand[u][r];
+        let nr = model.num_resources();
+        for r in 0..nr {
+            self.target_used[t * nr + r] -= model.unit_demand[u * nr + r];
+        }
+
+        if let Some(init_t) = model.initial_assignment[u]
+            && init_t != t
+        {
+            self.total_moves -= 1;
+            self.outgoing_moves[init_t] -= 1;
+            self.incoming_moves[t] -= 1;
+        }
+
+        for c in &model.constraints {
+            if let CompiledConstraint::Quota {
+                quota_idx,
+                unit_mask,
+                target_mask,
+                resource_idx,
+                ..
+            } = c
+                && unit_mask[u]
+                && target_mask[t]
+            {
+                let dec = match resource_idx {
+                    Some(ri) => model.unit_demand[u * nr + *ri],
+                    None => 1.0,
+                };
+                self.quota_used[*quota_idx] -= dec;
+            }
+        }
+
+        let mut deltas = vec![0.0; model.num_tiers()];
+        self.delta_place_separable(model, u, t, &mut deltas);
+        for (s, d) in self.separable_scores.iter_mut().zip(deltas.iter()) {
+            *s -= *d;
         }
         Some(t)
     }
 
-    /// Checks all hard constraints if `u` were placed onto `t`. Returns empty vec if feasible,
-    /// otherwise human-readable rejection reasons.
-    pub fn check_place(&self, model: &CompiledModel, u: usize, t: usize) -> Vec<String> {
-        let mut reasons = model.static_rejections[u][t].clone();
-
+    /// Zero-allocation fast feasibility check for placing unassigned `u` onto `t`
+    /// (assumes `t` is already statically eligible via `model.eligible_targets_for(u)`).
+    pub fn fast_can_place(&self, model: &CompiledModel, u: usize, t: usize) -> bool {
+        let nr = model.num_resources();
         for c in &model.constraints {
             match c {
                 CompiledConstraint::Capacity {
                     resource_idx,
-                    resource_name,
                     max_utilization,
                     max_absolute,
                     scope_key,
+                    target_limits,
+                    ..
                 } => {
-                    let dem = model.unit_demand[u][*resource_idx];
+                    let dem = model.unit_demand[u * nr + *resource_idx];
                     if dem <= 0.0 {
                         continue;
                     }
@@ -882,8 +1297,169 @@ impl AssignmentState {
                             let mut scope_cap = 0.0;
                             for other_t in 0..model.num_targets() {
                                 if model.target_scopes[other_t].get(s_key) == Some(s_val) {
-                                    scope_used += self.target_used[other_t][*resource_idx];
-                                    scope_cap += model.target_capacity[other_t][*resource_idx];
+                                    scope_used += self.target_used[other_t * nr + *resource_idx];
+                                    scope_cap += model.target_capacity[other_t * nr + *resource_idx];
+                                }
+                            }
+                            if let Some(max_u) = max_utilization
+                                && scope_used > scope_cap * max_u + EPSILON
+                            {
+                                return false;
+                            }
+                            if let Some(max_a) = max_absolute
+                                && scope_used > *max_a + EPSILON
+                            {
+                                return false;
+                            }
+                        }
+                    } else if self.target_used[t * nr + *resource_idx] + dem
+                        > target_limits[t] + EPSILON
+                    {
+                        return false;
+                    }
+                }
+                CompiledConstraint::Quota {
+                    quota_idx,
+                    unit_mask,
+                    target_mask,
+                    resource_idx,
+                    limit,
+                    ..
+                } => {
+                    if unit_mask[u] && target_mask[t] {
+                        let inc = match resource_idx {
+                            Some(ri) => model.unit_demand[u * nr + *ri],
+                            None => 1.0,
+                        };
+                        if self.quota_used[*quota_idx] + inc > *limit + EPSILON {
+                            return false;
+                        }
+                    }
+                }
+                CompiledConstraint::MaxChurn {
+                    max_total_moves,
+                    max_moves_per_target,
+                } => {
+                    if let Some(init_t) = model.initial_assignment[u]
+                        && init_t != t
+                    {
+                        if let Some(max_total) = max_total_moves
+                            && self.total_moves + 1 > *max_total
+                        {
+                            return false;
+                        }
+                        if let Some(max_per_t) = max_moves_per_target
+                            && (self.outgoing_moves[init_t] + 1 > *max_per_t
+                                || self.incoming_moves[t] + 1 > *max_per_t)
+                        {
+                            return false;
+                        }
+                    }
+                }
+                CompiledConstraint::Spread {
+                    unit_bucket,
+                    max_per_target,
+                    location_key,
+                    target_location,
+                    max_per_scope,
+                    ..
+                } => {
+                    let Some(ref bucket) = unit_bucket[u] else {
+                        continue;
+                    };
+                    if let Some(max_t) = max_per_target {
+                        let existing = self
+                            .unit_to_target
+                            .iter()
+                            .enumerate()
+                            .filter(|&(other_u, assigned)| {
+                                *assigned == Some(t)
+                                    && unit_bucket[other_u].as_deref() == Some(bucket.as_str())
+                            })
+                            .count();
+                        if existing + 1 > *max_t {
+                            return false;
+                        }
+                    }
+                    if let (Some(_), Some(max_s)) = (location_key, max_per_scope)
+                        && let Some(ref loc_val) = target_location[t]
+                    {
+                        let existing = self
+                            .unit_to_target
+                            .iter()
+                            .enumerate()
+                            .filter(|&(other_u, assigned)| {
+                                assigned.is_some_and(|ot| {
+                                    target_location[ot].as_deref() == Some(loc_val.as_str())
+                                }) && unit_bucket[other_u].as_deref() == Some(bucket.as_str())
+                            })
+                            .count();
+                        if existing + 1 > *max_s {
+                            return false;
+                        }
+                    }
+                }
+                CompiledConstraint::Colocate {
+                    unit_bucket,
+                    location_key,
+                    target_location,
+                    ..
+                } => {
+                    let Some(ref bucket) = unit_bucket[u] else {
+                        continue;
+                    };
+                    if location_key.is_some() && target_location[t].is_none() {
+                        return false;
+                    }
+                    for (other_u, assigned) in self.unit_to_target.iter().enumerate() {
+                        let Some(other_t) = *assigned else {
+                            continue;
+                        };
+                        if unit_bucket[other_u].as_deref() != Some(bucket.as_str()) {
+                            continue;
+                        }
+                        if location_key.is_some() {
+                            if target_location[t] != target_location[other_t] {
+                                return false;
+                            }
+                        } else if other_t != t {
+                            return false;
+                        }
+                    }
+                }
+                CompiledConstraint::Drain { .. } => {}
+            }
+        }
+        true
+    }
+
+    /// Detailed rejection reasons for placing `u` onto `t` (called only when building explanations).
+    pub fn check_place(&self, model: &CompiledModel, u: usize, t: usize) -> Vec<String> {
+        let mut reasons = model.static_rejection_reasons(u, t);
+        let nr = model.num_resources();
+
+        for c in &model.constraints {
+            match c {
+                CompiledConstraint::Capacity {
+                    resource_idx,
+                    resource_name,
+                    max_utilization,
+                    max_absolute,
+                    scope_key,
+                    ..
+                } => {
+                    let dem = model.unit_demand[u * nr + *resource_idx];
+                    if dem <= 0.0 {
+                        continue;
+                    }
+                    if let Some(s_key) = scope_key {
+                        if let Some(s_val) = model.target_scopes[t].get(s_key) {
+                            let mut scope_used = dem;
+                            let mut scope_cap = 0.0;
+                            for other_t in 0..model.num_targets() {
+                                if model.target_scopes[other_t].get(s_key) == Some(s_val) {
+                                    scope_used += self.target_used[other_t * nr + *resource_idx];
+                                    scope_cap += model.target_capacity[other_t * nr + *resource_idx];
                                 }
                             }
                             if let Some(max_u) = max_utilization {
@@ -895,15 +1471,16 @@ impl AssignmentState {
                                 }
                             }
                             if let Some(max_a) = max_absolute
-                                && scope_used > *max_a + EPSILON {
-                                    reasons.push(format!(
-                                        "scope absolute capacity exceeded ({s_key}={s_val}, {resource_name}): {scope_used:.2} > {max_a:.2}"
-                                    ));
-                                }
+                                && scope_used > *max_a + EPSILON
+                            {
+                                reasons.push(format!(
+                                    "scope absolute capacity exceeded ({s_key}={s_val}, {resource_name}): {scope_used:.2} > {max_a:.2}"
+                                ));
+                            }
                         }
                     } else {
-                        let new_used = self.target_used[t][*resource_idx] + dem;
-                        let cap = model.target_capacity[t][*resource_idx];
+                        let new_used = self.target_used[t * nr + *resource_idx] + dem;
+                        let cap = model.target_capacity[t * nr + *resource_idx];
                         if let Some(max_u) = max_utilization {
                             let limit = cap * max_u;
                             if new_used > limit + EPSILON {
@@ -914,11 +1491,31 @@ impl AssignmentState {
                             }
                         }
                         if let Some(max_a) = max_absolute
-                            && new_used > *max_a + EPSILON {
-                                reasons.push(format!(
-                                    "capacity exceeded ({resource_name}): {new_used:.2} > {max_a:.2}"
-                                ));
-                            }
+                            && new_used > *max_a + EPSILON
+                        {
+                            reasons.push(format!(
+                                "capacity exceeded ({resource_name}): {new_used:.2} > {max_a:.2}"
+                            ));
+                        }
+                    }
+                }
+                CompiledConstraint::Quota {
+                    quota_idx,
+                    label,
+                    unit_mask,
+                    target_mask,
+                    resource_idx,
+                    limit,
+                } => {
+                    if unit_mask[u] && target_mask[t] {
+                        let inc = match resource_idx {
+                            Some(ri) => model.unit_demand[u * nr + *ri],
+                            None => 1.0,
+                        };
+                        let new_q = self.quota_used[*quota_idx] + inc;
+                        if new_q > *limit + EPSILON {
+                            reasons.push(format!("{label} exceeded: {new_q:.2} > {limit:.2}"));
+                        }
                     }
                 }
                 CompiledConstraint::Spread {
@@ -1011,61 +1608,37 @@ impl AssignmentState {
                         }
                     }
                 }
-                CompiledConstraint::Drain { .. } => {
-                    // Already captured in static_rejections.
-                }
+                CompiledConstraint::Drain { .. } => {}
                 CompiledConstraint::MaxChurn {
                     max_total_moves,
                     max_moves_per_target,
                 } => {
-                    let is_move = model.initial_assignment[u].is_some_and(|init_t| init_t != t);
-                    if !is_move {
-                        continue;
-                    }
-                    if let Some(max_total) = max_total_moves {
-                        let existing_moves = (0..model.num_units())
-                            .filter(|&other_u| {
-                                model.initial_assignment[other_u].is_some()
-                                    && self.unit_to_target[other_u].is_some()
-                                    && model.initial_assignment[other_u]
-                                        != self.unit_to_target[other_u]
-                            })
-                            .count();
-                        if existing_moves + 1 > *max_total {
+                    if let Some(init_t) = model.initial_assignment[u]
+                        && init_t != t
+                    {
+                        if let Some(max_total) = max_total_moves
+                            && self.total_moves + 1 > *max_total
+                        {
                             reasons.push(format!(
                                 "max_churn exceeded: {} > max_total_moves {max_total}",
-                                existing_moves + 1
+                                self.total_moves + 1
                             ));
                         }
-                    }
-                    if let Some(max_per_t) = max_moves_per_target {
-                        let init_t = model.initial_assignment[u].unwrap();
-                        let outgoing = (0..model.num_units())
-                            .filter(|&other_u| {
-                                model.initial_assignment[other_u] == Some(init_t)
-                                    && self.unit_to_target[other_u].is_some_and(|ct| ct != init_t)
-                            })
-                            .count();
-                        if outgoing + 1 > *max_per_t {
-                            reasons.push(format!(
-                                "max_churn exceeded on '{}': {} > max_moves_per_target {max_per_t}",
-                                model.target_names[init_t],
-                                outgoing + 1
-                            ));
-                        }
-                        let incoming = (0..model.num_units())
-                            .filter(|&other_u| {
-                                self.unit_to_target[other_u] == Some(t)
-                                    && model.initial_assignment[other_u]
-                                        .is_some_and(|it| it != t)
-                            })
-                            .count();
-                        if incoming + 1 > *max_per_t {
-                            reasons.push(format!(
-                                "max_churn exceeded on '{}': {} > max_moves_per_target {max_per_t}",
-                                model.target_names[t],
-                                incoming + 1
-                            ));
+                        if let Some(max_per_t) = max_moves_per_target {
+                            if self.outgoing_moves[init_t] + 1 > *max_per_t {
+                                reasons.push(format!(
+                                    "max_churn exceeded on '{}': {} > max_moves_per_target {max_per_t}",
+                                    model.target_names[init_t],
+                                    self.outgoing_moves[init_t] + 1
+                                ));
+                            }
+                            if self.incoming_moves[t] + 1 > *max_per_t {
+                                reasons.push(format!(
+                                    "max_churn exceeded on '{}': {} > max_moves_per_target {max_per_t}",
+                                    model.target_names[t],
+                                    self.incoming_moves[t] + 1
+                                ));
+                            }
                         }
                     }
                 }
@@ -1075,119 +1648,113 @@ impl AssignmentState {
         reasons
     }
 
+    /// Evaluates the exact dense tier score into `out` (length `model.num_tiers()`).
+    /// Runs in $O(1)$ when all goals are separable, and $O(M)$ only for `Balance::Linear`/`Max`.
+    pub fn evaluate_dense(&self, model: &CompiledModel, out: &mut [f64]) {
+        out.copy_from_slice(&self.separable_scores);
+        if !model.has_non_separable_goals {
+            return;
+        }
+        let nr = model.num_resources();
+        for g in &model.goals {
+            if let CompiledGoalKind::Balance {
+                resource_idx,
+                formula,
+            } = &g.kind
+            {
+                let raw = match formula {
+                    BalanceFormula::Squares => continue,
+                    BalanceFormula::Max => {
+                        let mut mx = 0.0_f64;
+                        for t in 0..model.num_targets() {
+                            if model.drained[t] {
+                                continue;
+                            }
+                            let cap = model.target_capacity[t * nr + *resource_idx];
+                            if cap > 0.0 {
+                                mx = mx.max(self.target_used[t * nr + *resource_idx] / cap);
+                            }
+                        }
+                        mx
+                    }
+                    BalanceFormula::Linear => {
+                        let mut sum = 0.0_f64;
+                        let mut cnt = 0usize;
+                        for t in 0..model.num_targets() {
+                            if model.drained[t] {
+                                continue;
+                            }
+                            let cap = model.target_capacity[t * nr + *resource_idx];
+                            if cap > 0.0 {
+                                sum += self.target_used[t * nr + *resource_idx] / cap;
+                                cnt += 1;
+                            }
+                        }
+                        if cnt == 0 {
+                            0.0
+                        } else {
+                            let mean = sum / (cnt as f64);
+                            let mut dev = 0.0_f64;
+                            for t in 0..model.num_targets() {
+                                if model.drained[t] {
+                                    continue;
+                                }
+                                let cap = model.target_capacity[t * nr + *resource_idx];
+                                if cap > 0.0 {
+                                    dev += (self.target_used[t * nr + *resource_idx] / cap - mean)
+                                        .abs();
+                                }
+                            }
+                            dev
+                        }
+                    }
+                };
+                out[g.tier_idx] += raw * g.weight;
+            }
+        }
+    }
+
     /// Evaluates the full [`TieredScore`] of the current assignment state.
     pub fn evaluate_score(&self, model: &CompiledModel) -> TieredScore {
-        let mut score = TieredScore::default();
+        let mut dense = vec![0.0; model.num_tiers()];
+        self.evaluate_dense(model, &mut dense);
+        model.dense_to_tiered(&dense)
+    }
 
-        for g in &model.goals {
-            let raw = match &g.kind {
-                CompiledGoalKind::LastResort { target_penalties } => {
-                    let mut sum = 0.0;
-                    for (t, &count) in self.target_unit_count.iter().enumerate() {
-                        if count > 0 {
-                            // Penalize both activating and loading fallback targets.
-                            sum += target_penalties[t] * (count as f64);
-                        }
-                    }
-                    sum
-                }
-                CompiledGoalKind::ReserveSpecialized {
-                    unit_target_penalty,
-                    ..
-                } => {
-                    let mut sum = 0.0;
-                    for (u, assigned) in self.unit_to_target.iter().enumerate() {
-                        if let Some(t) = *assigned {
-                            sum += unit_target_penalty[u][t];
-                        }
-                    }
-                    sum
-                }
-                CompiledGoalKind::ConsistentHash {
-                    unit_target_rank_cost,
-                } => {
-                    let mut sum = 0.0;
-                    for (u, assigned) in self.unit_to_target.iter().enumerate() {
-                        if let Some(t) = *assigned {
-                            sum += unit_target_rank_cost[u][t];
-                        }
-                    }
-                    sum
-                }
-                CompiledGoalKind::Affinity => {
-                    let mut sum = 0.0;
-                    for (u, assigned) in self.unit_to_target.iter().enumerate() {
-                        if let Some(t) = *assigned {
-                            // Minimize negative affinity so higher preference score is better.
-                            sum -= model.unit_affinity[u][t];
-                        }
-                    }
-                    sum
-                }
-                CompiledGoalKind::Balance {
-                    resource_idx,
-                    formula,
-                } => {
-                    let mut utils = Vec::with_capacity(model.num_targets());
-                    for t in 0..model.num_targets() {
-                        if model.drained[t] {
-                            continue;
-                        }
-                        let cap = model.target_capacity[t][*resource_idx];
-                        if cap > 0.0 {
-                            utils.push(self.target_used[t][*resource_idx] / cap);
-                        }
-                    }
-                    if utils.is_empty() {
-                        0.0
-                    } else {
-                        match formula {
-                            BalanceFormula::Squares => utils.iter().map(|u| u * u).sum(),
-                            BalanceFormula::Max => {
-                                utils.iter().copied().fold(0.0_f64, f64::max)
-                            }
-                            BalanceFormula::Linear => {
-                                let mean = utils.iter().sum::<f64>() / (utils.len() as f64);
-                                utils.iter().map(|u| (u - mean).abs()).sum()
-                            }
-                        }
-                    }
-                }
-                CompiledGoalKind::Pack => self
-                    .target_unit_count
-                    .iter()
-                    .filter(|&&c| c > 0)
-                    .count() as f64,
-                CompiledGoalKind::MinimizeMovement => {
-                    let mut moved = 0.0;
-                    for u in 0..model.num_units() {
-                        if let (Some(init_t), Some(cur_t)) =
-                            (model.initial_assignment[u], self.unit_to_target[u])
-                            && init_t != cur_t
-                        {
-                            moved += 1.0 + model.stickiness[u];
-                        }
-                    }
-                    moved
-                }
-                CompiledGoalKind::DampingMoveCost { base_penalty } => {
-                    let mut cost = 0.0;
-                    for u in 0..model.num_units() {
-                        if let (Some(init_t), Some(cur_t)) =
-                            (model.initial_assignment[u], self.unit_to_target[u])
-                            && init_t != cur_t
-                        {
-                            cost += *base_penalty + model.stickiness[u];
-                        }
-                    }
-                    cost
-                }
-            };
-
-            score.add(g.priority, raw * g.weight);
+    /// Computes total hard-constraint violation magnitude (Tier `-1`) for local-search repair
+    /// of infeasible initial states (capacity excess + drain occupancy + quota excess).
+    pub fn violation_score(&self, model: &CompiledModel) -> f64 {
+        let mut v = 0.0;
+        let nr = model.num_resources();
+        for (t, &is_drained) in model.drained.iter().enumerate() {
+            if is_drained && self.target_unit_count[t] > 0 {
+                v += (self.target_unit_count[t] as f64) * 100.0;
+            }
         }
-
-        score
+        for c in &model.constraints {
+            match c {
+                CompiledConstraint::Capacity {
+                    resource_idx,
+                    scope_key,
+                    target_limits,
+                    ..
+                } if scope_key.is_none() => {
+                    for (t, &lim) in target_limits.iter().enumerate() {
+                        let used = self.target_used[t * nr + *resource_idx];
+                        if used > lim + EPSILON {
+                            v += used - lim;
+                        }
+                    }
+                }
+                CompiledConstraint::Quota {
+                    quota_idx, limit, ..
+                } if self.quota_used[*quota_idx] > *limit + EPSILON => {
+                    v += self.quota_used[*quota_idx] - *limit;
+                }
+                _ => {}
+            }
+        }
+        v
     }
 }
 
@@ -1214,8 +1781,7 @@ fn resolve_hash_key(key_field: &str, unit_name: &str, unit: &crate::model::UnitS
 }
 
 /// Deterministic 64-bit Rendezvous (Highest Random Weight) hash of `(key, target_name)`.
-/// Uses FNV-1a followed by a SplitMix64 finalizer for uniform avalanche across platforms.
-fn hrw_hash(key: &str, target_name: &str) -> u64 {
+pub(crate) fn hrw_hash(key: &str, target_name: &str) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in key
         .as_bytes()

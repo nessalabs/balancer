@@ -513,3 +513,207 @@ fn exhaustive_oracle_matches_or_beats_greedy_across_random_fleets() {
         }
     }
 }
+
+#[test]
+fn place_pending_verifier_catches_illegal_move_of_healthy_unit() {
+    use balancer::{verify_independent, SolveMode};
+    use std::collections::BTreeMap;
+
+    let problem = Problem::builder()
+        .mode(SolveMode::PlacePending)
+        .target("dev-a")
+        .capacity([("cpu", 8.0)])
+        .done()
+        .target("dev-b")
+        .capacity([("cpu", 8.0)])
+        .done()
+        .unit("u1")
+        .demand([("cpu", 2.0)])
+        .assigned("dev-a")
+        .done()
+        .build();
+
+    let mut illegal = BTreeMap::new();
+    illegal.insert("u1".to_string(), "dev-b".to_string());
+    let viols = verify_independent(&problem, &illegal);
+    assert!(
+        viols.iter().any(|v| v.kind == "place_pending"),
+        "expected place_pending violation, got {viols:?}"
+    );
+}
+
+#[test]
+fn mac_overload_respects_project_priority_and_quota_share() {
+    use balancer::{GoalSpec, UnitExpr};
+
+    // Mac pool has 24 CPU total across 2 Macs (12 CPU each).
+    // Project Alpha (priority 100) wants 12 CPU on macos (3 tasks x 4 CPU).
+    // Project Beta (priority 10) wants 12 CPU on macos (3 tasks x 4 CPU), capped at 40% share (9.6 CPU)
+    // on macos, so Beta gets at most 2 tasks (8 CPU) on macos and its 3rd task defers cleanly!
+    let problem = Problem::builder()
+        .target("mac-1")
+        .capacity([("cpu", 12.0)])
+        .label("os", "macos")
+        .done()
+        .target("mac-2")
+        .capacity([("cpu", 12.0)])
+        .label("os", "macos")
+        .done()
+        .unit("alpha-1")
+        .demand([("cpu", 4.0)])
+        .label("project", "alpha")
+        .priority(100)
+        .require(LabelExpr::eq("os", "macos"))
+        .done()
+        .unit("alpha-2")
+        .demand([("cpu", 4.0)])
+        .label("project", "alpha")
+        .priority(100)
+        .require(LabelExpr::eq("os", "macos"))
+        .done()
+        .unit("alpha-3")
+        .demand([("cpu", 4.0)])
+        .label("project", "alpha")
+        .priority(100)
+        .require(LabelExpr::eq("os", "macos"))
+        .done()
+        .unit("beta-1")
+        .demand([("cpu", 4.0)])
+        .label("project", "beta")
+        .priority(10)
+        .require(LabelExpr::eq("os", "macos"))
+        .done()
+        .unit("beta-2")
+        .demand([("cpu", 4.0)])
+        .label("project", "beta")
+        .priority(10)
+        .require(LabelExpr::eq("os", "macos"))
+        .done()
+        .unit("beta-3")
+        .demand([("cpu", 4.0)])
+        .label("project", "beta")
+        .priority(10)
+        .require(LabelExpr::eq("os", "macos"))
+        .done()
+        .capacity_limit("cpu", 1.0)
+        .quota_share(
+            [UnitExpr::label_eq("project", "beta")],
+            [LabelExpr::eq("os", "macos")],
+            "cpu",
+            0.40,
+        )
+        .goal(GoalSpec::balance("cpu", BalanceFormula::Squares).priority(0))
+        .build();
+
+    let sol = GreedyEngine.solve(&problem, Budget::default()).unwrap();
+    assert!(sol.violations.is_empty(), "violations: {:?}", sol.violations);
+    // All 3 high-priority alpha tasks must be placed on macos.
+    for a in ["alpha-1", "alpha-2", "alpha-3"] {
+        assert!(sol.assignments.contains_key(a), "{a} should be placed");
+    }
+    // At most 2 beta tasks (8 CPU = 40% of 20 CPU) may land on macos; 3rd must be deferred.
+    let beta_placed = ["beta-1", "beta-2", "beta-3"]
+        .iter()
+        .filter(|&&b| sol.assignments.contains_key(b))
+        .count();
+    assert_eq!(beta_placed, 2);
+    assert_eq!(sol.status, SolveStatus::Partial);
+}
+
+#[test]
+fn local_search_repairs_overloaded_start_and_picks_best_max_churn_move() {
+    use balancer::{GoalSpec, LocalSearchEngine, SolveMode};
+
+    // Overloaded initial start: dev-a has 12 CPU on a 10 CPU machine; dev-b is empty.
+    // LocalSearchEngine must repair Tier -1 violation automatically!
+    let overloaded = Problem::builder()
+        .mode(SolveMode::Rebalance)
+        .target("dev-a")
+        .capacity([("cpu", 10.0)])
+        .done()
+        .target("dev-b")
+        .capacity([("cpu", 10.0)])
+        .done()
+        .unit("u1")
+        .demand([("cpu", 6.0)])
+        .assigned("dev-a")
+        .done()
+        .unit("u2")
+        .demand([("cpu", 6.0)])
+        .assigned("dev-a")
+        .done()
+        .capacity_limit("cpu", 1.0)
+        .goal(GoalSpec::balance("cpu", BalanceFormula::Squares).priority(0))
+        .build();
+
+    let sol_rep = LocalSearchEngine
+        .solve(&overloaded, Budget::default())
+        .unwrap();
+    assert_eq!(sol_rep.status, SolveStatus::Feasible);
+    assert!(sol_rep.violations.is_empty());
+    assert_ne!(sol_rep.assignments["u1"], sol_rep.assignments["u2"]);
+
+    // Best-improvement under MaxChurn(1): dev-a has u_small (1 CPU) and u_big (5 CPU); dev-b empty.
+    // Moving u_big achieves 5/5 (squared util 0.50) vs moving u_small 9/1 (squared util 0.82).
+    let churn_best = Problem::builder()
+        .mode(SolveMode::Rebalance)
+        .target("dev-a")
+        .capacity([("cpu", 10.0)])
+        .done()
+        .target("dev-b")
+        .capacity([("cpu", 10.0)])
+        .done()
+        .unit("a_small")
+        .demand([("cpu", 1.0)])
+        .assigned("dev-a")
+        .done()
+        .unit("z_big")
+        .demand([("cpu", 5.0)])
+        .assigned("dev-a")
+        .done()
+        .unit("m_mid")
+        .demand([("cpu", 4.0)])
+        .assigned("dev-a")
+        .done()
+        .capacity_limit("cpu", 1.0)
+        .max_churn(Some(1), None)
+        .goal(GoalSpec::balance("cpu", BalanceFormula::Squares).priority(0))
+        .build();
+
+    let sol_churn = LocalSearchEngine
+        .solve(&churn_best, Budget::default())
+        .unwrap();
+    assert_eq!(sol_churn.status, SolveStatus::Feasible);
+    assert!(sol_churn.violations.is_empty());
+    assert_eq!(sol_churn.moves.len(), 1);
+    assert_eq!(
+        sol_churn.assignments["z_big"], "dev-b",
+        "expected MaxChurn(1) to move z_big (5 CPU), got {:?}",
+        sol_churn.assignments
+    );
+}
+
+#[test]
+fn local_search_matches_or_beats_greedy_across_random_fleets() {
+    use balancer::LocalSearchEngine;
+
+    for seed in 1..=15 {
+        let problem = scenarios::random_fleet(seed, 5, 12);
+        let greedy = GreedyEngine.solve(&problem, Budget::default()).unwrap();
+        let ls = LocalSearchEngine
+            .solve(&problem, Budget::millis(200))
+            .unwrap();
+
+        if greedy.status == SolveStatus::Feasible {
+            assert!(ls.violations.is_empty());
+            assert_eq!(ls.status, SolveStatus::Feasible);
+            assert_ne!(
+                ls.objective.cmp_lex(&greedy.objective),
+                Ordering::Greater,
+                "seed {seed}: local_search {:?} was worse than greedy {:?}",
+                ls.objective,
+                greedy.objective
+            );
+        }
+    }
+}
