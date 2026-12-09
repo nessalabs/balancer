@@ -17,6 +17,10 @@ pub struct Session {
     /// Dynamically placed units added after initial session creation (`unit_name -> (target_idx, demands)`).
     dynamic_assignments: BTreeMap<String, (usize, Vec<f64>)>,
     cursor: usize,
+    scratch_demands: Vec<f64>,
+    scratch_best_score: Vec<f64>,
+    scratch_cand_score: Vec<f64>,
+    scratch_reserve_exempt: Vec<bool>,
 }
 
 impl Session {
@@ -30,11 +34,18 @@ impl Session {
         } else {
             let _ = budget;
         }
+        let nr = model.num_resources();
+        let nt = model.num_tiers();
+        let ng = model.goals.len();
         Ok(Self {
             model,
             state,
             dynamic_assignments: BTreeMap::new(),
             cursor: 0,
+            scratch_demands: vec![0.0; nr],
+            scratch_best_score: vec![0.0; nt],
+            scratch_cand_score: vec![0.0; nt],
+            scratch_reserve_exempt: vec![false; ng],
         })
     }
 
@@ -48,11 +59,18 @@ impl Session {
                 state.place(&model, u_idx, t_idx);
             }
         }
+        let nr = model.num_resources();
+        let nt = model.num_tiers();
+        let ng = model.goals.len();
         Self {
             model,
             state,
             dynamic_assignments: BTreeMap::new(),
             cursor: 0,
+            scratch_demands: vec![0.0; nr],
+            scratch_best_score: vec![0.0; nt],
+            scratch_cand_score: vec![0.0; nt],
+            scratch_reserve_exempt: vec![false; ng],
         }
     }
 
@@ -68,23 +86,43 @@ impl Session {
             return None;
         }
         let nr = self.model.num_resources();
-        let mut demands = vec![0.0; nr];
+        self.scratch_demands.fill(0.0);
         for (r_name, &d) in &spec.demand {
+            if !d.is_finite() || d < 0.0 {
+                return None;
+            }
             if let Some(&r_idx) = self.model.resource_index.get(r_name) {
-                demands[r_idx] = d;
+                self.scratch_demands[r_idx] = d;
             }
         }
 
+        // Precompute exact per-goal ReserveSpecialized exemptions (zero heap allocation).
+        for (g_idx, g) in self.model.goals.iter().enumerate() {
+            self.scratch_reserve_exempt[g_idx] = match &g.kind {
+                crate::compiled::CompiledGoalKind::ReserveSpecialized { label, value, .. } => spec
+                    .require
+                    .iter()
+                    .any(|e| e.requires_capability(label, value)),
+                _ => false,
+            };
+        }
+
         // Candidate window: scan all targets for M <= 256, or a deterministic strided 128-target
-        // window + any explicit affinity targets for huge M.
-        let sample_k = m.min(128);
+        // window for huge M.
+        let sample_k = if m <= 256 { m } else { 128 };
         let stride = (m / sample_k).max(1);
-        let offset = (self.cursor * 17) % m;
+        let offset = if m <= 256 {
+            0
+        } else {
+            (self.cursor * 17) % m
+        };
         self.cursor = self.cursor.wrapping_add(1);
 
         let mut best_t: Option<usize> = None;
-        let mut best_score = vec![0.0; self.model.num_tiers()];
-        let mut cand_score = vec![0.0; self.model.num_tiers()];
+        let demands = &self.scratch_demands;
+        let reserve_exempt = &self.scratch_reserve_exempt;
+        let best_score = &mut self.scratch_best_score;
+        let cand_score = &mut self.scratch_cand_score;
 
         let eval_one = |t: usize,
                         model: &CompiledModel,
@@ -95,8 +133,8 @@ impl Session {
             if model.drained[t] {
                 return;
             }
-            let t_spec = &model.problem.targets[&model.target_names[t]];
-            if !spec.require.iter().all(|e| e.matches(&t_spec.labels)) {
+            let t_labels = &model.target_labels[t];
+            if !spec.require.iter().all(|e| e.matches(t_labels)) {
                 return;
             }
             // Check per-target capacity limits directly against live `state.target_used`.
@@ -120,7 +158,7 @@ impl Session {
             }
 
             cand_score.fill(0.0);
-            for g in &model.goals {
+            for (g_idx, g) in model.goals.iter().enumerate() {
                 let delta = match &g.kind {
                     crate::compiled::CompiledGoalKind::LastResort { target_penalties } => {
                         target_penalties[t]
@@ -130,7 +168,7 @@ impl Session {
                         penalty,
                         ..
                     } => {
-                        if target_has_cap[t] {
+                        if target_has_cap[t] && !reserve_exempt[g_idx] {
                             *penalty
                         } else {
                             0.0
@@ -185,18 +223,18 @@ impl Session {
                 &self.model,
                 &self.state,
                 &mut best_t,
-                &mut best_score,
-                &mut cand_score,
+                best_score,
+                cand_score,
             );
         }
 
         let chosen = best_t?;
         self.state.target_unit_count[chosen] += 1;
-        for (r, &d) in demands.iter().enumerate() {
+        for (r, &d) in self.scratch_demands.iter().enumerate() {
             self.state.target_used[chosen * nr + r] += d;
         }
         self.dynamic_assignments
-            .insert(unit_name, (chosen, demands));
+            .insert(unit_name, (chosen, self.scratch_demands.clone()));
         Some(self.model.target_names[chosen].clone())
     }
 

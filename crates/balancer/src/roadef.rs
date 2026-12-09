@@ -105,38 +105,60 @@ impl RoadefInstance {
         let mut it = model_raw
             .split_whitespace()
             .map(|tok| tok.parse::<i64>().map_err(|e| format!("invalid int '{tok}': {e}")));
-        let mut next = || -> Result<i64, String> {
+        let next_usize = |it: &mut dyn Iterator<Item = Result<i64, String>>,
+                          field: &str,
+                          max_inclusive: usize|
+         -> Result<usize, String> {
+            let v = it
+                .next()
+                .ok_or_else(|| format!("unexpected EOF reading {field} in ROADEF model"))??;
+            if v < 0 {
+                return Err(format!("negative value {v} for {field} in ROADEF model"));
+            }
+            let u = usize::try_from(v)
+                .map_err(|_| format!("value {v} overflows usize for {field}"))?;
+            if u > max_inclusive {
+                return Err(format!(
+                    "value {u} exceeds bound {max_inclusive} for {field} in ROADEF model"
+                ));
+            }
+            Ok(u)
+        };
+        let next_i64 = |it: &mut dyn Iterator<Item = Result<i64, String>>,
+                        field: &str|
+         -> Result<i64, String> {
             it.next()
-                .ok_or_else(|| "unexpected EOF in ROADEF model".to_string())?
+                .ok_or_else(|| format!("unexpected EOF reading {field} in ROADEF model"))?
         };
 
-        let num_resources = next()? as usize;
+        const MAX_ITEMS: usize = 10_000_000;
+        let num_resources = next_usize(&mut it, "num_resources", MAX_ITEMS)?;
         let mut resources = Vec::with_capacity(num_resources);
         for _ in 0..num_resources {
-            let is_transient = next()? != 0;
-            let load_cost_weight = next()?;
+            let is_transient = next_i64(&mut it, "is_transient")? != 0;
+            let load_cost_weight = next_i64(&mut it, "load_cost_weight")?;
             resources.push(RoadefResource {
                 is_transient,
                 load_cost_weight,
             });
         }
 
-        let num_machines = next()? as usize;
+        let num_machines = next_usize(&mut it, "num_machines", MAX_ITEMS)?;
         let mut machines = Vec::with_capacity(num_machines);
         for _ in 0..num_machines {
-            let neighborhood = next()? as usize;
-            let location = next()? as usize;
+            let neighborhood = next_usize(&mut it, "neighborhood", MAX_ITEMS)?;
+            let location = next_usize(&mut it, "location", MAX_ITEMS)?;
             let mut capacities = Vec::with_capacity(num_resources);
             for _ in 0..num_resources {
-                capacities.push(next()?);
+                capacities.push(next_i64(&mut it, "capacity")?);
             }
             let mut safety_capacities = Vec::with_capacity(num_resources);
             for _ in 0..num_resources {
-                safety_capacities.push(next()?);
+                safety_capacities.push(next_i64(&mut it, "safety_capacity")?);
             }
             let mut move_costs = Vec::with_capacity(num_machines);
             for _ in 0..num_machines {
-                move_costs.push(next()?);
+                move_costs.push(next_i64(&mut it, "move_cost")?);
             }
             machines.push(RoadefMachine {
                 neighborhood,
@@ -147,14 +169,18 @@ impl RoadefInstance {
             });
         }
 
-        let num_services = next()? as usize;
+        let num_services = next_usize(&mut it, "num_services", MAX_ITEMS)?;
         let mut services = Vec::with_capacity(num_services);
         for _ in 0..num_services {
-            let spread_min = next()? as usize;
-            let num_deps = next()? as usize;
+            let spread_min = next_usize(&mut it, "spread_min", MAX_ITEMS)?;
+            let num_deps = next_usize(&mut it, "num_deps", num_services)?;
             let mut dependencies = Vec::with_capacity(num_deps);
             for _ in 0..num_deps {
-                dependencies.push(next()? as usize);
+                let dep = next_usize(&mut it, "dependency", num_services.saturating_sub(1))?;
+                if dep >= num_services {
+                    return Err(format!("invalid service dependency {dep} >= {num_services}"));
+                }
+                dependencies.push(dep);
             }
             services.push(RoadefService {
                 spread_min,
@@ -163,18 +189,18 @@ impl RoadefInstance {
             });
         }
 
-        let num_processes = next()? as usize;
+        let num_processes = next_usize(&mut it, "num_processes", MAX_ITEMS)?;
         let mut processes = Vec::with_capacity(num_processes);
         for pid in 0..num_processes {
-            let service = next()? as usize;
-            let mut requirements = Vec::with_capacity(num_resources);
-            for _ in 0..num_resources {
-                requirements.push(next()?);
-            }
-            let move_cost = next()?;
+            let service = next_usize(&mut it, "process.service", num_services.saturating_sub(1))?;
             if service >= num_services {
                 return Err(format!("process {pid} references invalid service {service}"));
             }
+            let mut requirements = Vec::with_capacity(num_resources);
+            for _ in 0..num_resources {
+                requirements.push(next_i64(&mut it, "requirement")?);
+            }
+            let move_cost = next_i64(&mut it, "process.move_cost")?;
             services[service].processes.push(pid);
             processes.push(RoadefProcess {
                 service,
@@ -183,13 +209,18 @@ impl RoadefInstance {
             });
         }
 
-        let num_balance_costs = next()? as usize;
+        let num_balance_costs = next_usize(&mut it, "num_balance_costs", MAX_ITEMS)?;
         let mut balance_costs = Vec::with_capacity(num_balance_costs);
         for _ in 0..num_balance_costs {
-            let r1 = next()? as usize;
-            let r2 = next()? as usize;
-            let target = next()?;
-            let weight = next()?;
+            let r1 = next_usize(&mut it, "balance.r1", num_resources.saturating_sub(1))?;
+            let r2 = next_usize(&mut it, "balance.r2", num_resources.saturating_sub(1))?;
+            if r1 >= num_resources || r2 >= num_resources {
+                return Err(format!(
+                    "balance cost references invalid resource ({r1}, {r2}) >= {num_resources}"
+                ));
+            }
+            let target = next_i64(&mut it, "balance.target")?;
+            let weight = next_i64(&mut it, "balance.weight")?;
             balance_costs.push(RoadefBalanceCost {
                 r1,
                 r2,
@@ -198,9 +229,9 @@ impl RoadefInstance {
             });
         }
 
-        let process_move_cost_weight = next()?;
-        let service_move_cost_weight = next()?;
-        let machine_move_cost_weight = next()?;
+        let process_move_cost_weight = next_i64(&mut it, "process_move_cost_weight")?;
+        let service_move_cost_weight = next_i64(&mut it, "service_move_cost_weight")?;
+        let machine_move_cost_weight = next_i64(&mut it, "machine_move_cost_weight")?;
 
         let initial_assignment: Vec<usize> = init_raw
             .split_whitespace()
@@ -214,6 +245,13 @@ impl RoadefInstance {
                 "assignment length {} != num_processes {num_processes}",
                 initial_assignment.len()
             ));
+        }
+        for (pid, &m) in initial_assignment.iter().enumerate() {
+            if m >= num_machines {
+                return Err(format!(
+                    "initial_assignment[{pid}] = {m} >= num_machines {num_machines}"
+                ));
+            }
         }
 
         Ok(Self {

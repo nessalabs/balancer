@@ -961,3 +961,182 @@ fn solver_presets_all_produce_valid_solutions() {
     }
 }
 
+#[test]
+fn quota_max_share_ignores_drained_targets_regardless_of_constraint_order() {
+    use balancer::{LabelOp, LabelValue, LocalSearchEngine, UnitExpr};
+
+    let mut problem = Problem::builder()
+        .target("m1")
+        .label("pool", "mac")
+        .capacity([("cpu", 10.0)])
+        .done()
+        .target("m2")
+        .label("pool", "mac")
+        .capacity([("cpu", 10.0)])
+        .done()
+        .unit("u1")
+        .label("team", "a")
+        .demand([("cpu", 6.0)])
+        .done()
+        .capacity_limit("cpu", 1.0)
+        .build();
+
+    // Put Quota BEFORE Drain: with m2 drained, live capacity is 10.0 so 50% share = 5.0 (u1 cannot fit).
+    problem.constraints.push(ConstraintSpec::Quota {
+        where_unit: vec![UnitExpr {
+            field: "team".to_string(),
+            op: LabelOp::Eq,
+            value: Some(LabelValue::String("a".to_string())),
+        }],
+        where_target: vec![LabelExpr {
+            label: "pool".to_string(),
+            op: LabelOp::Eq,
+            value: Some(LabelValue::String("mac".to_string())),
+        }],
+        resource: "cpu".to_string(),
+        max_share: Some(0.5),
+        max_absolute: None,
+    });
+    problem.constraints.push(ConstraintSpec::Drain {
+        targets: vec!["m2".to_string()],
+    });
+
+    let sol = LocalSearchEngine.solve(&problem, Budget::millis(100)).unwrap();
+    assert_ne!(sol.status, SolveStatus::Feasible);
+    assert!(sol.assignments.is_empty());
+}
+
+#[test]
+fn exhaustive_engine_solves_depend_regardless_of_unit_order() {
+    use balancer::{LabelValue, SolveMode, TargetSpec, UnitSpec};
+    use std::collections::BTreeMap;
+
+    let mut targets = BTreeMap::new();
+    for (name, nbh) in [("m0", "n0"), ("m1", "n1")] {
+        let mut scopes = BTreeMap::new();
+        scopes.insert("nbh".to_string(), nbh.to_string());
+        let mut capacity = BTreeMap::new();
+        capacity.insert("cpu".to_string(), 10.0);
+        targets.insert(
+            name.to_string(),
+            TargetSpec {
+                scopes,
+                capacity,
+                ..TargetSpec::default()
+            },
+        );
+    }
+
+    // Name consumer "a_consumer" lexicographically BEFORE "z_provider" so DFS visits consumer first!
+    let mut units = BTreeMap::new();
+    for (name, svc) in [("a_consumer", "web"), ("z_provider", "db")] {
+        let mut labels = BTreeMap::new();
+        labels.insert("svc".to_string(), LabelValue::String(svc.to_string()));
+        let mut demand = BTreeMap::new();
+        demand.insert("cpu".to_string(), 4.0);
+        units.insert(
+            name.to_string(),
+            UnitSpec {
+                labels,
+                demand,
+                ..UnitSpec::default()
+            },
+        );
+    }
+
+    let problem = Problem {
+        version: 1,
+        mode: SolveMode::Rebalance,
+        targets,
+        units,
+        constraints: vec![
+            ConstraintSpec::Capacity {
+                resource: "cpu".to_string(),
+                max_utilization: Some(1.0),
+                max_absolute: None,
+                scope: None,
+                transient: false,
+            },
+            ConstraintSpec::Depend {
+                group: "svc".to_string(),
+                scope: "nbh".to_string(),
+                dependencies: vec![("web".to_string(), "db".to_string())],
+            },
+        ],
+        goals: vec![],
+        damping: None,
+    };
+
+    let sol = ExhaustiveEngine.solve(&problem, Budget::millis(200)).unwrap();
+    assert_eq!(sol.status, SolveStatus::Optimal);
+    assert!(sol.violations.is_empty());
+    assert_eq!(sol.assignments["a_consumer"], sol.assignments["z_provider"]);
+}
+
+#[test]
+fn session_respects_reserve_specialized_exemption_and_rejects_negative_demand() {
+    use balancer::{GoalKind, GoalSpec, LabelOp, LabelValue, Session, UnitSpec};
+
+    let problem = Problem::builder()
+        .target("gpu-box")
+        .label("gpu", "h100")
+        .capacity([("cpu", 16.0)])
+        .done()
+        .target("cpu-box")
+        .label("gpu", "none")
+        .capacity([("cpu", 16.0)])
+        .done()
+        .capacity_limit("cpu", 1.0)
+        .goal(GoalSpec {
+            priority: 0,
+            weight: 10.0,
+            kind: GoalKind::ReserveSpecialized {
+                label: "gpu".to_string(),
+                value: LabelValue::String("h100".to_string()),
+                penalty: 10.0,
+            },
+        })
+        .goal(GoalSpec {
+            priority: 1,
+            weight: 1.0,
+            kind: GoalKind::Balance {
+                resource: "cpu".to_string(),
+                formula: BalanceFormula::Squares,
+            },
+        })
+        .build();
+
+    let mut session = Session::new(problem, Budget::default()).unwrap();
+
+    // Generic unit must avoid gpu-box and land on cpu-box.
+    let mut generic = UnitSpec::default();
+    generic.demand.insert("cpu".to_string(), 4.0);
+    assert_eq!(
+        session.place_unit("generic-1", &generic).as_deref(),
+        Some("cpu-box")
+    );
+
+    // Specialized unit requiring gpu=h100 is exempt and lands on gpu-box.
+    let mut gpu_job = UnitSpec::default();
+    gpu_job.demand.insert("cpu".to_string(), 4.0);
+    gpu_job.require.push(LabelExpr {
+        label: "gpu".to_string(),
+        op: LabelOp::Eq,
+        value: Some(LabelValue::String("h100".to_string())),
+    });
+    assert_eq!(
+        session.place_unit("gpu-1", &gpu_job).as_deref(),
+        Some("gpu-box")
+    );
+
+    // Negative and NaN demands must be rejected cleanly.
+    let mut neg = UnitSpec::default();
+    neg.demand.insert("cpu".to_string(), -5.0);
+    assert_eq!(session.place_unit("neg-1", &neg), None);
+
+    let mut nan = UnitSpec::default();
+    nan.demand.insert("cpu".to_string(), f64::NAN);
+    assert_eq!(session.place_unit("nan-1", &nan), None);
+}
+
+

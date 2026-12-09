@@ -508,7 +508,7 @@ impl LocalSearchEngine {
                 let mut global_best_score = cur_score.clone();
 
                 // Scale-invariant LAHC history ring buffer (Burke & Bykov 2017):
-                // compares lexicographically without any objective-scale temperature tuning.
+                // single contiguous flat slab of length `lahc_len * num_tiers` (zero inner heap allocs).
                 let lahc_len = if movable.len() <= 10 {
                     16
                 } else if deep_search {
@@ -516,11 +516,18 @@ impl LocalSearchEngine {
                 } else {
                     128
                 };
-                let mut history: Vec<Vec<f64>> = vec![cur_score.clone(); lahc_len];
+                let mut history: Vec<f64> = Vec::with_capacity(lahc_len * num_tiers);
+                for _ in 0..lahc_len {
+                    history.extend_from_slice(&cur_score);
+                }
                 let mut lahc_step: usize = 0;
 
                 let mut target_units: Vec<Vec<usize>> = vec![Vec::new(); model.num_targets()];
                 let mut target_heat: Vec<(f64, usize)> = Vec::with_capacity(model.num_targets());
+                let mut ruined: Vec<(usize, usize)> = Vec::with_capacity(64);
+                let mut picked_targets: Vec<usize> = Vec::with_capacity(6);
+                let mut order: Vec<usize> = Vec::with_capacity(64);
+                let mut placed_order: Vec<usize> = Vec::with_capacity(64);
                 let mut cache_dirty = true;
                 let mut stale_best = 0usize;
                 let max_stale = if movable.len() <= 10 {
@@ -585,8 +592,9 @@ impl LocalSearchEngine {
                     }
 
                     // Deep-search (`TightPack`): 3-Way Cycle Swaps (u1: t1->t2, u2: t2->t3, u3: t3->t1)
-                    // and 2-for-1 Swaps (u1: t1->t2, u2+u3: t2->t1) to break multi-agent packing deadlocks.
-                    if deep_search && trial.is_multiple_of(4) && movable.len() >= 3 {
+                    // and 2-for-1 Swaps (u1: t1->t2, u2+u3: t2->t1) on trial % 8 == 4 so trial % 8 == 0
+                    // hot-target 1-move/2-swap bursts still execute!
+                    if deep_search && trial % 8 == 4 && movable.len() >= 3 {
                         let cycle_attempts = (movable.len() * 2).clamp(120, 800);
                         let mut deep_changed = false;
                         for c_i in 0..cycle_attempts {
@@ -648,13 +656,15 @@ impl LocalSearchEngine {
                                 } else {
                                     false
                                 };
-                                let h_idx = lahc_step % lahc_len;
+                                let h_off = (lahc_step % lahc_len) * num_tiers;
                                 if ok {
                                     state.evaluate_dense(model, &mut cand_score);
                                     let accept = cmp_dense_lex(&cand_score, &cur_score)
                                         != Ordering::Greater
-                                        || cmp_dense_lex(&cand_score, &history[h_idx])
-                                            == Ordering::Less;
+                                        || cmp_dense_lex(
+                                            &cand_score,
+                                            &history[h_off..h_off + num_tiers],
+                                        ) == Ordering::Less;
                                     if accept {
                                         cur_score.copy_from_slice(&cand_score);
                                         deep_changed = true;
@@ -678,8 +688,10 @@ impl LocalSearchEngine {
                                     state.place(model, u2, t2);
                                     state.place(model, u3, t3);
                                 }
-                                if cmp_dense_lex(&cur_score, &history[h_idx]) == Ordering::Less {
-                                    history[h_idx].copy_from_slice(&cur_score);
+                                if cmp_dense_lex(&cur_score, &history[h_off..h_off + num_tiers])
+                                    == Ordering::Less
+                                {
+                                    history[h_off..h_off + num_tiers].copy_from_slice(&cur_score);
                                 }
                                 lahc_step += 1;
                             } else {
@@ -730,13 +742,15 @@ impl LocalSearchEngine {
                                 } else {
                                     false
                                 };
-                                let h_idx = lahc_step % lahc_len;
+                                let h_off = (lahc_step % lahc_len) * num_tiers;
                                 if ok {
                                     state.evaluate_dense(model, &mut cand_score);
                                     let accept = cmp_dense_lex(&cand_score, &cur_score)
                                         != Ordering::Greater
-                                        || cmp_dense_lex(&cand_score, &history[h_idx])
-                                            == Ordering::Less;
+                                        || cmp_dense_lex(
+                                            &cand_score,
+                                            &history[h_off..h_off + num_tiers],
+                                        ) == Ordering::Less;
                                     if accept {
                                         cur_score.copy_from_slice(&cand_score);
                                         deep_changed = true;
@@ -760,8 +774,10 @@ impl LocalSearchEngine {
                                     state.place(model, u2b, t2);
                                     state.place(model, u3b, t2);
                                 }
-                                if cmp_dense_lex(&cur_score, &history[h_idx]) == Ordering::Less {
-                                    history[h_idx].copy_from_slice(&cur_score);
+                                if cmp_dense_lex(&cur_score, &history[h_off..h_off + num_tiers])
+                                    == Ordering::Less
+                                {
+                                    history[h_off..h_off + num_tiers].copy_from_slice(&cur_score);
                                 }
                                 lahc_step += 1;
                             }
@@ -837,11 +853,13 @@ impl LocalSearchEngine {
                                         cand_t = Some(t);
                                     }
                                 }
-                                let h_idx = lahc_step % lahc_len;
+                                let h_off = (lahc_step % lahc_len) * num_tiers;
                                 let accept = cand_t.is_some()
                                     && (cmp_dense_lex(&best_score, &cur_score) != Ordering::Greater
-                                        || cmp_dense_lex(&best_score, &history[h_idx])
-                                            == Ordering::Less);
+                                        || cmp_dense_lex(
+                                            &best_score,
+                                            &history[h_off..h_off + num_tiers],
+                                        ) == Ordering::Less);
                                 if accept && let Some(nt) = cand_t {
                                     state.place(model, u1, nt);
                                     cur_score.copy_from_slice(&best_score);
@@ -856,8 +874,10 @@ impl LocalSearchEngine {
                                 } else {
                                     state.place(model, u1, t1);
                                 }
-                                if cmp_dense_lex(&cur_score, &history[h_idx]) == Ordering::Less {
-                                    history[h_idx].copy_from_slice(&cur_score);
+                                if cmp_dense_lex(&cur_score, &history[h_off..h_off + num_tiers])
+                                    == Ordering::Less
+                                {
+                                    history[h_off..h_off + num_tiers].copy_from_slice(&cur_score);
                                 }
                                 lahc_step += 1;
                             } else {
@@ -894,13 +914,15 @@ impl LocalSearchEngine {
                                         false
                                     }
                                 };
-                                let h_idx = lahc_step % lahc_len;
+                                let h_off = (lahc_step % lahc_len) * num_tiers;
                                 if feasible {
                                     state.evaluate_dense(model, &mut cand_score);
                                     let accept = cmp_dense_lex(&cand_score, &cur_score)
                                         != Ordering::Greater
-                                        || cmp_dense_lex(&cand_score, &history[h_idx])
-                                            == Ordering::Less;
+                                        || cmp_dense_lex(
+                                            &cand_score,
+                                            &history[h_off..h_off + num_tiers],
+                                        ) == Ordering::Less;
                                     if accept {
                                         cur_score.copy_from_slice(&cand_score);
                                         burst_changed = true;
@@ -921,8 +943,10 @@ impl LocalSearchEngine {
                                     state.place(model, u1, t1);
                                     state.place(model, u2, t2);
                                 }
-                                if cmp_dense_lex(&cur_score, &history[h_idx]) == Ordering::Less {
-                                    history[h_idx].copy_from_slice(&cur_score);
+                                if cmp_dense_lex(&cur_score, &history[h_off..h_off + num_tiers])
+                                    == Ordering::Less
+                                {
+                                    history[h_off..h_off + num_tiers].copy_from_slice(&cur_score);
                                 }
                                 lahc_step += 1;
                             }
@@ -936,7 +960,7 @@ impl LocalSearchEngine {
                     // Adaptive Multi-Mode Ruin-and-Recreate LNS:
                     // Mode 0/1: Hot-target + random-target ruin (good for vector packing).
                     // Mode 2: Focused unit-subset ruin across hot targets (preserves Depend providers).
-                    let mut ruined: Vec<(usize, usize)> = Vec::new();
+                    ruined.clear();
                     let hot_pool = target_heat.len().min(16);
                     if trial % 3 == 2 {
                         let subset_k = 8 + rng.range(17);
@@ -959,7 +983,7 @@ impl LocalSearchEngine {
                             }
                         }
                     } else {
-                        let mut picked_targets: Vec<usize> = Vec::with_capacity(5);
+                        picked_targets.clear();
                         if hot_pool > 0 && target_heat[0].0 > EPSILON {
                             picked_targets.push(target_heat[rng.range(hot_pool)].1);
                             if hot_pool > 1 {
@@ -1002,7 +1026,8 @@ impl LocalSearchEngine {
                         state.unplace(model, u);
                     }
 
-                    let mut order: Vec<usize> = ruined.iter().map(|&(u, _)| u).collect();
+                    order.clear();
+                    order.extend(ruined.iter().map(|&(u, _)| u));
                     match trial % 3 {
                         0 => {
                             // Largest total/average demand first (works for target_demand too).
@@ -1013,14 +1038,10 @@ impl LocalSearchEngine {
                             });
                         }
                         1 => {
-                            // Largest peak single-resource demand first.
+                            // Largest peak single-resource demand first (O(1) precomputed).
                             order.sort_by(|&a, &b| {
-                                let da: f64 = (0..nr)
-                                    .map(|r| model.unit_demand[a * nr + r])
-                                    .fold(0.0, f64::max);
-                                let db: f64 = (0..nr)
-                                    .map(|r| model.unit_demand[b * nr + r])
-                                    .fold(0.0, f64::max);
+                                let da = model.peak_demand(a);
+                                let db = model.peak_demand(b);
                                 db.partial_cmp(&da).unwrap_or(Ordering::Equal)
                             });
                         }
@@ -1034,7 +1055,7 @@ impl LocalSearchEngine {
                     }
 
                     let mut all_placed = true;
-                    let mut placed_order: Vec<usize> = Vec::with_capacity(order.len());
+                    placed_order.clear();
                     for &u in &order {
                         let elig = model.eligible_targets_for(u);
                         let mut best_t: Option<usize> = None;
@@ -1075,11 +1096,12 @@ impl LocalSearchEngine {
                         }
                     }
 
-                    let h_idx = lahc_step % lahc_len;
+                    let h_off = (lahc_step % lahc_len) * num_tiers;
                     let accepted = if all_placed && state.depend_all_ok(model) {
                         state.evaluate_dense(model, &mut cand_score);
                         cmp_dense_lex(&cand_score, &cur_score) != Ordering::Greater
-                            || cmp_dense_lex(&cand_score, &history[h_idx]) == Ordering::Less
+                            || cmp_dense_lex(&cand_score, &history[h_off..h_off + num_tiers])
+                                == Ordering::Less
                     } else {
                         false
                     };
@@ -1103,8 +1125,10 @@ impl LocalSearchEngine {
                         }
                         stale_best += 1;
                     }
-                    if cmp_dense_lex(&cur_score, &history[h_idx]) == Ordering::Less {
-                        history[h_idx].copy_from_slice(&cur_score);
+                    if cmp_dense_lex(&cur_score, &history[h_off..h_off + num_tiers])
+                        == Ordering::Less
+                    {
+                        history[h_off..h_off + num_tiers].copy_from_slice(&cur_score);
                     }
                     lahc_step += 1;
                 }

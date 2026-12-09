@@ -1,6 +1,6 @@
 use crate::model::{
-    values_equal, BalanceFormula, ConstraintSpec, GoalKind, LabelExpr, LabelOp, Problem, SolveMode,
-    TargetTier,
+    values_equal, BalanceFormula, ConstraintSpec, GoalKind, LabelExpr, LabelOp, LabelValue,
+    Problem, SolveMode, TargetTier,
 };
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -134,8 +134,11 @@ pub enum CompiledConstraint {
     Colocate {
         label: String,
         unit_bucket: Vec<Option<String>>,
+        unit_bucket_id: Vec<Option<usize>>,
+        bucket_units: Vec<Vec<usize>>,
         location_key: Option<String>,
         target_location: Vec<Option<String>>,
+        target_location_id: Vec<Option<usize>>,
     },
     Depend {
         depend_idx: usize,
@@ -180,6 +183,8 @@ pub enum CompiledGoalKind {
     },
     /// Factored O(N + M) representation (zero N x M allocation).
     ReserveSpecialized {
+        label: String,
+        value: LabelValue,
         unit_exempt: Vec<bool>,
         target_has_cap: Vec<bool>,
         penalty: f64,
@@ -233,12 +238,17 @@ pub struct CompiledModel {
     /// Optional flat `[(u * num_targets + t) * num_resources + r]` target-specific demand overrides
     /// (`None` when no unit sets `target_demand`, preserving zero-$N\times M$ memory).
     pub unit_target_demand: Option<Vec<f64>>,
+    /// Precomputed representative total demand per unit (O(1) lookup for Greedy/LNS sorting).
+    pub unit_sort_demand: Vec<f64>,
+    /// Precomputed peak single-resource demand per unit (O(1) lookup for LNS sorting).
+    pub unit_peak_demand: Vec<f64>,
     pub initial_assignment: Vec<Option<usize>>,
     pub pinned: Vec<bool>,
     pub cooldown: Vec<bool>,
     pub stickiness: Vec<f64>,
     pub unit_priority: Vec<i32>,
     pub drained: Vec<bool>,
+    pub target_labels: Vec<BTreeMap<String, LabelValue>>,
     pub target_scopes: Vec<BTreeMap<String, String>>,
     pub unit_groups: Vec<BTreeMap<String, String>>,
     /// Sparse per-unit affinity entries `[(target_idx, score)]` (zero N x M matrix).
@@ -269,42 +279,59 @@ impl CompiledModel {
             return Err(CompileError::NoTargets);
         }
 
-        let target_names: Vec<String> = problem.targets.keys().cloned().collect();
-        let target_index: HashMap<String, usize> = target_names
-            .iter()
-            .enumerate()
-            .map(|(i, n)| (n.clone(), i))
-            .collect();
+        let num_targets = problem.targets.len();
+        let num_units = problem.units.len();
 
-        let unit_names: Vec<String> = problem.units.keys().cloned().collect();
-        let unit_index: HashMap<String, usize> = unit_names
-            .iter()
-            .enumerate()
-            .map(|(i, n)| (n.clone(), i))
-            .collect();
+        let mut target_names = Vec::with_capacity(num_targets);
+        let mut target_specs = Vec::with_capacity(num_targets);
+        let mut target_index = HashMap::with_capacity(num_targets);
+        for (i, (name, spec)) in problem.targets.iter().enumerate() {
+            target_names.push(name.clone());
+            target_specs.push(spec);
+            target_index.insert(name.clone(), i);
+        }
+
+        let mut unit_names = Vec::with_capacity(num_units);
+        let mut unit_specs = Vec::with_capacity(num_units);
+        let mut unit_index = HashMap::with_capacity(num_units);
+        for (i, (name, spec)) in problem.units.iter().enumerate() {
+            unit_names.push(name.clone());
+            unit_specs.push(spec);
+            unit_index.insert(name.clone(), i);
+        }
 
         let mut resource_set = BTreeSet::new();
-        for t in problem.targets.values() {
+        for t in &target_specs {
             for r in t.capacity.keys() {
-                resource_set.insert(r.clone());
+                if !resource_set.contains(r) {
+                    resource_set.insert(r.clone());
+                }
             }
         }
-        for u in problem.units.values() {
+        for u in &unit_specs {
             for r in u.demand.keys() {
-                resource_set.insert(r.clone());
+                if !resource_set.contains(r) {
+                    resource_set.insert(r.clone());
+                }
             }
             for res_map in u.target_demand.values() {
                 for r in res_map.keys() {
-                    resource_set.insert(r.clone());
+                    if !resource_set.contains(r) {
+                        resource_set.insert(r.clone());
+                    }
                 }
             }
         }
         for c in &problem.constraints {
             match c {
                 ConstraintSpec::Capacity { resource, .. } => {
-                    resource_set.insert(resource.clone());
+                    if !resource_set.contains(resource) {
+                        resource_set.insert(resource.clone());
+                    }
                 }
-                ConstraintSpec::Quota { resource, .. } if resource != "units" => {
+                ConstraintSpec::Quota { resource, .. }
+                    if resource != "units" && !resource_set.contains(resource) =>
+                {
                     resource_set.insert(resource.clone());
                 }
                 _ => {}
@@ -312,7 +339,9 @@ impl CompiledModel {
         }
         for g in &problem.goals {
             match &g.kind {
-                GoalKind::Balance { resource, .. } | GoalKind::SoftCapacity { resource } => {
+                GoalKind::Balance { resource, .. } | GoalKind::SoftCapacity { resource }
+                    if !resource_set.contains(resource) =>
+                {
                     resource_set.insert(resource.clone());
                 }
                 _ => {}
@@ -326,20 +355,18 @@ impl CompiledModel {
             .map(|(i, n)| (n.clone(), i))
             .collect();
 
-        let num_targets = target_names.len();
-        let num_units = unit_names.len();
         let num_resources = resource_names.len();
 
         let mut target_capacity = vec![0.0; num_targets * num_resources];
         let mut target_soft_capacity = vec![0.0; num_targets * num_resources];
         let mut target_cap_inv_sq = vec![0.0; num_targets * num_resources];
+        let mut target_labels = Vec::with_capacity(num_targets);
         let mut target_scopes = Vec::with_capacity(num_targets);
-        for (t_idx, t_name) in target_names.iter().enumerate() {
-            let spec = &problem.targets[t_name];
+        for (t_idx, spec) in target_specs.iter().enumerate() {
             for (r_name, &cap) in &spec.capacity {
                 if !cap.is_finite() || cap < 0.0 {
                     return Err(CompileError::InvalidCapacity {
-                        target: t_name.clone(),
+                        target: target_names[t_idx].clone(),
                         resource: r_name.clone(),
                         value: cap,
                     });
@@ -355,7 +382,7 @@ impl CompiledModel {
             for (r_name, &soft) in &spec.soft_capacity {
                 if !soft.is_finite() || soft < 0.0 {
                     return Err(CompileError::InvalidCapacity {
-                        target: t_name.clone(),
+                        target: target_names[t_idx].clone(),
                         resource: r_name.clone(),
                         value: soft,
                     });
@@ -364,14 +391,12 @@ impl CompiledModel {
                     target_soft_capacity[t_idx * num_resources + r_idx] = soft;
                 }
             }
+            target_labels.push(spec.labels.clone());
             target_scopes.push(spec.scopes.clone());
         }
 
         let mut unit_demand = vec![0.0; num_units * num_resources];
-        let any_target_demand = problem
-            .units
-            .values()
-            .any(|u| !u.target_demand.is_empty());
+        let any_target_demand = unit_specs.iter().any(|u| !u.target_demand.is_empty());
         let mut unit_target_demand: Option<Vec<f64>> = if any_target_demand {
             Some(vec![0.0; num_units * num_targets * num_resources])
         } else {
@@ -385,8 +410,8 @@ impl CompiledModel {
         let mut unit_groups = Vec::with_capacity(num_units);
         let mut unit_affinity_sparse: Vec<Vec<(usize, f64)>> = Vec::with_capacity(num_units);
 
-        for (u_idx, u_name) in unit_names.iter().enumerate() {
-            let spec = &problem.units[u_name];
+        for (u_idx, spec) in unit_specs.iter().enumerate() {
+            let u_name = &unit_names[u_idx];
             for (r_name, &dem) in &spec.demand {
                 if !dem.is_finite() || dem < 0.0 {
                     return Err(CompileError::InvalidDemand {
@@ -533,6 +558,49 @@ impl CompiledModel {
                     (None, Vec::new())
                 }
             };
+
+        let mut unit_sort_demand = vec![0.0; num_units];
+        let mut unit_peak_demand = vec![0.0; num_units];
+        for u_idx in 0..num_units {
+            if let Some(ref utd) = unit_target_demand {
+                let mut sum = 0.0;
+                let mut peak = 0.0_f64;
+                for t_idx in 0..num_targets {
+                    for r in 0..num_resources {
+                        let d = utd[(u_idx * num_targets + t_idx) * num_resources + r];
+                        sum += d;
+                        peak = peak.max(d);
+                    }
+                }
+                unit_sort_demand[u_idx] = sum / (num_targets.max(1) as f64);
+                unit_peak_demand[u_idx] = peak;
+            } else {
+                let mut sum = 0.0;
+                let mut peak = 0.0_f64;
+                for r in 0..num_resources {
+                    let d = unit_demand[u_idx * num_resources + r];
+                    sum += d;
+                    peak = peak.max(d);
+                }
+                unit_sort_demand[u_idx] = sum;
+                unit_peak_demand[u_idx] = peak;
+            }
+        }
+
+        // Pre-scan Drain constraints before compiling Quota { max_share } so constraint order
+        // never causes CompiledModel to disagree with verify_independent (P0 #3).
+        for c in &problem.constraints {
+            if let ConstraintSpec::Drain { targets } = c {
+                for t_name in targets {
+                    let Some(&t_idx) = target_index.get(t_name) else {
+                        return Err(CompileError::UnknownDrainTarget {
+                            target: t_name.clone(),
+                        });
+                    };
+                    drained[t_idx] = true;
+                }
+            }
+        }
 
         let mut target_transient_base = vec![0.0; num_targets * num_resources];
         for (u_idx, &init_opt) in initial_assignment.iter().enumerate() {
@@ -729,14 +797,40 @@ impl CompiledModel {
                         });
                     }
                     let unit_bucket = build_unit_buckets(group, where_unit);
+                    let mut bucket_map: HashMap<String, usize> = HashMap::new();
+                    let mut bucket_units: Vec<Vec<usize>> = Vec::new();
+                    let mut unit_bucket_id: Vec<Option<usize>> = vec![None; num_units];
+                    for (u_idx, b_opt) in unit_bucket.iter().enumerate() {
+                        if let Some(b_name) = b_opt {
+                            let bid = *bucket_map.entry(b_name.clone()).or_insert_with(|| {
+                                let id = bucket_units.len();
+                                bucket_units.push(Vec::new());
+                                id
+                            });
+                            bucket_units[bid].push(u_idx);
+                            unit_bucket_id[u_idx] = Some(bid);
+                        }
+                    }
                     let (location_key, target_location) =
                         build_target_locations(scope, on_target_label);
+                    let mut loc_map: HashMap<String, usize> = HashMap::new();
+                    let mut target_location_id: Vec<Option<usize>> = vec![None; num_targets];
+                    for (t_idx, l_opt) in target_location.iter().enumerate() {
+                        if let Some(l_name) = l_opt {
+                            let next_id = loc_map.len();
+                            let lid = *loc_map.entry(l_name.clone()).or_insert(next_id);
+                            target_location_id[t_idx] = Some(lid);
+                        }
+                    }
                     let label = group.clone().unwrap_or_else(|| "where_unit".to_string());
                     constraints.push(CompiledConstraint::Colocate {
                         label,
                         unit_bucket,
+                        unit_bucket_id,
+                        bucket_units,
                         location_key,
                         target_location,
+                        target_location_id,
                     });
                 }
                 ConstraintSpec::Depend {
@@ -911,26 +1005,33 @@ impl CompiledModel {
         let mut elig_groups: Vec<Vec<usize>> = Vec::new();
         let mut elig_group_requires: Vec<Vec<LabelExpr>> = Vec::new();
         let mut unit_elig_group = Vec::with_capacity(num_units);
+        let mut empty_group_idx: Option<usize> = None;
 
         for reqs in &effective_requires {
-            let sig: String = if reqs.is_empty() {
-                String::new()
-            } else {
-                let mut parts: Vec<String> = reqs.iter().map(ToString::to_string).collect();
-                parts.sort();
-                parts.dedup();
-                parts.join(" && ")
-            };
+            if reqs.is_empty() {
+                let g_idx = *empty_group_idx.get_or_insert_with(|| {
+                    let idx = elig_groups.len();
+                    let elig: Vec<usize> = (0..num_targets).filter(|&t| !drained[t]).collect();
+                    elig_groups.push(elig);
+                    elig_group_requires.push(Vec::new());
+                    idx
+                });
+                unit_elig_group.push(g_idx);
+                continue;
+            }
+            let mut parts: Vec<String> = reqs.iter().map(ToString::to_string).collect();
+            parts.sort();
+            parts.dedup();
+            let sig = parts.join(" && ");
             let g_idx = if let Some(&existing) = sig_to_group.get(&sig) {
                 existing
             } else {
                 let idx = elig_groups.len();
                 let mut elig = Vec::new();
-                for (t_idx, t_name) in target_names.iter().enumerate() {
+                for (t_idx, t_spec) in target_specs.iter().enumerate() {
                     if drained[t_idx] {
                         continue;
                     }
-                    let t_spec = &problem.targets[t_name];
                     if reqs.iter().all(|expr| expr.matches(&t_spec.labels)) {
                         elig.push(t_idx);
                     }
@@ -1040,6 +1141,8 @@ impl CompiledModel {
                         .map(|reqs| reqs.iter().any(|expr| expr.requires_capability(label, value)))
                         .collect();
                     CompiledGoalKind::ReserveSpecialized {
+                        label: label.clone(),
+                        value: value.clone(),
                         unit_exempt,
                         target_has_cap,
                         penalty: *penalty,
@@ -1138,12 +1241,15 @@ impl CompiledModel {
             target_transient_base,
             unit_demand,
             unit_target_demand,
+            unit_sort_demand,
+            unit_peak_demand,
             initial_assignment,
             pinned,
             cooldown,
             stickiness,
             unit_priority,
             drained,
+            target_labels,
             target_scopes,
             unit_groups,
             unit_affinity_sparse,
@@ -1205,22 +1311,16 @@ impl CompiledModel {
         }
     }
 
-    /// Representative total demand for ordering units in Greedy/LNS (averages across targets
-    /// when `target_demand` overrides are present).
+    /// Precomputed representative total demand for $O(1)$ unit ordering in Greedy/LNS.
+    #[inline]
     pub fn sort_demand(&self, u: usize) -> f64 {
-        let nr = self.num_resources();
-        if let Some(ref utd) = self.unit_target_demand {
-            let nt = self.num_targets().max(1);
-            let mut sum = 0.0;
-            for t in 0..self.num_targets() {
-                for r in 0..nr {
-                    sum += utd[(u * self.num_targets() + t) * nr + r];
-                }
-            }
-            sum / (nt as f64)
-        } else {
-            (0..nr).map(|r| self.unit_demand[u * nr + r]).sum()
-        }
+        self.unit_sort_demand[u]
+    }
+
+    /// Precomputed peak single-resource demand for $O(1)$ unit ordering in LNS.
+    #[inline]
+    pub fn peak_demand(&self, u: usize) -> f64 {
+        self.unit_peak_demand[u]
     }
 
     #[inline]
@@ -1368,6 +1468,7 @@ impl AssignmentState {
                     unit_exempt,
                     target_has_cap,
                     penalty,
+                    ..
                 } => {
                     if !unit_exempt[u] && target_has_cap[t] {
                         *penalty
@@ -1487,33 +1588,35 @@ impl AssignmentState {
             self.incoming_moves[t] += 1;
         }
 
-        for c in &model.constraints {
-            match c {
-                CompiledConstraint::Quota {
-                    quota_idx,
-                    unit_mask,
-                    target_mask,
-                    resource_idx,
-                    ..
-                } if unit_mask[u] && target_mask[t] => {
-                    let inc = match resource_idx {
-                        Some(ri) => model.demand_on(u, t, *ri),
-                        None => 1.0,
-                    };
-                    self.quota_used[*quota_idx] += inc;
-                }
-                CompiledConstraint::Depend {
-                    depend_idx,
-                    unit_group_id,
-                    target_scope_id,
-                    num_scopes,
-                    ..
-                } => {
-                    if let (Some(g), Some(s)) = (unit_group_id[u], target_scope_id[t]) {
-                        self.depend_counts[*depend_idx][g * *num_scopes + s] += 1;
+        if model.num_quotas > 0 || !model.depend_table_sizes.is_empty() {
+            for c in &model.constraints {
+                match c {
+                    CompiledConstraint::Quota {
+                        quota_idx,
+                        unit_mask,
+                        target_mask,
+                        resource_idx,
+                        ..
+                    } if unit_mask[u] && target_mask[t] => {
+                        let inc = match resource_idx {
+                            Some(ri) => model.demand_on(u, t, *ri),
+                            None => 1.0,
+                        };
+                        self.quota_used[*quota_idx] += inc;
                     }
+                    CompiledConstraint::Depend {
+                        depend_idx,
+                        unit_group_id,
+                        target_scope_id,
+                        num_scopes,
+                        ..
+                    } => {
+                        if let (Some(g), Some(s)) = (unit_group_id[u], target_scope_id[t]) {
+                            self.depend_counts[*depend_idx][g * *num_scopes + s] += 1;
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
     }
@@ -1539,33 +1642,35 @@ impl AssignmentState {
             self.incoming_moves[t] -= 1;
         }
 
-        for c in &model.constraints {
-            match c {
-                CompiledConstraint::Quota {
-                    quota_idx,
-                    unit_mask,
-                    target_mask,
-                    resource_idx,
-                    ..
-                } if unit_mask[u] && target_mask[t] => {
-                    let dec = match resource_idx {
-                        Some(ri) => model.demand_on(u, t, *ri),
-                        None => 1.0,
-                    };
-                    self.quota_used[*quota_idx] -= dec;
-                }
-                CompiledConstraint::Depend {
-                    depend_idx,
-                    unit_group_id,
-                    target_scope_id,
-                    num_scopes,
-                    ..
-                } => {
-                    if let (Some(g), Some(s)) = (unit_group_id[u], target_scope_id[t]) {
-                        self.depend_counts[*depend_idx][g * *num_scopes + s] -= 1;
+        if model.num_quotas > 0 || !model.depend_table_sizes.is_empty() {
+            for c in &model.constraints {
+                match c {
+                    CompiledConstraint::Quota {
+                        quota_idx,
+                        unit_mask,
+                        target_mask,
+                        resource_idx,
+                        ..
+                    } if unit_mask[u] && target_mask[t] => {
+                        let dec = match resource_idx {
+                            Some(ri) => model.demand_on(u, t, *ri),
+                            None => 1.0,
+                        };
+                        self.quota_used[*quota_idx] -= dec;
                     }
+                    CompiledConstraint::Depend {
+                        depend_idx,
+                        unit_group_id,
+                        target_scope_id,
+                        num_scopes,
+                        ..
+                    } => {
+                        if let (Some(g), Some(s)) = (unit_group_id[u], target_scope_id[t]) {
+                            self.depend_counts[*depend_idx][g * *num_scopes + s] -= 1;
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
 
@@ -1576,6 +1681,23 @@ impl AssignmentState {
     /// Zero-allocation fast feasibility check for placing unassigned `u` onto `t`
     /// (assumes `t` is already statically eligible via `model.eligible_targets_for(u)`).
     pub fn fast_can_place(&self, model: &CompiledModel, u: usize, t: usize) -> bool {
+        self.fast_can_place_inner(model, u, t, true)
+    }
+
+    /// Like [`Self::fast_can_place`], but defers `Depend` provider-presence checks to a final
+    /// [`Self::depend_all_ok`] check once all units are placed (needed by exact DFS search).
+    pub fn fast_can_place_defer_depend(&self, model: &CompiledModel, u: usize, t: usize) -> bool {
+        self.fast_can_place_inner(model, u, t, false)
+    }
+
+    #[inline]
+    fn fast_can_place_inner(
+        &self,
+        model: &CompiledModel,
+        u: usize,
+        t: usize,
+        check_depend: bool,
+    ) -> bool {
         let nr = model.num_resources();
         for c in &model.constraints {
             match c {
@@ -1748,26 +1870,24 @@ impl AssignmentState {
                     }
                 }
                 CompiledConstraint::Colocate {
-                    unit_bucket,
+                    unit_bucket_id,
+                    bucket_units,
                     location_key,
-                    target_location,
+                    target_location_id,
                     ..
                 } => {
-                    let Some(ref bucket) = unit_bucket[u] else {
+                    let Some(bid) = unit_bucket_id[u] else {
                         continue;
                     };
-                    if location_key.is_some() && target_location[t].is_none() {
+                    if location_key.is_some() && target_location_id[t].is_none() {
                         return false;
                     }
-                    for (other_u, assigned) in self.unit_to_target.iter().enumerate() {
-                        let Some(other_t) = *assigned else {
+                    for &other_u in &bucket_units[bid] {
+                        let Some(other_t) = self.unit_to_target[other_u] else {
                             continue;
                         };
-                        if unit_bucket[other_u].as_deref() != Some(bucket.as_str()) {
-                            continue;
-                        }
                         if location_key.is_some() {
-                            if target_location[t] != target_location[other_t] {
+                            if target_location_id[t] != target_location_id[other_t] {
                                 return false;
                             }
                         } else if other_t != t {
@@ -1783,7 +1903,8 @@ impl AssignmentState {
                     deps_of,
                     ..
                 } => {
-                    if let Some(g) = unit_group_id[u]
+                    if check_depend
+                        && let Some(g) = unit_group_id[u]
                         && !deps_of[g].is_empty()
                     {
                         let Some(s) = target_scope_id[t] else {
@@ -2055,6 +2176,7 @@ impl AssignmentState {
                     unit_bucket,
                     location_key,
                     target_location,
+                    ..
                 } => {
                     let Some(ref bucket) = unit_bucket[u] else {
                         continue;

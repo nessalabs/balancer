@@ -46,6 +46,9 @@ impl<'a> SearchCtx<'a> {
         }
 
         if depth == self.units.len() {
+            if !state.depend_all_ok(self.model) {
+                return;
+            }
             self.evaluations += 1;
             state.evaluate_dense(self.model, &mut self.scratch);
             let is_better = match &self.best_score {
@@ -62,7 +65,7 @@ impl<'a> SearchCtx<'a> {
         let u = self.units[depth];
         for &t in self.model.eligible_targets_for(u) {
             self.evaluations += 1;
-            if !state.fast_can_place(self.model, u, t) {
+            if !state.fast_can_place_defer_depend(self.model, u, t) {
                 continue;
             }
             state.place(self.model, u, t);

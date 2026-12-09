@@ -322,31 +322,34 @@ pub fn verify_independent(
                         }
                     }
                 } else {
-                    let mut target_used: BTreeMap<&str, f64> = BTreeMap::new();
-                    let mut target_transient: BTreeMap<&str, f64> = BTreeMap::new();
+                    let mut target_used: std::collections::HashMap<&str, f64> =
+                        std::collections::HashMap::with_capacity(problem.targets.len());
+                    let mut target_transient: std::collections::HashMap<&str, f64> = if *transient {
+                        std::collections::HashMap::with_capacity(problem.targets.len())
+                    } else {
+                        std::collections::HashMap::new()
+                    };
+                    let unit_demand_on =
+                        |u_spec: &crate::model::UnitSpec, t_name: &str| -> f64 {
+                            u_spec
+                                .target_demand
+                                .get(t_name)
+                                .and_then(|m| m.get(resource))
+                                .or_else(|| u_spec.demand.get(resource))
+                                .copied()
+                                .unwrap_or(0.0)
+                        };
                     if *transient {
                         for u_spec in problem.units.values() {
                             if let Some(ref init_t) = u_spec.assigned {
-                                let dem = u_spec
-                                    .target_demand
-                                    .get(init_t)
-                                    .and_then(|m| m.get(resource))
-                                    .or_else(|| u_spec.demand.get(resource))
-                                    .copied()
-                                    .unwrap_or(0.0);
+                                let dem = unit_demand_on(u_spec, init_t);
                                 *target_transient.entry(init_t.as_str()).or_insert(0.0) += dem;
                             }
                         }
                     }
                     for (u_name, t_name) in assignments {
                         if let Some(u_spec) = problem.units.get(u_name) {
-                            let dem = u_spec
-                                .target_demand
-                                .get(t_name)
-                                .and_then(|m| m.get(resource))
-                                .or_else(|| u_spec.demand.get(resource))
-                                .copied()
-                                .unwrap_or(0.0);
+                            let dem = unit_demand_on(u_spec, t_name);
                             *target_used.entry(t_name.as_str()).or_insert(0.0) += dem;
                             if *transient && u_spec.assigned.as_deref() != Some(t_name.as_str()) {
                                 *target_transient.entry(t_name.as_str()).or_insert(0.0) += dem;

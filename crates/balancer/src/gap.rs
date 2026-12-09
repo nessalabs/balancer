@@ -59,31 +59,46 @@ pub fn parse_orlib_file(path: &Path, maximize: bool) -> Result<Vec<GapInstance>,
     let mut it = raw
         .split_whitespace()
         .map(|tok| tok.parse::<i64>().map_err(|e| format!("invalid int '{tok}': {e}")));
-    let mut next = || -> Result<i64, String> {
+    let next_usize = |it: &mut dyn Iterator<Item = Result<i64, String>>,
+                      field: &str|
+     -> Result<usize, String> {
+        let v = it
+            .next()
+            .ok_or_else(|| format!("unexpected EOF reading {field} in {}", path.display()))??;
+        if v < 0 {
+            return Err(format!("negative value {v} for {field} in {}", path.display()));
+        }
+        let u = usize::try_from(v).map_err(|_| format!("value {v} overflows usize for {field}"))?;
+        if u > 1_000_000 {
+            return Err(format!("value {u} exceeds bound for {field} in {}", path.display()));
+        }
+        Ok(u)
+    };
+    let next_i64 = |it: &mut dyn Iterator<Item = Result<i64, String>>| -> Result<i64, String> {
         it.next()
             .ok_or_else(|| format!("unexpected EOF in {}", path.display()))?
     };
 
-    let num_sets = next()? as usize;
+    let num_sets = next_usize(&mut it, "num_sets")?;
     let mut out = Vec::with_capacity(num_sets);
     for p_idx in 0..num_sets {
-        let m = next()? as usize;
-        let n = next()? as usize;
+        let m = next_usize(&mut it, "num_agents")?;
+        let n = next_usize(&mut it, "num_jobs")?;
         let mut costs = vec![vec![0i64; n]; m];
         for row in &mut costs {
             for cell in row.iter_mut() {
-                *cell = next()?;
+                *cell = next_i64(&mut it)?;
             }
         }
         let mut demands = vec![vec![0i64; n]; m];
         for row in &mut demands {
             for cell in row.iter_mut() {
-                *cell = next()?;
+                *cell = next_i64(&mut it)?;
             }
         }
         let mut capacities = Vec::with_capacity(m);
         for _ in 0..m {
-            capacities.push(next()?);
+            capacities.push(next_i64(&mut it)?);
         }
         let exact_optimum = optima.and_then(|arr| arr.get(p_idx).copied());
         out.push(GapInstance {

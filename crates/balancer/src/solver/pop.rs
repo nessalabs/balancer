@@ -84,14 +84,18 @@ fn has_cross_shard_constraints(model: &CompiledModel, k: usize) -> bool {
 }
 
 /// Zero-copy parallel shard solver reading `&CompiledModel` directly with L1-sized per-shard state.
+#[allow(clippy::too_many_arguments)]
 fn solve_shard_zero_copy(
     model: &CompiledModel,
     shard_units: &[usize],
     shard_targets: &[usize],
     global_to_local_t: &[usize],
+    target_to_shard: &[usize],
+    shard_idx: usize,
     shard_elig_groups: &[Vec<usize>],
     k_shards: usize,
     seed: u64,
+    deadline: Option<Instant>,
 ) -> (Vec<(usize, usize)>, u64) {
     let nr = model.num_resources();
     let nt = model.num_tiers();
@@ -188,9 +192,10 @@ fn solve_shard_zero_copy(
                     .cmp(&shard_elig_groups[model.unit_elig_group[b]].len())
             })
             .then_with(|| {
-                let da: f64 = (0..nr).map(|r| model.unit_demand[a * nr + r]).sum();
-                let db: f64 = (0..nr).map(|r| model.unit_demand[b * nr + r]).sum();
-                db.partial_cmp(&da).unwrap_or(Ordering::Equal)
+                model
+                    .sort_demand(b)
+                    .partial_cmp(&model.sort_demand(a))
+                    .unwrap_or(Ordering::Equal)
             })
             .then_with(|| a.cmp(&b))
     });
@@ -198,6 +203,7 @@ fn solve_shard_zero_copy(
     let mut evals: u64 = 0;
     let mut cand_score = vec![0.0_f64; nt];
     let mut best_score = vec![0.0_f64; nt];
+    let mut priority_cands: Vec<usize> = Vec::with_capacity(16);
     let mut rng_state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
     let mut next_rand = || -> usize {
         rng_state = rng_state.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -208,18 +214,59 @@ fn solve_shard_zero_copy(
     };
 
     let sample_cap = 128usize;
-    for &u in &to_place {
+    for (u_step, &u) in to_place.iter().enumerate() {
+        if u_step & 1023 == 0
+            && let Some(dl) = deadline
+            && Instant::now() >= dl
+        {
+            break;
+        }
         let elig = &shard_elig_groups[model.unit_elig_group[u]];
         if elig.is_empty() {
             continue;
         }
         let mut best_lt: Option<usize> = None;
+
+        // When sampling (elig.len() > sample_cap), always inspect the unit's initial target
+        // and any explicit affinity targets in this shard first so stickiness & affinity
+        // preferences are never missed by random sampling.
+        priority_cands.clear();
+        if elig.len() > sample_cap {
+            if let Some(init_gt) = model.initial_assignment[u]
+                && target_to_shard[init_gt] == shard_idx
+                && model.is_statically_eligible(u, init_gt)
+            {
+                let lt = global_to_local_t[init_gt];
+                if lt < local_m {
+                    priority_cands.push(lt);
+                }
+            }
+            if let Some(aff) = model.unit_affinity_sparse.get(u) {
+                for &(aff_gt, _) in aff {
+                    if target_to_shard[aff_gt] == shard_idx
+                        && model.is_statically_eligible(u, aff_gt)
+                    {
+                        let lt = global_to_local_t[aff_gt];
+                        if lt < local_m && !priority_cands.contains(&lt) {
+                            priority_cands.push(lt);
+                        }
+                    }
+                }
+            }
+        }
+
         let check_k = elig.len().min(sample_cap);
-        for idx in 0..check_k {
-            let lt = if elig.len() <= sample_cap {
-                elig[idx]
+        let total_checks = priority_cands.len() + check_k;
+        for idx in 0..total_checks {
+            let lt = if idx < priority_cands.len() {
+                priority_cands[idx]
             } else {
-                elig[next_rand() % elig.len()]
+                let s_idx = idx - priority_cands.len();
+                if elig.len() <= sample_cap {
+                    elig[s_idx]
+                } else {
+                    elig[next_rand() % elig.len()]
+                }
             };
             let gt = shard_targets[lt];
             evals += 1;
@@ -275,6 +322,7 @@ fn solve_shard_zero_copy(
                         unit_exempt,
                         target_has_cap,
                         penalty,
+                        ..
                     } => {
                         if target_has_cap[gt] && !unit_exempt[u] {
                             *penalty
@@ -459,6 +507,7 @@ impl Solver for PopEngine {
                 })
                 .collect();
 
+            let deadline = budget.max_duration.map(|d| start + d);
             let shard_outputs: Vec<(Vec<(usize, usize)>, u64)> = (0..k)
                 .into_par_iter()
                 .map(|s| {
@@ -467,9 +516,12 @@ impl Solver for PopEngine {
                         &shard_units[s],
                         &shard_targets[s],
                         &global_to_local_t,
+                        &target_to_shard,
+                        s,
                         &shard_elig[s],
                         k,
                         budget.seed.wrapping_add(s as u64),
+                        deadline,
                     )
                 })
                 .collect();
