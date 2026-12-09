@@ -73,11 +73,54 @@ let solution = GreedyEngine.solve(&problem, Budget::default())?;
 println!("status={:?} assignments={:?}", solution.status, solution.assignments);
 ```
 
-## Engines & Continual Sessions
+## Engines, Presets & Continual Sessions
 
-Every engine implements `balancer::Solver`:
+Every engine implements `balancer::Solver` (100% safe Rust, zero `unsafe`):
 - **`GreedyEngine`**: Sub-millisecond placement with Priority-first + MRV ordering, $O(D)$ incremental scoring, and lazy candidate-by-candidate explanations.
-- **`LocalSearchEngine`**: Incremental 1-move and 2-swap local search with Tier `-1` violation repair and best-improvement move selection under `MaxChurn`.
-- **`PopEngine`**: Multi-core capability-stratified sharding (`rayon`) for 100k–500k+ unit fleets.
+- **`LocalSearchEngine`**: Incremental 1-move, 2-swap, LAHC, and Adaptive LNS with Phase A0 feasibility repair, `Pack` bin-emptying LNS, and best-improvement move selection under `MaxChurn`.
+- **`SolverPreset`**: Curated defaults (`BalancedStable`, `FastPlace`, `TightPack` with 3-way cycle swaps + 2-for-1 swaps, and `DrainSafely`).
+- **`PopEngine`**: Zero-copy multi-core capability-stratified sharding (`rayon`) for 100k–500k+ unit fleets on a single machine.
 - **`ExhaustiveEngine`**: Exact branch-and-bound solver for small problems and ground-truth oracle for testing heuristic engines.
 - **`Session`**: Stateful in-memory continual placement for live web servers (places newly arriving units in microseconds without recompiling).
+
+## Benchmarks & Evaluations
+
+All results below were measured with `--release` using the generic `balancer` solver (no benchmark-specific heuristics), verified independently by `verify_independent` and — for ROADEF 2012 — Google's official C++ `solution_checker`.
+
+### Public NP-Hard Benchmarks
+
+| Suite | Instances | Budget / Inst | Feasibility | Exact / BKS | Avg Gap | Notes |
+|---|---:|---:|---:|---:|---:|---|
+| **OR-Library GAP** (`gap1`–`gap12`, max) | 60 | 1.0 s (1.30 s total) | **60 / 60** | 14 / 60 | **0.411%** | Exact published mathematical optima |
+| **OR-Library Falkenauer Bin Packing** (`binpack1`–`binpack8`) | 160 | 0.2 s (`TightPack`) | **160 / 160** | 38 / 160 | **0.791%** | **20/20 exact (0.00%)** on `binpack1` (`u120`); **16/20 exact (0.20%)** on `binpack2` (`u250`); avg `+1.0` bin on zero-slack Triplets `t60`–`t249` |
+| **Chu–Beasley Hard GAP** (`gapa`–`gapd`, min, up to 20×200) | 24 | 2.0 s (`TightPack`) | **24 / 24** | 6 / 24 | **1.389%** | **6/6 exact (0.00%)** on `gapa`; 18.6 s total across all 24 instances |
+| **Google ROADEF 2012 `A1`/`A2`** (100–1,000 procs) | 10 | ≤ 5.0 s | **10 / 10 VALID** | — | **4.50%** | Verified by Google's C++ `solution_checker` vs. 300 s 48-team world-best (`a1_1`: 0.0004%, `a1_3`: 0.0003%, `a1_5`: 0.000014%) |
+| **Google ROADEF 2012 `dataB` finals** (`b_1`–`b_3`, 5k–20k procs) | 3 | 10.0 s | **3 / 3 VALID** | — | — | Verified by Google's C++ `solution_checker`; cuts initial cost by **48.6%** (`b_1`), **76.1%** (`b_2`), and **94.0%** (`b_3`) |
+
+### Scale & Online Streaming Latency (2-core Linux VM)
+
+| Workload | Fleet Size | Compile | Solve / Latency | Throughput |
+|---|---|---:|---:|---:|
+| **Streaming `Session`** (10,000 rolling arrivals) | 500 devices | — | p50 **5.63 µs** · p99 **22.39 µs** | **148,002 placements/s** |
+| **Streaming `Session`** (10,000 rolling arrivals) | 5,000 devices | — | p50 **8.09 µs** · p99 **35.50 µs** | **109,776 placements/s** |
+| **Large Batch (`PopEngine`, 4 shards)** | 100,000 units × 2,000 targets | 205 ms | **146 ms** | 87.7M evals/s |
+| **Large Batch (`PopEngine`, 4 shards)** | 500,000 units × 5,000 targets | 1,738 ms | **744 ms** | 86.0M evals/s |
+| **Live `Session` on 500k active fleet** (+100 arrivals) | 500,000 active × 5,000 targets | — | **1.56 µs / arrival** | 641,000 arrivals/s |
+
+### Reproducing Benchmarks
+
+```bash
+# Synthetic scale + 500k x 5k POP + Session benchmark
+cargo run --release -p balancer-cli -- bench --large --shards 4
+
+# Continual online streaming benchmark
+cargo run --release -p balancer-cli -- stream --targets 500 --events 10000
+cargo run --release -p balancer-cli -- stream --targets 5000 --events 10000
+
+# Public datasets (point --dir / --model to downloaded OR-Library or ROADEF files)
+cargo run --release -p balancer-cli -- gap --dir /path/to/gaplib
+cargo run --release -p balancer-cli -- gap --dir /path/to/gaplib --hard --engine tight-pack --timeout-ms 2000
+cargo run --release -p balancer-cli -- binpack --dir /path/to/bpplib --engine tight-pack --timeout-ms 200
+cargo run --release -p balancer-cli -- roadef --model model_b_2.txt --init assignment_b_2.txt --timeout-ms 10000
+```
+
