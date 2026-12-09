@@ -176,13 +176,26 @@ impl Session {
                     }
                     crate::compiled::CompiledGoalKind::Balance {
                         resource_idx,
-                        formula: crate::model::BalanceFormula::Squares,
+                        formula:
+                            crate::model::BalanceFormula::Squares
+                            | crate::model::BalanceFormula::Concentrate,
                     } => {
                         let inv_sq = model.target_cap_inv_sq[t * nr + *resource_idx];
                         if inv_sq > 0.0 {
                             let d = demands[*resource_idx];
                             let cur = state.target_used[t * nr + *resource_idx];
-                            d * (d + 2.0 * cur) * inv_sq
+                            let sq = d * (d + 2.0 * cur) * inv_sq;
+                            if matches!(
+                                g.kind,
+                                crate::compiled::CompiledGoalKind::Balance {
+                                    formula: crate::model::BalanceFormula::Concentrate,
+                                    ..
+                                }
+                            ) {
+                                -sq
+                            } else {
+                                sq
+                            }
                         } else {
                             0.0
                         }
@@ -193,6 +206,23 @@ impl Session {
                         let d = demands[*resource_idx];
                         let cur = state.target_used[slot];
                         (cur + d - soft).max(0.0) - (cur - soft).max(0.0)
+                    }
+                    crate::compiled::CompiledGoalKind::ResourceRatio {
+                        resource_a,
+                        resource_b,
+                        target_ratio,
+                    } => {
+                        let cap_a = model.target_capacity[t * nr + *resource_a];
+                        let cap_b = model.target_capacity[t * nr + *resource_b];
+                        let used_a = state.target_used[t * nr + *resource_a];
+                        let used_b = state.target_used[t * nr + *resource_b];
+                        let d_a = demands[*resource_a];
+                        let d_b = demands[*resource_b];
+                        let before = (*target_ratio * (cap_a - used_a) - (cap_b - used_b)).max(0.0);
+                        let after = (*target_ratio * (cap_a - (used_a + d_a))
+                            - (cap_b - (used_b + d_b)))
+                            .max(0.0);
+                        after - before
                     }
                     crate::compiled::CompiledGoalKind::Pack if state.target_unit_count[t] == 0 => {
                         1.0

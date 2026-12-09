@@ -984,20 +984,42 @@ impl LocalSearchEngine {
                         }
                     } else {
                         picked_targets.clear();
-                        if hot_pool > 0 && target_heat[0].0 > EPSILON {
-                            picked_targets.push(target_heat[rng.range(hot_pool)].1);
-                            if hot_pool > 1 {
-                                let t2 = target_heat[rng.range(hot_pool)].1;
-                                if !picked_targets.contains(&t2) {
-                                    picked_targets.push(t2);
+                        if model.has_pack_goal && trial.is_multiple_of(3) {
+                            // Consolidation LNS mode: pick 1-2 lightest non-empty targets (to
+                            // empty them) plus 1-2 random active targets to repack together.
+                            for &(_, t) in target_heat.iter().rev() {
+                                if !target_units[t].is_empty() && !picked_targets.contains(&t) {
+                                    picked_targets.push(t);
+                                    if picked_targets.len() >= 2 {
+                                        break;
+                                    }
                                 }
                             }
-                        }
-                        let extra = 1 + (trial % 3);
-                        for _ in 0..extra {
-                            let rt = rng.range(model.num_targets());
-                            if !model.drained[rt] && !picked_targets.contains(&rt) {
-                                picked_targets.push(rt);
+                            for _ in 0..2 {
+                                let rt = rng.range(model.num_targets());
+                                if !model.drained[rt]
+                                    && !target_units[rt].is_empty()
+                                    && !picked_targets.contains(&rt)
+                                {
+                                    picked_targets.push(rt);
+                                }
+                            }
+                        } else {
+                            if hot_pool > 0 && target_heat[0].0 > EPSILON {
+                                picked_targets.push(target_heat[rng.range(hot_pool)].1);
+                                if hot_pool > 1 {
+                                    let t2 = target_heat[rng.range(hot_pool)].1;
+                                    if !picked_targets.contains(&t2) {
+                                        picked_targets.push(t2);
+                                    }
+                                }
+                            }
+                            let extra = 1 + (trial % 3);
+                            for _ in 0..extra {
+                                let rt = rng.range(model.num_targets());
+                                if !model.drained[rt] && !picked_targets.contains(&rt) {
+                                    picked_targets.push(rt);
+                                }
                             }
                         }
                         for &t in &picked_targets {

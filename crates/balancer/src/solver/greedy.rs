@@ -125,7 +125,7 @@ impl GreedyEngine {
                 let elig = model.eligible_targets_for(u);
                 // For very large target pools (> 256 eligible targets), sample a deterministic
                 // strided window of 128 targets + any sparse affinity targets to stay O(N).
-                let use_window = elig.len() > 256;
+                let use_window = elig.len() > 512;
                 let window_len = if use_window { 128 } else { elig.len() };
                 let stride = if use_window {
                     (elig.len() / window_len).max(1)
@@ -186,6 +186,16 @@ impl GreedyEngine {
                     for k in 0..window_len {
                         let t = elig[(offset + k * stride) % elig.len()];
                         eval_target(t, state, &mut best_target, &mut best_score);
+                    }
+                    // If the sampled window was saturated, fall back to a linear scan to guarantee
+                    // Greedy never drops a unit when a feasible target exists.
+                    if best_target.is_none() {
+                        for &t in elig {
+                            eval_target(t, state, &mut best_target, &mut best_score);
+                            if best_target.is_some() {
+                                break;
+                            }
+                        }
                     }
                 } else {
                     for &t in elig {

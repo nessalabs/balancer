@@ -205,6 +205,11 @@ pub enum CompiledGoalKind {
     SoftCapacity {
         resource_idx: usize,
     },
+    ResourceRatio {
+        resource_a: usize,
+        resource_b: usize,
+        target_ratio: f64,
+    },
     Pack,
     MinimizeMovement,
     DampingMoveCost {
@@ -265,6 +270,7 @@ pub struct CompiledModel {
     /// Table lengths `num_groups * num_scopes` for each compiled `Depend` constraint.
     pub depend_table_sizes: Vec<usize>,
     pub has_non_separable_goals: bool,
+    pub has_pack_goal: bool,
     pub tier_priorities: Vec<u32>,
     pub goals: Vec<CompiledGoal>,
     pub damping_min_improvement: f64,
@@ -343,6 +349,18 @@ impl CompiledModel {
                     if !resource_set.contains(resource) =>
                 {
                     resource_set.insert(resource.clone());
+                }
+                GoalKind::ResourceRatio {
+                    resource_a,
+                    resource_b,
+                    ..
+                } => {
+                    if !resource_set.contains(resource_a) {
+                        resource_set.insert(resource_a.clone());
+                    }
+                    if !resource_set.contains(resource_b) {
+                        resource_set.insert(resource_b.clone());
+                    }
                 }
                 _ => {}
             }
@@ -1194,7 +1212,7 @@ impl CompiledModel {
                 }
                 GoalKind::Affinity => CompiledGoalKind::Affinity,
                 GoalKind::Balance { resource, formula } => {
-                    if !matches!(formula, BalanceFormula::Squares) {
+                    if !matches!(formula, BalanceFormula::Squares | BalanceFormula::Concentrate) {
                         has_non_separable_goals = true;
                     }
                     CompiledGoalKind::Balance {
@@ -1205,6 +1223,24 @@ impl CompiledModel {
                 GoalKind::SoftCapacity { resource } => CompiledGoalKind::SoftCapacity {
                     resource_idx: resource_index[resource],
                 },
+                GoalKind::ResourceRatio {
+                    resource_a,
+                    resource_b,
+                    target_ratio,
+                } => {
+                    if !target_ratio.is_finite() || *target_ratio < 0.0 {
+                        return Err(CompileError::InvalidGoal {
+                            detail: format!(
+                                "resource_ratio target_ratio must be finite and >= 0, got {target_ratio}"
+                            ),
+                        });
+                    }
+                    CompiledGoalKind::ResourceRatio {
+                        resource_a: resource_index[resource_a],
+                        resource_b: resource_index[resource_b],
+                        target_ratio: *target_ratio,
+                    }
+                }
                 GoalKind::Pack => CompiledGoalKind::Pack,
                 GoalKind::MinimizeMovement => CompiledGoalKind::MinimizeMovement,
             };
@@ -1224,6 +1260,10 @@ impl CompiledModel {
                 kind: CompiledGoalKind::DampingMoveCost { base_penalty },
             });
         }
+
+        let has_pack_goal = goals
+            .iter()
+            .any(|g| matches!(g.kind, CompiledGoalKind::Pack));
 
         let mode = problem.mode;
         Ok(Self {
@@ -1260,6 +1300,7 @@ impl CompiledModel {
             num_quotas,
             depend_table_sizes,
             has_non_separable_goals,
+            has_pack_goal,
             tier_priorities,
             goals,
             damping_min_improvement,
@@ -1433,10 +1474,31 @@ pub struct AssignmentState {
 
 impl AssignmentState {
     pub fn new(model: &CompiledModel) -> Self {
+        let nr = model.num_resources();
+        let mut separable_scores = vec![0.0; model.num_tiers()];
+        for g in &model.goals {
+            if let CompiledGoalKind::ResourceRatio {
+                resource_a,
+                resource_b,
+                target_ratio,
+            } = &g.kind
+            {
+                let mut base = 0.0_f64;
+                for t in 0..model.num_targets() {
+                    if model.drained[t] {
+                        continue;
+                    }
+                    let cap_a = model.target_capacity[t * nr + *resource_a];
+                    let cap_b = model.target_capacity[t * nr + *resource_b];
+                    base += (*target_ratio * cap_a - cap_b).max(0.0);
+                }
+                separable_scores[g.tier_idx] += base * g.weight;
+            }
+        }
         Self {
             unit_to_target: vec![None; model.num_units()],
-            target_used: vec![0.0; model.num_targets() * model.num_resources()],
-            target_transient_incoming: vec![0.0; model.num_targets() * model.num_resources()],
+            target_used: vec![0.0; model.num_targets() * nr],
+            target_transient_incoming: vec![0.0; model.num_targets() * nr],
             target_unit_count: vec![0; model.num_targets()],
             quota_used: vec![0.0; model.num_quotas],
             depend_counts: model
@@ -1447,7 +1509,7 @@ impl AssignmentState {
             total_moves: 0,
             outgoing_moves: vec![0; model.num_targets()],
             incoming_moves: vec![0; model.num_targets()],
-            separable_scores: vec![0.0; model.num_tiers()],
+            separable_scores,
         }
     }
 
@@ -1493,7 +1555,7 @@ impl AssignmentState {
                 CompiledGoalKind::Affinity => -model.affinity_for(u, t),
                 CompiledGoalKind::Balance {
                     resource_idx,
-                    formula: BalanceFormula::Squares,
+                    formula: BalanceFormula::Squares | BalanceFormula::Concentrate,
                 } => {
                     if model.drained[t] {
                         0.0
@@ -1502,7 +1564,18 @@ impl AssignmentState {
                         if inv_sq > 0.0 {
                             let d = model.demand_on(u, t, *resource_idx);
                             let cur = self.target_used[t * nr + *resource_idx];
-                            d * (d + 2.0 * cur) * inv_sq
+                            let sq = d * (d + 2.0 * cur) * inv_sq;
+                            if matches!(
+                                g.kind,
+                                CompiledGoalKind::Balance {
+                                    formula: BalanceFormula::Concentrate,
+                                    ..
+                                }
+                            ) {
+                                -sq
+                            } else {
+                                sq
+                            }
                         } else {
                             0.0
                         }
@@ -1518,6 +1591,29 @@ impl AssignmentState {
                         let d = model.demand_on(u, t, *resource_idx);
                         let cur = self.target_used[slot];
                         (cur + d - soft).max(0.0) - (cur - soft).max(0.0)
+                    }
+                }
+                CompiledGoalKind::ResourceRatio {
+                    resource_a,
+                    resource_b,
+                    target_ratio,
+                } => {
+                    if model.drained[t] {
+                        0.0
+                    } else {
+                        let slot_a = t * nr + *resource_a;
+                        let slot_b = t * nr + *resource_b;
+                        let cap_a = model.target_capacity[slot_a];
+                        let cap_b = model.target_capacity[slot_b];
+                        let used_a = self.target_used[slot_a];
+                        let used_b = self.target_used[slot_b];
+                        let d_a = model.demand_on(u, t, *resource_a);
+                        let d_b = model.demand_on(u, t, *resource_b);
+                        let before = (*target_ratio * (cap_a - used_a) - (cap_b - used_b)).max(0.0);
+                        let after = (*target_ratio * (cap_a - (used_a + d_a))
+                            - (cap_b - (used_b + d_b)))
+                            .max(0.0);
+                        after - before
                     }
                 }
                 CompiledGoalKind::Pack => {
@@ -2300,7 +2396,7 @@ impl AssignmentState {
             } = &g.kind
             {
                 let raw = match formula {
-                    BalanceFormula::Squares => continue,
+                    BalanceFormula::Squares | BalanceFormula::Concentrate => continue,
                     BalanceFormula::Max => {
                         let mut mx = 0.0_f64;
                         for t in 0..model.num_targets() {

@@ -557,6 +557,19 @@ impl RoadefInstance {
                 });
             }
         }
+        for bc in &self.balance_costs {
+            if bc.weight > 0 {
+                goals.push(GoalSpec {
+                    priority: 0,
+                    weight: bc.weight as f64,
+                    kind: GoalKind::ResourceRatio {
+                        resource_a: format!("r{}", bc.r1),
+                        resource_b: format!("r{}", bc.r2),
+                        target_ratio: bc.target as f64,
+                    },
+                });
+            }
+        }
         if has_mmc {
             goals.push(GoalSpec {
                 priority: 0,

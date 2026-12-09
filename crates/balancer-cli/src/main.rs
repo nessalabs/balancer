@@ -148,6 +148,21 @@ enum Commands {
         #[arg(long, default_value_t = 1000)]
         timeout_ms: u64,
     },
+    /// Benchmark against OR-Library Falkenauer Bin Packing instances (binpack1..binpack8).
+    Binpack {
+        /// Directory containing binpack1.txt .. binpack8.txt.
+        #[arg(long)]
+        dir: PathBuf,
+        /// Optional filter: "uniform" (binpack1..4), "triplets" (binpack5..8), or "all".
+        #[arg(long, default_value = "all")]
+        suite: String,
+        /// Solver engine to use.
+        #[arg(long, value_enum, default_value_t = EngineArg::TightPack)]
+        engine: EngineArg,
+        /// Time budget in milliseconds per instance.
+        #[arg(long, default_value_t = 500)]
+        timeout_ms: u64,
+    },
     /// Benchmark continual online placement latency and utilization balance on a streaming trace.
     Stream {
         /// Number of heterogeneous devices in the fleet.
@@ -594,6 +609,101 @@ fn main() -> ExitCode {
             };
             println!(
                 "\nSUMMARY: {feasible_count}/{total_inst} feasible | {exact_hits}/{total_inst} MATCHED/BEAT BKS | avg gap (feasible) = {avg_gap:.3}% | total time = {total_ms:.1} ms"
+            );
+            ExitCode::SUCCESS
+        }
+        Commands::Binpack {
+            dir,
+            suite,
+            engine,
+            timeout_ms,
+        } => {
+            let files: Vec<&str> = match suite.as_str() {
+                "uniform" => vec!["binpack1", "binpack2", "binpack3", "binpack4"],
+                "triplets" => vec!["binpack5", "binpack6", "binpack7", "binpack8"],
+                _ => vec![
+                    "binpack1", "binpack2", "binpack3", "binpack4", "binpack5", "binpack6",
+                    "binpack7", "binpack8",
+                ],
+            };
+            println!(
+                "{:<10} {:>6} {:>7} {:>6} {:>6} {:>7} {:>9}",
+                "File", "Insts", "Feas", "Exact", "Avg+B", "Gap%", "Time(ms)"
+            );
+            let mut grand_total = 0usize;
+            let mut grand_feas = 0usize;
+            let mut grand_exact = 0usize;
+            let mut grand_extra_bins = 0usize;
+            let mut grand_opt_bins = 0usize;
+            let mut grand_ms = 0.0_f64;
+
+            for stem in files {
+                let path = dir.join(format!("{stem}.txt"));
+                let instances = match balancer::binpack::parse_orlib_binpack_file(&path) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("skipping {}: {e}", path.display());
+                        continue;
+                    }
+                };
+                let mut f_feas = 0usize;
+                let mut f_exact = 0usize;
+                let mut f_extra = 0usize;
+                let mut f_opt = 0usize;
+                let mut f_ms = 0.0_f64;
+
+                for inst in &instances {
+                    let problem = inst.to_balancer_problem();
+                    let t0 = Instant::now();
+                    let sol = match run_solver(&problem, engine, timeout_ms, false) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            eprintln!("solve error on {}: {e}", inst.name);
+                            continue;
+                        }
+                    };
+                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    f_ms += ms;
+                    let (ok, bins) = inst.evaluate_solution(&sol);
+                    if ok {
+                        f_feas += 1;
+                        f_opt += inst.best_known_bins;
+                        if bins <= inst.best_known_bins {
+                            f_exact += 1;
+                        } else {
+                            f_extra += bins - inst.best_known_bins;
+                        }
+                    }
+                }
+                let n = instances.len();
+                grand_total += n;
+                grand_feas += f_feas;
+                grand_exact += f_exact;
+                grand_extra_bins += f_extra;
+                grand_opt_bins += f_opt;
+                grand_ms += f_ms;
+                let avg_extra = if f_feas > 0 {
+                    f_extra as f64 / f_feas as f64
+                } else {
+                    0.0
+                };
+                let gap_pct = if f_opt > 0 {
+                    100.0 * (f_extra as f64) / (f_opt as f64)
+                } else {
+                    0.0
+                };
+                println!(
+                    "{:<10} {:>6} {:>4}/{:<2} {:>3}/{:<2} {:>6.2} {:>6.2}% {:>9.1}",
+                    stem, n, f_feas, n, f_exact, n, avg_extra, gap_pct, f_ms
+                );
+            }
+            let grand_gap = if grand_opt_bins > 0 {
+                100.0 * (grand_extra_bins as f64) / (grand_opt_bins as f64)
+            } else {
+                0.0
+            };
+            println!(
+                "\nSUMMARY: {grand_feas}/{grand_total} feasible | {grand_exact}/{grand_total} EXACT OPTIMA | total extra bins = +{grand_extra_bins} ({grand_gap:.3}% gap) | total time = {grand_ms:.1} ms"
             );
             ExitCode::SUCCESS
         }

@@ -585,6 +585,10 @@ pub enum BalanceFormula {
     /// Sum of squared utilizations (penalizes hot spots more strongly).
     #[default]
     Squares,
+    /// Negative sum of squared utilizations (`-sum_t (used/cap)^2`): exact mathematical dual of
+    /// `Squares` that concentrates load into fuller targets (Best-Fit-Decreasing + bin-emptying
+    /// gradient when paired under [`GoalKind::Pack`]).
+    Concentrate,
     /// Peak utilization across all targets.
     Max,
 }
@@ -661,6 +665,15 @@ pub enum GoalKind {
     /// Penalizes usage exceeding each target's `soft_capacity[resource]` (`max(0, used - soft)`).
     /// Useful for keeping devices within a comfortable safety headroom before spilling over.
     SoftCapacity { resource: String },
+    /// Penalizes stranded residual resource imbalance across targets:
+    /// `sum_t max(0, target_ratio * avail(t, resource_a) - avail(t, resource_b))`
+    /// where `avail(t, r) = capacity(t, r) - used(t, r)`.
+    /// Prevents leaving unusable RAM when CPU is exhausted (or vice versa).
+    ResourceRatio {
+        resource_a: String,
+        resource_b: String,
+        target_ratio: f64,
+    },
     /// Minimizes the number of active targets hosting at least one unit.
     Pack,
     /// Minimizes weighted movement of already-assigned units (`1.0 + unit.stickiness` per move).

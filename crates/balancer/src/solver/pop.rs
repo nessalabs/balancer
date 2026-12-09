@@ -333,13 +333,24 @@ fn solve_shard_zero_copy(
                     CompiledGoalKind::Affinity => -model.affinity_for(u, gt),
                     CompiledGoalKind::Balance {
                         resource_idx,
-                        formula: BalanceFormula::Squares,
+                        formula: BalanceFormula::Squares | BalanceFormula::Concentrate,
                     } => {
                         let inv_sq = model.target_cap_inv_sq[gt * nr + *resource_idx];
                         if inv_sq > 0.0 {
                             let d = model.unit_demand[u * nr + *resource_idx];
                             let cur = local_used[lt * nr + *resource_idx];
-                            d * (d + 2.0 * cur) * inv_sq
+                            let sq = d * (d + 2.0 * cur) * inv_sq;
+                            if matches!(
+                                g.kind,
+                                CompiledGoalKind::Balance {
+                                    formula: BalanceFormula::Concentrate,
+                                    ..
+                                }
+                            ) {
+                                -sq
+                            } else {
+                                sq
+                            }
                         } else {
                             0.0
                         }
@@ -349,6 +360,23 @@ fn solve_shard_zero_copy(
                         let d = model.unit_demand[u * nr + *resource_idx];
                         let cur = local_used[lt * nr + *resource_idx];
                         (cur + d - soft).max(0.0) - (cur - soft).max(0.0)
+                    }
+                    CompiledGoalKind::ResourceRatio {
+                        resource_a,
+                        resource_b,
+                        target_ratio,
+                    } => {
+                        let cap_a = model.target_capacity[gt * nr + *resource_a];
+                        let cap_b = model.target_capacity[gt * nr + *resource_b];
+                        let used_a = local_used[lt * nr + *resource_a];
+                        let used_b = local_used[lt * nr + *resource_b];
+                        let d_a = model.unit_demand[u * nr + *resource_a];
+                        let d_b = model.unit_demand[u * nr + *resource_b];
+                        let before = (*target_ratio * (cap_a - used_a) - (cap_b - used_b)).max(0.0);
+                        let after = (*target_ratio * (cap_a - (used_a + d_a))
+                            - (cap_b - (used_b + d_b)))
+                            .max(0.0);
+                        after - before
                     }
                     CompiledGoalKind::Pack => {
                         if local_unit_count[lt] == 0 {

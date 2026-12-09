@@ -1,3 +1,4 @@
+pub mod binpack;
 pub mod builder;
 pub mod compiled;
 pub mod gap;

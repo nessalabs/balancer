@@ -1139,4 +1139,109 @@ fn session_respects_reserve_specialized_exemption_and_rejects_negative_demand() 
     assert_eq!(session.place_unit("nan-1", &nan), None);
 }
 
+#[test]
+fn balance_concentrate_packs_into_fewest_targets_with_exact_separable_score() {
+    use balancer::{GoalKind, GoalSpec, LocalSearchEngine};
+
+    // 4 bins of capacity 10, 6 items: [6, 5, 5, 4, 5, 5] -> exact optimum is 3 full bins (6+4, 5+5, 5+5).
+    let problem = Problem::builder()
+        .target("b0")
+        .capacity([("size", 10.0)])
+        .done()
+        .target("b1")
+        .capacity([("size", 10.0)])
+        .done()
+        .target("b2")
+        .capacity([("size", 10.0)])
+        .done()
+        .target("b3")
+        .capacity([("size", 10.0)])
+        .done()
+        .unit("i0")
+        .demand([("size", 6.0)])
+        .done()
+        .unit("i1")
+        .demand([("size", 5.0)])
+        .done()
+        .unit("i2")
+        .demand([("size", 5.0)])
+        .done()
+        .unit("i3")
+        .demand([("size", 4.0)])
+        .done()
+        .unit("i4")
+        .demand([("size", 5.0)])
+        .done()
+        .unit("i5")
+        .demand([("size", 5.0)])
+        .done()
+        .capacity_limit("size", 1.0)
+        .goal(GoalSpec {
+            priority: 0,
+            weight: 1.0,
+            kind: GoalKind::Pack,
+        })
+        .goal(GoalSpec {
+            priority: 1,
+            weight: 1.0,
+            kind: GoalKind::Balance {
+                resource: "size".to_string(),
+                formula: BalanceFormula::Concentrate,
+            },
+        })
+        .build();
+
+    let sol = LocalSearchEngine.solve(&problem, Budget::millis(200)).unwrap();
+    assert_eq!(sol.status, SolveStatus::Feasible);
+    assert!(sol.violations.is_empty());
+    let active_bins: std::collections::BTreeSet<&String> = sol.assignments.values().collect();
+    assert_eq!(active_bins.len(), 3, "expected 3 full bins, got {:?}", sol.assignments);
+}
+
+#[test]
+fn resource_ratio_eliminates_stranded_headroom_and_matches_exact_score() {
+    use balancer::{GoalKind, GoalSpec};
+
+    // Two identical hosts: 10 CPU, 20 RAM. Target ratio: avail(RAM) >= 2 * avail(CPU).
+    // Unit u1 uses (4 CPU, 0 RAM), u2 uses (0 CPU, 8 RAM).
+    // Putting u1 and u2 on the SAME host leaves (6 CPU, 12 RAM) -> 2*6 - 12 = 0 stranded!
+    // Putting them on DIFFERENT hosts leaves (6 CPU, 20 RAM) + (10 CPU, 12 RAM) -> 0 + (20-12) = 8 stranded!
+    let problem = Problem::builder()
+        .target("h0")
+        .capacity([("cpu", 10.0), ("ram", 20.0)])
+        .done()
+        .target("h1")
+        .capacity([("cpu", 10.0), ("ram", 20.0)])
+        .done()
+        .unit("u1")
+        .demand([("cpu", 4.0), ("ram", 0.0)])
+        .done()
+        .unit("u2")
+        .demand([("cpu", 0.0), ("ram", 8.0)])
+        .done()
+        .capacity_limit("cpu", 1.0)
+        .capacity_limit("ram", 1.0)
+        .goal(GoalSpec {
+            priority: 0,
+            weight: 1.0,
+            kind: GoalKind::ResourceRatio {
+                resource_a: "cpu".to_string(),
+                resource_b: "ram".to_string(),
+                target_ratio: 2.0,
+            },
+        })
+        .build();
+
+    let sol = ExhaustiveEngine.solve(&problem, Budget::millis(200)).unwrap();
+    assert_eq!(sol.status, SolveStatus::Optimal);
+    assert!(sol.violations.is_empty());
+    assert_eq!(sol.assignments["u1"], sol.assignments["u2"]);
+    assert!(
+        sol.objective.tiers[&0].abs() < 1e-9,
+        "expected 0 stranded ratio penalty, got {:?}",
+        sol.objective.tiers
+    );
+}
+
+
 
