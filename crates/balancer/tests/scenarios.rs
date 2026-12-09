@@ -139,7 +139,7 @@ fn spread_and_colocate_constraints_are_enforced_and_verified() {
             on_target_label: None,
         })
         .capacity_limit("cpu", 1.0)
-        .balance(0, 1.0, "cpu", BalanceFormula::Squares)
+        .goal(balancer::GoalSpec::balance("cpu", BalanceFormula::Squares).priority(0))
         .build();
 
     let sol = ExhaustiveEngine.solve(&problem, Budget::default()).unwrap();
@@ -151,7 +151,7 @@ fn spread_and_colocate_constraints_are_enforced_and_verified() {
 
 #[test]
 fn task_property_rules_colocate_mac_issues_on_same_machine_type() {
-    use balancer::{LabelValue, UnitExpr};
+    use balancer::{GoalSpec, LabelValue, UnitExpr};
 
     let problem = Problem::builder()
         .target("mac-studio-1")
@@ -219,7 +219,7 @@ fn task_property_rules_colocate_mac_issues_on_same_machine_type() {
         )
         .capacity_limit("cpu", 1.0)
         .capacity_limit("ram_gb", 1.0)
-        .balance(0, 1.0, "ram_gb", BalanceFormula::Squares)
+        .goal(GoalSpec::balance("ram_gb", BalanceFormula::Squares).priority(0))
         .build();
 
     for engine_name in ["greedy", "exhaustive"] {
@@ -248,6 +248,216 @@ fn task_property_rules_colocate_mac_issues_on_same_machine_type() {
     let yaml = problem.to_yaml().unwrap();
     let parsed = Problem::from_yaml(&yaml).unwrap();
     assert_eq!(problem, parsed);
+}
+
+#[test]
+fn consistent_hash_keeps_project_threads_on_same_home_machine_with_bounded_spillover() {
+    use balancer::GoalSpec;
+
+    // 3 machines of 8 CPU each; 3 threads of `nessa-agent` (4 CPU each).
+    // Capacity limit = 1.0 (8 CPU per machine), so the first 2 threads land on the exact same
+    // deterministic home machine, and the 3rd spills to the deterministic 2nd-choice machine!
+    let problem = Problem::builder()
+        .target("dev-a")
+        .capacity([("cpu", 8.0)])
+        .done()
+        .target("dev-b")
+        .capacity([("cpu", 8.0)])
+        .done()
+        .target("dev-c")
+        .capacity([("cpu", 8.0)])
+        .done()
+        .unit("t1")
+        .demand([("cpu", 4.0)])
+        .label("project", "nessa-agent")
+        .done()
+        .unit("t2")
+        .demand([("cpu", 4.0)])
+        .label("project", "nessa-agent")
+        .done()
+        .unit("t3")
+        .demand([("cpu", 4.0)])
+        .label("project", "nessa-agent")
+        .done()
+        .capacity_limit("cpu", 1.0)
+        .goal(GoalSpec::consistent_hash("label.project").priority(0))
+        .goal(GoalSpec::balance("cpu", BalanceFormula::Squares).priority(1))
+        .build();
+
+    let sol1 = GreedyEngine.solve(&problem, Budget::default()).unwrap();
+    let sol2 = GreedyEngine.solve(&problem, Budget::default()).unwrap();
+    assert_eq!(sol1.assignments, sol2.assignments);
+    // t1 and t2 share the exact same home machine; t3 spills over deterministically.
+    assert_eq!(sol1.assignments["t1"], sol1.assignments["t2"]);
+    assert_ne!(sol1.assignments["t1"], sol1.assignments["t3"]);
+}
+
+#[test]
+fn damping_hysteresis_stops_oscillation_on_small_jitter_but_rebalances_large_imbalance() {
+    use balancer::{DampingSpec, GoalSpec, SolveMode};
+
+    // Small imbalance: dev-a has 5 CPU (50%), dev-b has 4 CPU (40%).
+    // Rebalancing improves squared util by only 0.01 < min_improvement (0.10) -> 0 moves!
+    let small_jitter = Problem::builder()
+        .mode(SolveMode::Rebalance)
+        .target("dev-a")
+        .capacity([("cpu", 10.0)])
+        .done()
+        .target("dev-b")
+        .capacity([("cpu", 10.0)])
+        .done()
+        .unit("u1")
+        .demand([("cpu", 5.0)])
+        .assigned("dev-a")
+        .done()
+        .unit("u2")
+        .demand([("cpu", 4.0)])
+        .assigned("dev-b")
+        .done()
+        .unit("u3")
+        .demand([("cpu", 1.0)])
+        .assigned("dev-a")
+        .done()
+        .capacity_limit("cpu", 1.0)
+        .goal(GoalSpec::balance("cpu", BalanceFormula::Squares).priority(0))
+        .damping(DampingSpec::new().min_improvement(0.10))
+        .build();
+
+    let sol_jitter = ExhaustiveEngine
+        .solve(&small_jitter, Budget::default())
+        .unwrap();
+    assert!(sol_jitter.violations.is_empty());
+    assert!(
+        sol_jitter.moves.is_empty(),
+        "expected hysteresis to suppress small jitter moves, got {:?}",
+        sol_jitter.moves
+    );
+    assert!(sol_jitter.explanation.damping_note.is_some());
+
+    // Large imbalance: dev-a has 9 CPU (90%), dev-b has 0 CPU (0%).
+    // Squared util drops from 0.81 to 0.41 (improvement 0.40 >= 0.10) -> rebalances!
+    let big_imbalance = Problem::builder()
+        .mode(SolveMode::Rebalance)
+        .target("dev-a")
+        .capacity([("cpu", 10.0)])
+        .done()
+        .target("dev-b")
+        .capacity([("cpu", 10.0)])
+        .done()
+        .unit("u1")
+        .demand([("cpu", 5.0)])
+        .assigned("dev-a")
+        .done()
+        .unit("u2")
+        .demand([("cpu", 4.0)])
+        .assigned("dev-a")
+        .done()
+        .capacity_limit("cpu", 1.0)
+        .goal(GoalSpec::balance("cpu", BalanceFormula::Squares).priority(0))
+        .damping(DampingSpec::new().min_improvement(0.10))
+        .build();
+
+    let sol_big = ExhaustiveEngine
+        .solve(&big_imbalance, Budget::default())
+        .unwrap();
+    assert_eq!(sol_big.status, SolveStatus::Optimal);
+    assert_eq!(sol_big.moves.len(), 1);
+    assert!(sol_big.explanation.damping_note.is_none());
+}
+
+#[test]
+fn max_churn_caps_moves_per_rebalance_step() {
+    use balancer::{GoalSpec, SolveMode};
+
+    // 4 units all initially on dev-a (100% CPU), dev-b empty (0% CPU).
+    // Without MaxChurn, 2 units would move to reach 50/50. With max_total_moves = 1, only 1 moves.
+    let problem = Problem::builder()
+        .mode(SolveMode::Rebalance)
+        .target("dev-a")
+        .capacity([("cpu", 16.0)])
+        .done()
+        .target("dev-b")
+        .capacity([("cpu", 16.0)])
+        .done()
+        .unit("u1")
+        .demand([("cpu", 4.0)])
+        .assigned("dev-a")
+        .done()
+        .unit("u2")
+        .demand([("cpu", 4.0)])
+        .assigned("dev-a")
+        .done()
+        .unit("u3")
+        .demand([("cpu", 4.0)])
+        .assigned("dev-a")
+        .done()
+        .unit("u4")
+        .demand([("cpu", 4.0)])
+        .assigned("dev-a")
+        .done()
+        .capacity_limit("cpu", 1.0)
+        .max_churn(Some(1), None)
+        .goal(GoalSpec::balance("cpu", BalanceFormula::Squares).priority(0))
+        .build();
+
+    let sol = ExhaustiveEngine.solve(&problem, Budget::default()).unwrap();
+    assert_eq!(sol.status, SolveStatus::Optimal);
+    assert!(sol.violations.is_empty());
+    assert_eq!(sol.moves.len(), 1);
+}
+
+#[test]
+fn cooldown_blocks_voluntary_rebalance_but_allows_drain_evacuation() {
+    use balancer::{GoalSpec, SolveMode};
+
+    // Voluntary rebalance: u1 is on cooldown on dev-a, so it stays put even though dev-b is empty.
+    let voluntary = Problem::builder()
+        .mode(SolveMode::Rebalance)
+        .target("dev-a")
+        .capacity([("cpu", 10.0)])
+        .done()
+        .target("dev-b")
+        .capacity([("cpu", 10.0)])
+        .done()
+        .unit("u1")
+        .demand([("cpu", 5.0)])
+        .assigned("dev-a")
+        .cooldown(true)
+        .done()
+        .unit("u2")
+        .demand([("cpu", 5.0)])
+        .assigned("dev-a")
+        .cooldown(true)
+        .done()
+        .capacity_limit("cpu", 1.0)
+        .goal(GoalSpec::balance("cpu", BalanceFormula::Squares).priority(0))
+        .build();
+
+    let sol_vol = GreedyEngine.solve(&voluntary, Budget::default()).unwrap();
+    assert!(sol_vol.violations.is_empty());
+    assert!(sol_vol.moves.is_empty());
+
+    // Emergency drain: dev-a is draining, so cooldown units MUST evacuate to dev-b.
+    let emergency = Problem::builder()
+        .mode(SolveMode::Rebalance)
+        .target("dev-a")
+        .capacity([("cpu", 10.0)])
+        .done()
+        .target("dev-b")
+        .capacity([("cpu", 10.0)])
+        .done()
+        .unit("u1")
+        .demand([("cpu", 5.0)])
+        .assigned("dev-a")
+        .cooldown(true)
+        .done()
+        .drain(["dev-a"])
+        .capacity_limit("cpu", 1.0)
+        .build();
+
+    let sol_drain = GreedyEngine.solve(&emergency, Budget::default()).unwrap();
+    assert!(sol_drain.violations.is_empty());
+    assert_eq!(sol_drain.assignments["u1"], "dev-b");
 }
 
 #[test]

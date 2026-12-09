@@ -19,6 +19,28 @@ pub struct Problem {
     pub constraints: Vec<ConstraintSpec>,
     #[serde(default)]
     pub goals: Vec<GoalSpec>,
+    #[serde(default)]
+    pub damping: Option<DampingSpec>,
+}
+
+/// Anti-oscillation and placement-stability policy.
+///
+/// Prevents thrashing/ping-ponging when load fluctuates slightly:
+/// - `move_penalty`: switching cost added per moved unit (on top of each unit's `stickiness`),
+///   evaluated in `penalty_priority` (defaults to the highest-numbered goal tier so it trades off
+///   directly against load balancing, or can be set explicitly).
+/// - `min_improvement`: hysteresis deadband — if the initial assignment is already feasible and
+///   the candidate solution improves the leading changed tier by less than `min_improvement`, the
+///   solver keeps the initial assignment (0 moves).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DampingSpec {
+    #[serde(default)]
+    pub move_penalty: f64,
+    #[serde(default)]
+    pub min_improvement: f64,
+    #[serde(default)]
+    pub penalty_priority: Option<u32>,
 }
 
 fn default_version() -> u32 {
@@ -98,6 +120,14 @@ pub struct UnitSpec {
     pub assigned: Option<String>,
     #[serde(default)]
     pub pinned: bool,
+    /// Temporary anti-oscillation lock: prevents voluntary rebalancing moves (e.g. for a thread
+    /// that just moved), while still allowing emergency evacuation if its target is `Drain`ed.
+    #[serde(default)]
+    pub cooldown: bool,
+    /// Extra per-unit resistance to moving away from `assigned` (added to `damping.move_penalty`
+    /// and `MinimizeMovement`).
+    #[serde(default)]
+    pub stickiness: f64,
     #[serde(default)]
     pub require: Vec<LabelExpr>,
     #[serde(default)]
@@ -496,6 +526,14 @@ pub enum ConstraintSpec {
     },
     /// Evacuates and forbids placing any unit onto the listed targets.
     Drain { targets: Vec<String> },
+    /// Caps the number of already-assigned units allowed to move during a single solve
+    /// (prevents thundering-herd churn during rebalancing).
+    MaxChurn {
+        #[serde(default)]
+        max_total_moves: Option<usize>,
+        #[serde(default)]
+        max_moves_per_target: Option<usize>,
+    },
 }
 
 /// Formula used by [`GoalKind::Balance`] to measure utilization imbalance across targets.
@@ -539,6 +577,10 @@ fn default_reserve_penalty() -> f64 {
     10.0
 }
 
+fn default_hash_key_field() -> String {
+    "name".to_string()
+}
+
 /// Built-in optimization goal kinds.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -560,6 +602,14 @@ pub enum GoalKind {
         #[serde(default = "default_reserve_penalty")]
         penalty: f64,
     },
+    /// Rendezvous (Highest Random Weight) consistent hashing over a unit property (`label.<k>`,
+    /// `group.<k>`, or `name`). Deterministically maps all units sharing the same key (e.g.
+    /// `label.project`) to the same preferred home target — and the same deterministic fallback
+    /// target if capacity fills up (Bounded-Load Consistent Hashing).
+    ConsistentHash {
+        #[serde(default = "default_hash_key_field")]
+        key_field: String,
+    },
     /// Rewards matching unit `prefer` target/scope affinities (minimizes `-affinity_sum`).
     Affinity,
     /// Minimizes utilization imbalance for `resource` across targets.
@@ -570,6 +620,6 @@ pub enum GoalKind {
     },
     /// Minimizes the number of active targets hosting at least one unit.
     Pack,
-    /// Minimizes the number of already-assigned units moved away from their initial target.
+    /// Minimizes weighted movement of already-assigned units (`1.0 + unit.stickiness` per move).
     MinimizeMovement,
 }

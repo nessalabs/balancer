@@ -48,6 +48,8 @@ pub struct UnitDecision {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Explanation {
     pub decisions: Vec<UnitDecision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub damping_note: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -70,17 +72,79 @@ pub struct Solution {
     pub stats: SolveStats,
 }
 
+fn score_for_assignments(
+    model: &CompiledModel,
+    assignments: &BTreeMap<String, String>,
+    violations: &mut Vec<ConstraintViolation>,
+) -> TieredScore {
+    let mut state = AssignmentState::new(
+        model.num_units(),
+        model.num_targets(),
+        model.num_resources(),
+    );
+    for (u_name, t_name) in assignments {
+        match (model.unit_index.get(u_name), model.target_index.get(t_name)) {
+            (Some(&u_idx), Some(&t_idx)) => state.place(model, u_idx, t_idx),
+            _ => violations.push(ConstraintViolation {
+                kind: "integrity".to_string(),
+                detail: format!(
+                    "assignment references unknown unit '{u_name}' or target '{t_name}'"
+                ),
+            }),
+        }
+    }
+    state.evaluate_score(model)
+}
+
 /// Independently verifies an assignment map directly against the original [`Problem`]
-/// (never trusting solver-internal counters or flags) and assembles the final [`Solution`].
+/// (never trusting solver-internal counters or flags), applies hysteresis damping if configured,
+/// and assembles the final [`Solution`].
 pub fn verify_and_build_solution(
     model: &CompiledModel,
-    assignments: BTreeMap<String, String>,
+    mut assignments: BTreeMap<String, String>,
     proved_optimal: bool,
-    explanation: Explanation,
+    mut explanation: Explanation,
     stats: SolveStats,
 ) -> Solution {
     let problem = &model.problem;
     let mut violations = verify_independent(problem, &assignments);
+    let mut objective = score_for_assignments(model, &assignments, &mut violations);
+
+    // Apply hysteresis deadband (`damping.min_improvement`): if the initial assignment was already
+    // complete and feasible, only accept moves if the leading differing tier improves by at least
+    // `min_improvement`.
+    if model.damping_min_improvement > 0.0 && violations.is_empty() {
+        let initial_map: BTreeMap<String, String> = problem
+            .units
+            .iter()
+            .filter_map(|(u, spec)| spec.assigned.as_ref().map(|t| (u.clone(), t.clone())))
+            .collect();
+        let initial_complete = initial_map.len() == problem.units.len();
+        if initial_complete
+            && initial_map != assignments
+            && verify_independent(problem, &initial_map).is_empty()
+        {
+            let mut init_viols = Vec::new();
+            let init_score = score_for_assignments(model, &initial_map, &mut init_viols);
+            let keep_initial = match objective.improvement_over(&init_score) {
+                None => true,
+                Some((_, delta)) => delta < model.damping_min_improvement - EPSILON,
+            };
+            if keep_initial {
+                let note = match objective.improvement_over(&init_score) {
+                    Some((tier, delta)) => format!(
+                        "hysteresis kept initial assignment: tier {tier} improvement {delta:.4} < min_improvement {:.4}",
+                        model.damping_min_improvement
+                    ),
+                    None => "hysteresis kept initial assignment: no objective improvement"
+                        .to_string(),
+                };
+                assignments = initial_map;
+                objective = init_score;
+                explanation.damping_note = Some(note);
+            }
+        }
+    }
 
     let mut unassigned = Vec::new();
     for u_name in problem.units.keys() {
@@ -93,31 +157,15 @@ pub fn verify_and_build_solution(
     let mut moves = Vec::new();
     for (u_name, u_spec) in &problem.units {
         if let Some(new_t) = assignments.get(u_name)
-            && u_spec.assigned.as_deref() != Some(new_t.as_str()) {
-                moves.push(Move {
-                    unit: u_name.clone(),
-                    from: u_spec.assigned.clone(),
-                    to: new_t.clone(),
-                });
-            }
-    }
-
-    // Reconstruct state to compute exact TieredScore.
-    let mut state = AssignmentState::new(
-        model.num_units(),
-        model.num_targets(),
-        model.num_resources(),
-    );
-    for (u_name, t_name) in &assignments {
-        match (model.unit_index.get(u_name), model.target_index.get(t_name)) {
-            (Some(&u_idx), Some(&t_idx)) => state.place(model, u_idx, t_idx),
-            _ => violations.push(ConstraintViolation {
-                kind: "integrity".to_string(),
-                detail: format!("assignment references unknown unit '{u_name}' or target '{t_name}'"),
-            }),
+            && u_spec.assigned.as_deref() != Some(new_t.as_str())
+        {
+            moves.push(Move {
+                unit: u_name.clone(),
+                from: u_spec.assigned.clone(),
+                to: new_t.clone(),
+            });
         }
     }
-    let objective = state.evaluate_score(model);
 
     let status = if violations.is_empty() && unassigned.is_empty() {
         if proved_optimal {
@@ -149,20 +197,43 @@ pub fn verify_independent(
     assignments: &BTreeMap<String, String>,
 ) -> Vec<ConstraintViolation> {
     let mut violations = Vec::new();
+    let drained_targets: BTreeSet<&str> = problem
+        .constraints
+        .iter()
+        .filter_map(|c| match c {
+            ConstraintSpec::Drain { targets } => Some(targets.iter().map(String::as_str)),
+            _ => None,
+        })
+        .flatten()
+        .collect();
 
-    // 1. Pinned units & unit `require` predicates.
+    // 1. Pinned units, cooldown units & unit `require` predicates.
     for (u_name, u_spec) in &problem.units {
         if u_spec.pinned
             && let Some(ref init_t) = u_spec.assigned
-                && assignments.get(u_name) != Some(init_t) {
-                    violations.push(ConstraintViolation {
-                        kind: "pinned".to_string(),
-                        detail: format!(
-                            "pinned unit '{u_name}' must stay on '{init_t}', found {:?}",
-                            assignments.get(u_name)
-                        ),
-                    });
-                }
+            && assignments.get(u_name) != Some(init_t)
+        {
+            violations.push(ConstraintViolation {
+                kind: "pinned".to_string(),
+                detail: format!(
+                    "pinned unit '{u_name}' must stay on '{init_t}', found {:?}",
+                    assignments.get(u_name)
+                ),
+            });
+        }
+        if u_spec.cooldown
+            && let Some(ref init_t) = u_spec.assigned
+            && !drained_targets.contains(init_t.as_str())
+            && assignments.get(u_name) != Some(init_t)
+        {
+            violations.push(ConstraintViolation {
+                kind: "cooldown".to_string(),
+                detail: format!(
+                    "cooldown unit '{u_name}' must stay on '{init_t}', found {:?}",
+                    assignments.get(u_name)
+                ),
+            });
+        }
         if let Some(t_name) = assignments.get(u_name)
             && let Some(t_spec) = problem.targets.get(t_name) {
                 for expr in &u_spec.require {
@@ -453,6 +524,54 @@ pub fn verify_independent(
                                 "unit '{u_name}' remains on drained target '{t_name}'"
                             ),
                         });
+                    }
+                }
+            }
+            ConstraintSpec::MaxChurn {
+                max_total_moves,
+                max_moves_per_target,
+            } => {
+                let mut total_moves = 0usize;
+                let mut outgoing: BTreeMap<&str, usize> = BTreeMap::new();
+                let mut incoming: BTreeMap<&str, usize> = BTreeMap::new();
+                for (u_name, u_spec) in &problem.units {
+                    if let (Some(init_t), Some(cur_t)) =
+                        (u_spec.assigned.as_deref(), assignments.get(u_name).map(String::as_str))
+                        && init_t != cur_t
+                    {
+                        total_moves += 1;
+                        *outgoing.entry(init_t).or_insert(0) += 1;
+                        *incoming.entry(cur_t).or_insert(0) += 1;
+                    }
+                }
+                if let Some(max_total) = max_total_moves
+                    && total_moves > *max_total
+                {
+                    violations.push(ConstraintViolation {
+                        kind: "max_churn".to_string(),
+                        detail: format!("total moves {total_moves} > max_total_moves {max_total}"),
+                    });
+                }
+                if let Some(max_per_t) = max_moves_per_target {
+                    for (t_name, count) in outgoing {
+                        if count > *max_per_t {
+                            violations.push(ConstraintViolation {
+                                kind: "max_churn".to_string(),
+                                detail: format!(
+                                    "target '{t_name}' outgoing moves {count} > max_moves_per_target {max_per_t}"
+                                ),
+                            });
+                        }
+                    }
+                    for (t_name, count) in incoming {
+                        if count > *max_per_t {
+                            violations.push(ConstraintViolation {
+                                kind: "max_churn".to_string(),
+                                detail: format!(
+                                    "target '{t_name}' incoming moves {count} > max_moves_per_target {max_per_t}"
+                                ),
+                            });
+                        }
                     }
                 }
             }

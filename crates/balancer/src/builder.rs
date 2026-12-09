@@ -1,6 +1,6 @@
 use crate::model::{
-    BalanceFormula, ConstraintSpec, GoalKind, GoalSpec, LabelExpr, LabelValue, PreferenceSpec,
-    Problem, SolveMode, TargetSpec, TargetTier, UnitExpr, UnitSpec,
+    BalanceFormula, ConstraintSpec, DampingSpec, GoalKind, GoalSpec, LabelExpr, LabelValue,
+    PreferenceSpec, Problem, SolveMode, TargetSpec, TargetTier, UnitExpr, UnitSpec,
 };
 use std::collections::BTreeMap;
 
@@ -8,6 +8,120 @@ impl Problem {
     /// Starts building a [`Problem`] using the ergonomic Rust builder API.
     pub fn builder() -> ProblemBuilder {
         ProblemBuilder::default()
+    }
+}
+
+impl DampingSpec {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn move_penalty(mut self, penalty: f64) -> Self {
+        self.move_penalty = penalty;
+        self
+    }
+
+    pub fn min_improvement(mut self, threshold: f64) -> Self {
+        self.min_improvement = threshold;
+        self
+    }
+
+    pub fn penalty_priority(mut self, priority: u32) -> Self {
+        self.penalty_priority = Some(priority);
+        self
+    }
+}
+
+impl GoalSpec {
+    /// Penalizes using `secondary` or `last_resort` targets so fallback devices stay idle until needed.
+    pub fn last_resort() -> Self {
+        Self {
+            priority: 0,
+            weight: 1.0,
+            kind: GoalKind::LastResort {
+                secondary_penalty: 10.0,
+                last_resort_penalty: 1000.0,
+            },
+        }
+    }
+
+    /// Protects targets with a scarce capability (`label == value`) from units that do not require it.
+    pub fn reserve_specialized(
+        label: impl Into<String>,
+        value: impl Into<LabelValue>,
+        penalty: f64,
+    ) -> Self {
+        Self {
+            priority: 0,
+            weight: 1.0,
+            kind: GoalKind::ReserveSpecialized {
+                label: label.into(),
+                value: value.into(),
+                penalty,
+            },
+        }
+    }
+
+    /// Rendezvous (HRW) consistent hashing over a unit property (e.g. `"label.project"` or `"name"`).
+    pub fn consistent_hash(key_field: impl Into<String>) -> Self {
+        Self {
+            priority: 0,
+            weight: 1.0,
+            kind: GoalKind::ConsistentHash {
+                key_field: key_field.into(),
+            },
+        }
+    }
+
+    /// Rewards matching unit `prefer` target/scope affinities.
+    pub fn affinity() -> Self {
+        Self {
+            priority: 0,
+            weight: 1.0,
+            kind: GoalKind::Affinity,
+        }
+    }
+
+    /// Minimizes utilization imbalance for `resource` across targets.
+    pub fn balance(resource: impl Into<String>, formula: BalanceFormula) -> Self {
+        Self {
+            priority: 0,
+            weight: 1.0,
+            kind: GoalKind::Balance {
+                resource: resource.into(),
+                formula,
+            },
+        }
+    }
+
+    /// Minimizes the number of active targets hosting at least one unit.
+    pub fn pack() -> Self {
+        Self {
+            priority: 0,
+            weight: 1.0,
+            kind: GoalKind::Pack,
+        }
+    }
+
+    /// Minimizes weighted movement of already-assigned units (`1.0 + unit.stickiness` per move).
+    pub fn minimize_movement() -> Self {
+        Self {
+            priority: 0,
+            weight: 1.0,
+            kind: GoalKind::MinimizeMovement,
+        }
+    }
+
+    /// Sets the lexicographical priority tier (lower number = higher priority; tier 0 always beats tier 1).
+    pub fn priority(mut self, priority: u32) -> Self {
+        self.priority = priority;
+        self
+    }
+
+    /// Sets the relative weight within this goal's priority tier.
+    pub fn weight(mut self, weight: f64) -> Self {
+        self.weight = weight;
+        self
     }
 }
 
@@ -19,6 +133,7 @@ pub struct ProblemBuilder {
     units: BTreeMap<String, UnitSpec>,
     constraints: Vec<ConstraintSpec>,
     goals: Vec<GoalSpec>,
+    damping: Option<DampingSpec>,
 }
 
 impl ProblemBuilder {
@@ -103,71 +218,28 @@ impl ProblemBuilder {
         })
     }
 
-    pub fn goal(mut self, priority: u32, weight: f64, kind: GoalKind) -> Self {
-        self.goals.push(GoalSpec {
-            priority,
-            weight,
-            kind,
-        });
+    /// Caps the number of already-assigned units allowed to move in a single solve.
+    pub fn max_churn(
+        self,
+        max_total_moves: Option<usize>,
+        max_moves_per_target: Option<usize>,
+    ) -> Self {
+        self.constraint(ConstraintSpec::MaxChurn {
+            max_total_moves,
+            max_moves_per_target,
+        })
+    }
+
+    /// Adds a named goal with explicit `.priority(...)` and `.weight(...)`.
+    pub fn goal(mut self, goal: GoalSpec) -> Self {
+        self.goals.push(goal);
         self
     }
 
-    pub fn avoid_last_resort(self, priority: u32) -> Self {
-        self.goal(
-            priority,
-            1.0,
-            GoalKind::LastResort {
-                secondary_penalty: 10.0,
-                last_resort_penalty: 1000.0,
-            },
-        )
-    }
-
-    pub fn reserve_specialized(
-        self,
-        priority: u32,
-        label: impl Into<String>,
-        value: impl Into<LabelValue>,
-        penalty: f64,
-    ) -> Self {
-        self.goal(
-            priority,
-            1.0,
-            GoalKind::ReserveSpecialized {
-                label: label.into(),
-                value: value.into(),
-                penalty,
-            },
-        )
-    }
-
-    pub fn prefer_affinity(self, priority: u32, weight: f64) -> Self {
-        self.goal(priority, weight, GoalKind::Affinity)
-    }
-
-    pub fn balance(
-        self,
-        priority: u32,
-        weight: f64,
-        resource: impl Into<String>,
-        formula: BalanceFormula,
-    ) -> Self {
-        self.goal(
-            priority,
-            weight,
-            GoalKind::Balance {
-                resource: resource.into(),
-                formula,
-            },
-        )
-    }
-
-    pub fn pack(self, priority: u32, weight: f64) -> Self {
-        self.goal(priority, weight, GoalKind::Pack)
-    }
-
-    pub fn minimize_movement(self, priority: u32, weight: f64) -> Self {
-        self.goal(priority, weight, GoalKind::MinimizeMovement)
+    /// Configures anti-oscillation damping (move penalty + hysteresis `min_improvement` deadband).
+    pub fn damping(mut self, damping: DampingSpec) -> Self {
+        self.damping = Some(damping);
+        self
     }
 
     pub fn build(self) -> Problem {
@@ -178,6 +250,7 @@ impl ProblemBuilder {
             units: self.units,
             constraints: self.constraints,
             goals: self.goals,
+            damping: self.damping,
         }
     }
 }
@@ -259,6 +332,16 @@ impl UnitBuilder {
 
     pub fn pinned(mut self, pinned: bool) -> Self {
         self.spec.pinned = pinned;
+        self
+    }
+
+    pub fn cooldown(mut self, cooldown: bool) -> Self {
+        self.spec.cooldown = cooldown;
+        self
+    }
+
+    pub fn stickiness(mut self, stickiness: f64) -> Self {
+        self.spec.stickiness = stickiness;
         self
     }
 

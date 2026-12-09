@@ -10,9 +10,11 @@ Describe your placement problem once — in **YAML** (human-readable + JSON Sche
 # Solve an example YAML with candidate-by-candidate explanations
 cargo run -p balancer-cli -- solve examples/os_specialization.yaml --explain
 cargo run -p balancer-cli -- solve examples/task_property_rules.yaml --explain
+cargo run -p balancer-cli -- solve examples/consistent_damped.yaml --explain
 
 # Generate and solve synthetic scenarios
 cargo run -p balancer-cli -- gen os-specialization --solve --explain
+cargo run -p balancer-cli -- gen consistent-damped --solve --explain
 cargo run -p balancer-cli -- gen last-resort-idle --solve
 cargo run -p balancer-cli -- gen last-resort-spillover --solve
 cargo run -p balancer-cli -- gen device-drain --solve --explain
@@ -28,7 +30,9 @@ cargo run -p balancer-cli -- schema
 ## Rust API Example
 
 ```rust
-use balancer::{BalanceFormula, Budget, GreedyEngine, LabelExpr, Problem, Solver};
+use balancer::{
+    BalanceFormula, Budget, DampingSpec, GoalSpec, GreedyEngine, LabelExpr, Problem, Solver,
+};
 
 let problem = Problem::builder()
     .target("linux-a")
@@ -46,15 +50,19 @@ let problem = Problem::builder()
         .done()
     .unit("generic-thread")
         .demand([("cpu", 2.0), ("ram_gb", 4.0)])
+        .label("project", "nessa-agent")
         .done()
     .unit("win-only-thread")
         .demand([("cpu", 4.0), ("ram_gb", 8.0)])
         .require(LabelExpr::eq("os", "windows"))
         .done()
     .capacity_limit("cpu", 0.90)
-    .avoid_last_resort(0)
-    .reserve_specialized(1, "os", "windows", 50.0)
-    .balance(2, 1.0, "cpu", BalanceFormula::Squares)
+    .max_churn(Some(2), Some(1))
+    .goal(GoalSpec::last_resort().priority(0))
+    .goal(GoalSpec::reserve_specialized("os", "windows", 50.0).priority(1))
+    .goal(GoalSpec::consistent_hash("label.project").priority(2).weight(10.0))
+    .goal(GoalSpec::balance("cpu", BalanceFormula::Squares).priority(3).weight(1.0))
+    .damping(DampingSpec::new().move_penalty(0.25).min_improvement(0.15))
     .build();
 
 let solution = GreedyEngine.solve(&problem, Budget::default())?;

@@ -29,6 +29,7 @@ enum ScenarioArg {
     OsSpecialization,
     BatteryAndAffinity,
     DeviceDrain,
+    ConsistentDamped,
     Random,
 }
 
@@ -40,6 +41,7 @@ impl From<ScenarioArg> for ScenarioKind {
             ScenarioArg::OsSpecialization => ScenarioKind::OsSpecialization,
             ScenarioArg::BatteryAndAffinity => ScenarioKind::BatteryAndAffinity,
             ScenarioArg::DeviceDrain => ScenarioKind::DeviceDrain,
+            ScenarioArg::ConsistentDamped => ScenarioKind::ConsistentDamped,
             ScenarioArg::Random => ScenarioKind::Random,
         }
     }
@@ -136,6 +138,10 @@ fn print_human_solution(sol: &balancer::Solution, explain: bool) {
             .map(|(p, v)| format!("tier{p}={v:.3}"))
             .collect();
         println!("score:  {}", tiers.join(", "));
+    }
+
+    if let Some(ref note) = sol.explanation.damping_note {
+        println!("damping: {note}");
     }
 
     println!("\nassignments ({}):", sol.assignments.len());

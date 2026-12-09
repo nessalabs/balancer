@@ -178,7 +178,10 @@ impl Solver for ExhaustiveEngine {
             model,
             assignments,
             ctx.exhausted,
-            Explanation { decisions },
+            Explanation {
+                decisions,
+                damping_note: None,
+            },
             stats,
         ))
     }

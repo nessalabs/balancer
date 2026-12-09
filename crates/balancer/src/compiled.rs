@@ -72,6 +72,28 @@ impl TieredScore {
         }
         Ordering::Equal
     }
+
+    /// Returns `(leading_tier, baseline_score - self_score)` for the highest-priority tier where
+    /// `self` differs from `baseline`. Positive delta means `self` improved over `baseline`.
+    pub fn improvement_over(&self, baseline: &Self) -> Option<(u32, f64)> {
+        let mut keys: Vec<u32> = self
+            .tiers
+            .keys()
+            .chain(baseline.tiers.keys())
+            .copied()
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+
+        for k in keys {
+            let cur = self.tiers.get(&k).copied().unwrap_or(0.0);
+            let base = baseline.tiers.get(&k).copied().unwrap_or(0.0);
+            if (base - cur).abs() > EPSILON {
+                return Some((k, base - cur));
+            }
+        }
+        None
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -104,6 +126,10 @@ pub enum CompiledConstraint {
     Drain {
         target_mask: Vec<bool>,
     },
+    MaxChurn {
+        max_total_moves: Option<usize>,
+        max_moves_per_target: Option<usize>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -124,6 +150,10 @@ pub enum CompiledGoalKind {
         /// penalty[u][t] = penalty if target t has capability and unit u does not require it.
         unit_target_penalty: Vec<Vec<f64>>,
     },
+    /// Rendezvous (HRW) consistent hashing rank cost: 0.0 for preferred home target, 1.0 for 2nd, etc.
+    ConsistentHash {
+        unit_target_rank_cost: Vec<Vec<f64>>,
+    },
     Affinity,
     Balance {
         resource_idx: usize,
@@ -131,6 +161,10 @@ pub enum CompiledGoalKind {
     },
     Pack,
     MinimizeMovement,
+    /// Damping switching cost (`base_penalty + unit.stickiness` per moved unit).
+    DampingMoveCost {
+        base_penalty: f64,
+    },
 }
 
 /// Indexed, validated representation of a [`Problem`] shared by all solver engines.
@@ -153,6 +187,10 @@ pub struct CompiledModel {
     pub initial_assignment: Vec<Option<usize>>,
     /// pinned[u]
     pub pinned: Vec<bool>,
+    /// cooldown[u]
+    pub cooldown: Vec<bool>,
+    /// stickiness[u]
+    pub stickiness: Vec<f64>,
     /// drained[t]
     pub drained: Vec<bool>,
     /// target_scopes[t] -> scope_key -> scope_value
@@ -168,6 +206,7 @@ pub struct CompiledModel {
 
     pub constraints: Vec<CompiledConstraint>,
     pub goals: Vec<CompiledGoal>,
+    pub damping_min_improvement: f64,
 }
 
 impl CompiledModel {
@@ -248,6 +287,8 @@ impl CompiledModel {
         let mut unit_demand = vec![vec![0.0; num_resources]; num_units];
         let mut initial_assignment = vec![None; num_units];
         let mut pinned = vec![false; num_units];
+        let mut cooldown = vec![false; num_units];
+        let mut stickiness = vec![0.0; num_units];
         let mut unit_groups = Vec::with_capacity(num_units);
         let mut unit_affinity = vec![vec![0.0; num_targets]; num_units];
 
@@ -273,7 +314,17 @@ impl CompiledModel {
                 };
                 initial_assignment[u_idx] = Some(t_idx);
             }
+            if !spec.stickiness.is_finite() || spec.stickiness < 0.0 {
+                return Err(CompileError::InvalidGoal {
+                    detail: format!(
+                        "unit '{u_name}' stickiness must be finite and >= 0, got {}",
+                        spec.stickiness
+                    ),
+                });
+            }
             pinned[u_idx] = spec.pinned;
+            cooldown[u_idx] = spec.cooldown;
+            stickiness[u_idx] = spec.stickiness;
             unit_groups.push(spec.groups.clone());
 
             for expr in &spec.require {
@@ -506,6 +557,22 @@ impl CompiledModel {
                     }
                     constraints.push(CompiledConstraint::Drain { target_mask: mask });
                 }
+                ConstraintSpec::MaxChurn {
+                    max_total_moves,
+                    max_moves_per_target,
+                } => {
+                    if max_total_moves.is_none() && max_moves_per_target.is_none() {
+                        return Err(CompileError::InvalidConstraint {
+                            kind: "max_churn",
+                            detail: "specify max_total_moves and/or max_moves_per_target"
+                                .to_string(),
+                        });
+                    }
+                    constraints.push(CompiledConstraint::MaxChurn {
+                        max_total_moves: *max_total_moves,
+                        max_moves_per_target: *max_moves_per_target,
+                    });
+                }
             }
         }
 
@@ -531,7 +598,7 @@ impl CompiledModel {
         }
 
         // Compile goals.
-        let mut goals = Vec::with_capacity(problem.goals.len());
+        let mut goals = Vec::with_capacity(problem.goals.len() + 1);
         for g in &problem.goals {
             if !g.weight.is_finite() || g.weight < 0.0 {
                 return Err(CompileError::InvalidGoal {
@@ -600,6 +667,26 @@ impl CompiledModel {
                         unit_target_penalty,
                     }
                 }
+                GoalKind::ConsistentHash { key_field } => {
+                    let mut unit_target_rank_cost = vec![vec![0.0; num_targets]; num_units];
+                    for (u_idx, u_name) in unit_names.iter().enumerate() {
+                        let u_spec = &problem.units[u_name];
+                        let key = resolve_hash_key(key_field, u_name, u_spec);
+                        let mut ranked: Vec<(u64, usize)> = target_names
+                            .iter()
+                            .enumerate()
+                            .map(|(t_idx, t_name)| (hrw_hash(&key, t_name), t_idx))
+                            .collect();
+                        // Highest hash wins (rank 0 = cost 0.0, rank 1 = cost 1.0, ...).
+                        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                        for (rank, &(_, t_idx)) in ranked.iter().enumerate() {
+                            unit_target_rank_cost[u_idx][t_idx] = rank as f64;
+                        }
+                    }
+                    CompiledGoalKind::ConsistentHash {
+                        unit_target_rank_cost,
+                    }
+                }
                 GoalKind::Affinity => CompiledGoalKind::Affinity,
                 GoalKind::Balance { resource, formula } => CompiledGoalKind::Balance {
                     resource_idx: resource_index[resource],
@@ -613,6 +700,41 @@ impl CompiledModel {
                 weight: g.weight,
                 kind,
             });
+        }
+
+        // Compile optional anti-oscillation damping policy.
+        let mut damping_min_improvement = 0.0;
+        if let Some(ref damping) = problem.damping {
+            if !damping.move_penalty.is_finite() || damping.move_penalty < 0.0 {
+                return Err(CompileError::InvalidGoal {
+                    detail: format!(
+                        "damping.move_penalty must be finite and >= 0, got {}",
+                        damping.move_penalty
+                    ),
+                });
+            }
+            if !damping.min_improvement.is_finite() || damping.min_improvement < 0.0 {
+                return Err(CompileError::InvalidGoal {
+                    detail: format!(
+                        "damping.min_improvement must be finite and >= 0, got {}",
+                        damping.min_improvement
+                    ),
+                });
+            }
+            damping_min_improvement = damping.min_improvement;
+            let any_stickiness = stickiness.iter().any(|&s| s > 0.0);
+            if damping.move_penalty > 0.0 || any_stickiness {
+                let priority = damping
+                    .penalty_priority
+                    .unwrap_or_else(|| goals.iter().map(|g| g.priority).max().unwrap_or(0));
+                goals.push(CompiledGoal {
+                    priority,
+                    weight: 1.0,
+                    kind: CompiledGoalKind::DampingMoveCost {
+                        base_penalty: damping.move_penalty,
+                    },
+                });
+            }
         }
 
         let mode = problem.mode;
@@ -629,6 +751,8 @@ impl CompiledModel {
             unit_demand,
             initial_assignment,
             pinned,
+            cooldown,
+            stickiness,
             drained,
             target_scopes,
             unit_groups,
@@ -637,6 +761,7 @@ impl CompiledModel {
             eligible_targets,
             constraints,
             goals,
+            damping_min_improvement,
         })
     }
 
@@ -660,7 +785,19 @@ impl CompiledModel {
                     None => true,
                     Some(t) => !self.pinned[u] && self.drained[t],
                 },
-                SolveMode::Rebalance => !self.pinned[u],
+                SolveMode::Rebalance => {
+                    if self.pinned[u] {
+                        return false;
+                    }
+                    // Units on cooldown resist voluntary rebalancing, but still evacuate drained targets.
+                    if self.cooldown[u]
+                        && let Some(t) = self.initial_assignment[u]
+                        && !self.drained[t]
+                    {
+                        return false;
+                    }
+                    true
+                }
             })
             .collect()
     }
@@ -877,6 +1014,61 @@ impl AssignmentState {
                 CompiledConstraint::Drain { .. } => {
                     // Already captured in static_rejections.
                 }
+                CompiledConstraint::MaxChurn {
+                    max_total_moves,
+                    max_moves_per_target,
+                } => {
+                    let is_move = model.initial_assignment[u].is_some_and(|init_t| init_t != t);
+                    if !is_move {
+                        continue;
+                    }
+                    if let Some(max_total) = max_total_moves {
+                        let existing_moves = (0..model.num_units())
+                            .filter(|&other_u| {
+                                model.initial_assignment[other_u].is_some()
+                                    && self.unit_to_target[other_u].is_some()
+                                    && model.initial_assignment[other_u]
+                                        != self.unit_to_target[other_u]
+                            })
+                            .count();
+                        if existing_moves + 1 > *max_total {
+                            reasons.push(format!(
+                                "max_churn exceeded: {} > max_total_moves {max_total}",
+                                existing_moves + 1
+                            ));
+                        }
+                    }
+                    if let Some(max_per_t) = max_moves_per_target {
+                        let init_t = model.initial_assignment[u].unwrap();
+                        let outgoing = (0..model.num_units())
+                            .filter(|&other_u| {
+                                model.initial_assignment[other_u] == Some(init_t)
+                                    && self.unit_to_target[other_u].is_some_and(|ct| ct != init_t)
+                            })
+                            .count();
+                        if outgoing + 1 > *max_per_t {
+                            reasons.push(format!(
+                                "max_churn exceeded on '{}': {} > max_moves_per_target {max_per_t}",
+                                model.target_names[init_t],
+                                outgoing + 1
+                            ));
+                        }
+                        let incoming = (0..model.num_units())
+                            .filter(|&other_u| {
+                                self.unit_to_target[other_u] == Some(t)
+                                    && model.initial_assignment[other_u]
+                                        .is_some_and(|it| it != t)
+                            })
+                            .count();
+                        if incoming + 1 > *max_per_t {
+                            reasons.push(format!(
+                                "max_churn exceeded on '{}': {} > max_moves_per_target {max_per_t}",
+                                model.target_names[t],
+                                incoming + 1
+                            ));
+                        }
+                    }
+                }
             }
         }
 
@@ -907,6 +1099,17 @@ impl AssignmentState {
                     for (u, assigned) in self.unit_to_target.iter().enumerate() {
                         if let Some(t) = *assigned {
                             sum += unit_target_penalty[u][t];
+                        }
+                    }
+                    sum
+                }
+                CompiledGoalKind::ConsistentHash {
+                    unit_target_rank_cost,
+                } => {
+                    let mut sum = 0.0;
+                    for (u, assigned) in self.unit_to_target.iter().enumerate() {
+                        if let Some(t) = *assigned {
+                            sum += unit_target_rank_cost[u][t];
                         }
                     }
                     sum
@@ -960,11 +1163,24 @@ impl AssignmentState {
                     for u in 0..model.num_units() {
                         if let (Some(init_t), Some(cur_t)) =
                             (model.initial_assignment[u], self.unit_to_target[u])
-                            && init_t != cur_t {
-                                moved += 1.0;
-                            }
+                            && init_t != cur_t
+                        {
+                            moved += 1.0 + model.stickiness[u];
+                        }
                     }
                     moved
+                }
+                CompiledGoalKind::DampingMoveCost { base_penalty } => {
+                    let mut cost = 0.0;
+                    for u in 0..model.num_units() {
+                        if let (Some(init_t), Some(cur_t)) =
+                            (model.initial_assignment[u], self.unit_to_target[u])
+                            && init_t != cur_t
+                        {
+                            cost += *base_penalty + model.stickiness[u];
+                        }
+                    }
+                    cost
                 }
             };
 
@@ -973,4 +1189,44 @@ impl AssignmentState {
 
         score
     }
+}
+
+fn resolve_hash_key(key_field: &str, unit_name: &str, unit: &crate::model::UnitSpec) -> String {
+    if let Some(k) = key_field.strip_prefix("label.") {
+        unit.labels
+            .get(k)
+            .map(ToString::to_string)
+            .unwrap_or_else(|| unit_name.to_string())
+    } else if let Some(g) = key_field.strip_prefix("group.") {
+        unit.groups
+            .get(g)
+            .cloned()
+            .unwrap_or_else(|| unit_name.to_string())
+    } else if key_field == "name" {
+        unit_name.to_string()
+    } else {
+        unit.labels
+            .get(key_field)
+            .map(ToString::to_string)
+            .or_else(|| unit.groups.get(key_field).cloned())
+            .unwrap_or_else(|| unit_name.to_string())
+    }
+}
+
+/// Deterministic 64-bit Rendezvous (Highest Random Weight) hash of `(key, target_name)`.
+/// Uses FNV-1a followed by a SplitMix64 finalizer for uniform avalanche across platforms.
+fn hrw_hash(key: &str, target_name: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in key
+        .as_bytes()
+        .iter()
+        .chain(std::iter::once(&0xff_u8))
+        .chain(target_name.as_bytes())
+    {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
 }

@@ -1,4 +1,6 @@
-use crate::model::{BalanceFormula, LabelExpr, Problem, SolveMode, TargetTier};
+use crate::model::{
+    BalanceFormula, DampingSpec, GoalSpec, LabelExpr, Problem, SolveMode, TargetTier,
+};
 
 /// Built-in synthetic scenarios for experimentation, benchmarking, and testing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -13,6 +15,8 @@ pub enum ScenarioKind {
     BatteryAndAffinity,
     /// Draining a sleeping laptop while minimizing movement of unaffected threads.
     DeviceDrain,
+    /// Consistent project placement (HRW hashing) + hysteresis damping + churn cap.
+    ConsistentDamped,
     /// Seeded random heterogeneous fleet + tasks for stress testing and solver comparison.
     Random,
 }
@@ -25,6 +29,7 @@ pub fn generate(kind: ScenarioKind, seed: u64, targets: usize, units: usize) -> 
         ScenarioKind::OsSpecialization => os_specialization(),
         ScenarioKind::BatteryAndAffinity => battery_and_affinity(),
         ScenarioKind::DeviceDrain => device_drain(),
+        ScenarioKind::ConsistentDamped => consistent_damped(),
         ScenarioKind::Random => random_fleet(seed, targets.max(2), units.max(1)),
     }
 }
@@ -58,8 +63,8 @@ pub fn last_resort_fleet(overflow: bool) -> Problem {
         .capacity_limit("cpu", 1.0)
         .capacity_limit("ram_gb", 1.0)
         .capacity_limit("threads", 1.0)
-        .avoid_last_resort(0)
-        .balance(1, 1.0, "cpu", BalanceFormula::Squares);
+        .goal(GoalSpec::last_resort().priority(0))
+        .goal(GoalSpec::balance("cpu", BalanceFormula::Squares).priority(1));
 
     let task_count = if overflow { 10 } else { 6 };
     for i in 0..task_count {
@@ -74,11 +79,6 @@ pub fn last_resort_fleet(overflow: bool) -> Problem {
 
 /// Heterogeneous 5-device fleet (2 Linux, 1 macOS, 1 Windows, 1 Cloud last-resort) with a mix of
 /// Windows-only, macOS-only, GPU-only, and OS-agnostic tasks.
-///
-/// Demonstrates:
-/// - `ReserveSpecialized` keeping the scarce Windows & macOS machines free from OS-agnostic tasks.
-/// - `LastResort` keeping the cloud VM idle unless needed.
-/// - MRV ordering placing constrained tasks before unconstrained ones.
 pub fn os_specialization() -> Problem {
     Problem::builder()
         .target("linux-a")
@@ -107,7 +107,6 @@ pub fn os_specialization() -> Problem {
         .label("gpu", true)
         .last_resort()
         .done()
-        // OS-agnostic tasks (should land on linux-a, NOT eat up win-box, mac-studio, or linux-gpu)
         .unit("chat-generic-1")
         .demand([("cpu", 2.0), ("ram_gb", 4.0), ("threads", 1.0)])
         .done()
@@ -117,7 +116,6 @@ pub fn os_specialization() -> Problem {
         .unit("chat-generic-3")
         .demand([("cpu", 2.0), ("ram_gb", 4.0), ("threads", 1.0)])
         .done()
-        // Windows-only tasks
         .unit("win-driver-test")
         .demand([("cpu", 4.0), ("ram_gb", 8.0), ("threads", 1.0)])
         .require(LabelExpr::eq("os", "windows"))
@@ -126,12 +124,10 @@ pub fn os_specialization() -> Problem {
         .demand([("cpu", 4.0), ("ram_gb", 8.0), ("threads", 1.0)])
         .require(LabelExpr::eq("os", "windows"))
         .done()
-        // macOS-only task
         .unit("xcode-archive")
         .demand([("cpu", 6.0), ("ram_gb", 16.0), ("threads", 1.0)])
         .require(LabelExpr::eq("os", "macos"))
         .done()
-        // GPU task (prefers linux-gpu over mac-studio if macos is reserved, and avoids cloud-fallback)
         .unit("local-embed-eval")
         .demand([("cpu", 4.0), ("ram_gb", 16.0), ("threads", 1.0)])
         .require(LabelExpr::eq("gpu", true))
@@ -139,11 +135,11 @@ pub fn os_specialization() -> Problem {
         .capacity_limit("cpu", 0.90)
         .capacity_limit("ram_gb", 0.90)
         .capacity_limit("threads", 1.0)
-        .avoid_last_resort(0)
-        .reserve_specialized(1, "os", "windows", 50.0)
-        .reserve_specialized(1, "os", "macos", 40.0)
-        .reserve_specialized(1, "gpu", true, 20.0)
-        .balance(2, 1.0, "cpu", BalanceFormula::Squares)
+        .goal(GoalSpec::last_resort().priority(0))
+        .goal(GoalSpec::reserve_specialized("os", "windows", 50.0).priority(1))
+        .goal(GoalSpec::reserve_specialized("os", "macos", 40.0).priority(1))
+        .goal(GoalSpec::reserve_specialized("gpu", true, 20.0).priority(1))
+        .goal(GoalSpec::balance("cpu", BalanceFormula::Squares).priority(2))
         .build()
 }
 
@@ -174,7 +170,6 @@ pub fn battery_and_affinity() -> Problem {
         .label("battery_pct", 100_i64)
         .scope("network", "cloud")
         .done()
-        // Already running pinned threads
         .unit("thread-101")
         .demand([("cpu", 4.0), ("ram_gb", 8.0), ("threads", 1.0)])
         .assigned("mac-studio")
@@ -185,7 +180,6 @@ pub fn battery_and_affinity() -> Problem {
         .assigned("linux-devbox")
         .pinned(true)
         .done()
-        // New thread: needs AC power (or battery >= 30) and GPU, prefers mac-studio (local checkout)
         .unit("thread-103")
         .demand([("cpu", 4.0), ("ram_gb", 12.0), ("threads", 1.0)])
         .require(LabelExpr::eq("gpu", true))
@@ -195,8 +189,8 @@ pub fn battery_and_affinity() -> Problem {
         .capacity_limit("cpu", 0.85)
         .capacity_limit("ram_gb", 0.90)
         .capacity_limit("threads", 1.0)
-        .prefer_affinity(0, 1.0)
-        .balance(1, 1.0, "cpu", BalanceFormula::Squares)
+        .goal(GoalSpec::affinity().priority(0))
+        .goal(GoalSpec::balance("cpu", BalanceFormula::Squares).priority(1))
         .build()
 }
 
@@ -233,8 +227,50 @@ pub fn device_drain() -> Problem {
         .drain(["laptop-sleeping"])
         .capacity_limit("cpu", 1.0)
         .capacity_limit("ram_gb", 1.0)
-        .minimize_movement(0, 1.0)
-        .balance(1, 1.0, "cpu", BalanceFormula::Squares)
+        .goal(GoalSpec::minimize_movement().priority(0))
+        .goal(GoalSpec::balance("cpu", BalanceFormula::Squares).priority(1))
+        .build()
+}
+
+/// Consistent project placement (Rendezvous HRW hashing) + hysteresis damping + churn cap.
+pub fn consistent_damped() -> Problem {
+    Problem::builder()
+        .mode(SolveMode::PlacePending)
+        .target("dev-a")
+        .capacity([("cpu", 16.0), ("ram_gb", 64.0)])
+        .done()
+        .target("dev-b")
+        .capacity([("cpu", 16.0), ("ram_gb", 64.0)])
+        .done()
+        .target("dev-c")
+        .capacity([("cpu", 16.0), ("ram_gb", 64.0)])
+        .done()
+        .unit("nessa-t1")
+        .demand([("cpu", 4.0), ("ram_gb", 16.0)])
+        .label("project", "nessa-agent")
+        .done()
+        .unit("nessa-t2")
+        .demand([("cpu", 4.0), ("ram_gb", 16.0)])
+        .label("project", "nessa-agent")
+        .done()
+        .unit("nessa-t3")
+        .demand([("cpu", 4.0), ("ram_gb", 16.0)])
+        .label("project", "nessa-agent")
+        .done()
+        .unit("balancer-t1")
+        .demand([("cpu", 4.0), ("ram_gb", 16.0)])
+        .label("project", "balancer")
+        .done()
+        .unit("balancer-t2")
+        .demand([("cpu", 4.0), ("ram_gb", 16.0)])
+        .label("project", "balancer")
+        .done()
+        .capacity_limit("cpu", 0.75)
+        .capacity_limit("ram_gb", 0.75)
+        .max_churn(Some(2), Some(1))
+        .goal(GoalSpec::consistent_hash("label.project").priority(0))
+        .goal(GoalSpec::balance("cpu", BalanceFormula::Squares).priority(1))
+        .damping(DampingSpec::new().move_penalty(0.5).min_improvement(0.15))
         .build()
 }
 
@@ -264,19 +300,17 @@ pub fn random_fleet(seed: u64, num_targets: usize, num_units: usize) -> Problem 
     let mut b = Problem::builder()
         .capacity_limit("cpu", 1.0)
         .capacity_limit("ram_gb", 1.0)
-        .avoid_last_resort(0)
-        .reserve_specialized(1, "os", "windows", 40.0)
-        .reserve_specialized(1, "os", "macos", 30.0)
-        .reserve_specialized(1, "gpu", true, 15.0)
-        .prefer_affinity(2, 1.0)
-        .balance(3, 1.0, "cpu", BalanceFormula::Squares);
+        .goal(GoalSpec::last_resort().priority(0))
+        .goal(GoalSpec::reserve_specialized("os", "windows", 40.0).priority(1))
+        .goal(GoalSpec::reserve_specialized("os", "macos", 30.0).priority(1))
+        .goal(GoalSpec::reserve_specialized("gpu", true, 15.0).priority(1))
+        .goal(GoalSpec::affinity().priority(2))
+        .goal(GoalSpec::balance("cpu", BalanceFormula::Squares).priority(3));
 
     let mut target_oses = Vec::with_capacity(num_targets);
     let mut has_gpu = false;
 
     for i in 0..num_targets {
-        // Guarantee at least one of each OS when num_targets >= 3, and make the last target
-        // a last-resort overflow device when num_targets >= 4.
         let os = if i < os_pool.len() {
             os_pool[i]
         } else {

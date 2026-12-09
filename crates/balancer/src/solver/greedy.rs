@@ -127,7 +127,10 @@ impl Solver for GreedyEngine {
             model,
             assignments,
             proved_optimal,
-            Explanation { decisions },
+            Explanation {
+                decisions,
+                damping_note: None,
+            },
             stats,
         ))
     }

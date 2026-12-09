@@ -1,0 +1,56 @@
+version: 1
+mode: rebalance
+
+# Anti-oscillation policy:
+# - move_penalty adds a switching cost per moved unit (+ each unit's stickiness)
+# - min_improvement enforces hysteresis: keep initial placement unless improvement >= 0.15
+damping:
+  move_penalty: 0.25
+  min_improvement: 0.15
+
+targets:
+  dev-a:
+    capacity: { cpu: 16, ram_gb: 64 }
+  dev-b:
+    capacity: { cpu: 16, ram_gb: 64 }
+  dev-c:
+    capacity: { cpu: 16, ram_gb: 64 }
+
+units:
+  nessa-t1:
+    demand: { cpu: 4, ram_gb: 16 }
+    labels: { project: nessa-agent }
+    assigned: dev-a
+    stickiness: 1.0
+  nessa-t2:
+    demand: { cpu: 4, ram_gb: 16 }
+    labels: { project: nessa-agent }
+    assigned: dev-a
+    cooldown: true # recently moved; refuses voluntary rebalance unless dev-a is drained
+  nessa-t3:
+    demand: { cpu: 4, ram_gb: 16 }
+    labels: { project: nessa-agent }
+  balancer-t1:
+    demand: { cpu: 4, ram_gb: 16 }
+    labels: { project: balancer }
+
+constraints:
+  - kind: capacity
+    resource: cpu
+    max_utilization: 0.75
+  - kind: capacity
+    resource: ram_gb
+    max_utilization: 0.75
+  - kind: max_churn
+    max_total_moves: 2
+    max_moves_per_target: 1
+
+goals:
+  # Consistently map all threads of a project to the same home machine (HRW hashing)
+  - priority: 0
+    kind: consistent_hash
+    key_field: label.project
+  - priority: 1
+    kind: balance
+    resource: cpu
+    formula: squares
