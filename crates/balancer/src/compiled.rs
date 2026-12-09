@@ -293,6 +293,11 @@ impl CompiledModel {
             for r in u.demand.keys() {
                 resource_set.insert(r.clone());
             }
+            for res_map in u.target_demand.values() {
+                for r in res_map.keys() {
+                    resource_set.insert(r.clone());
+                }
+            }
         }
         for c in &problem.constraints {
             match c {
@@ -533,8 +538,12 @@ impl CompiledModel {
         for (u_idx, &init_opt) in initial_assignment.iter().enumerate() {
             if let Some(t_idx) = init_opt {
                 for r in 0..num_resources {
-                    target_transient_base[t_idx * num_resources + r] +=
-                        unit_demand[u_idx * num_resources + r];
+                    let dem = if let Some(ref utd) = unit_target_demand {
+                        utd[(u_idx * num_targets + t_idx) * num_resources + r]
+                    } else {
+                        unit_demand[u_idx * num_resources + r]
+                    };
+                    target_transient_base[t_idx * num_resources + r] += dem;
                 }
             }
         }
@@ -645,6 +654,17 @@ impl CompiledModel {
                         return Err(CompileError::InvalidConstraint {
                             kind: "spread",
                             detail: "specify max_per_target, max_per_scope, and/or min_scopes"
+                                .to_string(),
+                        });
+                    }
+                    if let Some(min_s) = min_scopes
+                        && *min_s > 1
+                        && scope.is_none()
+                        && on_target_label.is_none()
+                    {
+                        return Err(CompileError::InvalidConstraint {
+                            kind: "spread",
+                            detail: "min_scopes > 1 requires `scope` or `on_target_label`"
                                 .to_string(),
                         });
                     }
@@ -1182,6 +1202,24 @@ impl CompiledModel {
             utd[(u * self.num_targets() + t) * nr + r]
         } else {
             self.unit_demand[u * nr + r]
+        }
+    }
+
+    /// Representative total demand for ordering units in Greedy/LNS (averages across targets
+    /// when `target_demand` overrides are present).
+    pub fn sort_demand(&self, u: usize) -> f64 {
+        let nr = self.num_resources();
+        if let Some(ref utd) = self.unit_target_demand {
+            let nt = self.num_targets().max(1);
+            let mut sum = 0.0;
+            for t in 0..self.num_targets() {
+                for r in 0..nr {
+                    sum += utd[(u * self.num_targets() + t) * nr + r];
+                }
+            }
+            sum / (nt as f64)
+        } else {
+            (0..nr).map(|r| self.unit_demand[u * nr + r]).sum()
         }
     }
 
@@ -1844,9 +1882,10 @@ impl AssignmentState {
                     max_utilization,
                     max_absolute,
                     scope_key,
-                    ..
+                    transient,
+                    target_limits,
                 } => {
-                    let dem = model.unit_demand[u * nr + *resource_idx];
+                    let dem = model.demand_on(u, t, *resource_idx);
                     if dem <= 0.0 {
                         continue;
                     }
@@ -1877,8 +1916,9 @@ impl AssignmentState {
                             }
                         }
                     } else {
-                        let new_used = self.target_used[t * nr + *resource_idx] + dem;
-                        let cap = model.target_capacity[t * nr + *resource_idx];
+                        let slot = t * nr + *resource_idx;
+                        let new_used = self.target_used[slot] + dem;
+                        let cap = model.target_capacity[slot];
                         if let Some(max_u) = max_utilization {
                             let limit = cap * max_u;
                             if new_used > limit + EPSILON {
@@ -1895,6 +1935,17 @@ impl AssignmentState {
                                 "capacity exceeded ({resource_name}): {new_used:.2} > {max_a:.2}"
                             ));
                         }
+                        if *transient && model.initial_assignment[u] != Some(t) {
+                            let tr_used = model.target_transient_base[slot]
+                                + self.target_transient_incoming[slot]
+                                + dem;
+                            if tr_used > target_limits[t] + EPSILON {
+                                reasons.push(format!(
+                                    "transient capacity exceeded ({resource_name}): {tr_used:.2} > {:.2}",
+                                    target_limits[t]
+                                ));
+                            }
+                        }
                     }
                 }
                 CompiledConstraint::Quota {
@@ -1907,7 +1958,7 @@ impl AssignmentState {
                 } => {
                     if unit_mask[u] && target_mask[t] {
                         let inc = match resource_idx {
-                            Some(ri) => model.unit_demand[u * nr + *ri],
+                            Some(ri) => model.demand_on(u, t, *ri),
                             None => 1.0,
                         };
                         let new_q = self.quota_used[*quota_idx] + inc;
@@ -1919,24 +1970,26 @@ impl AssignmentState {
                 CompiledConstraint::Spread {
                     label,
                     unit_bucket,
+                    unit_bucket_id,
+                    bucket_units,
                     max_per_target,
                     location_key,
                     target_location,
+                    target_location_id,
                     max_per_scope,
-                    ..
+                    min_scopes,
                 } => {
                     let Some(ref bucket) = unit_bucket[u] else {
                         continue;
                     };
+                    let Some(bid) = unit_bucket_id[u] else {
+                        continue;
+                    };
+                    let members = &bucket_units[bid];
                     if let Some(max_t) = max_per_target {
-                        let existing = self
-                            .unit_to_target
+                        let existing = members
                             .iter()
-                            .enumerate()
-                            .filter(|&(other_u, assigned)| {
-                                *assigned == Some(t)
-                                    && unit_bucket[other_u].as_deref() == Some(bucket.as_str())
-                            })
+                            .filter(|&&other_u| self.unit_to_target[other_u] == Some(t))
                             .count();
                         if existing + 1 > *max_t {
                             reasons.push(format!(
@@ -1947,15 +2000,13 @@ impl AssignmentState {
                     }
                     if let (Some(loc_key), Some(max_s)) = (location_key, max_per_scope)
                         && let Some(ref loc_val) = target_location[t]
+                        && let Some(loc_id) = target_location_id[t]
                     {
-                        let existing = self
-                            .unit_to_target
+                        let existing = members
                             .iter()
-                            .enumerate()
-                            .filter(|&(other_u, assigned)| {
-                                assigned.is_some_and(|ot| {
-                                    target_location[ot].as_deref() == Some(loc_val.as_str())
-                                }) && unit_bucket[other_u].as_deref() == Some(bucket.as_str())
+                            .filter(|&&other_u| {
+                                self.unit_to_target[other_u]
+                                    .is_some_and(|ot| target_location_id[ot] == Some(loc_id))
                             })
                             .count();
                         if existing + 1 > *max_s {
@@ -1963,6 +2014,39 @@ impl AssignmentState {
                                 "scope spread exceeded ({label}={bucket} in {loc_key}={loc_val}): {} > max_per_scope {max_s}",
                                 existing + 1
                             ));
+                        }
+                    }
+                    if let Some(min_s) = min_scopes
+                        && *min_s > 1
+                    {
+                        match target_location_id[t] {
+                            None => reasons.push(format!(
+                                "min_scopes violated ({label}={bucket}): target '{}' missing location",
+                                model.target_names[t]
+                            )),
+                            Some(cand_loc) => {
+                                let mut seen = std::collections::HashSet::new();
+                                seen.insert(cand_loc);
+                                let mut remaining_unplaced = 0usize;
+                                for &other_u in members {
+                                    if other_u == u {
+                                        continue;
+                                    }
+                                    if let Some(ot) = self.unit_to_target[other_u] {
+                                        if let Some(lid) = target_location_id[ot] {
+                                            seen.insert(lid);
+                                        }
+                                    } else {
+                                        remaining_unplaced += 1;
+                                    }
+                                }
+                                if seen.len() + remaining_unplaced < *min_s {
+                                    reasons.push(format!(
+                                        "min_scopes violated ({label}={bucket}): {} distinct scopes < min {min_s}",
+                                        seen.len() + remaining_unplaced
+                                    ));
+                                }
+                            }
                         }
                     }
                 }
@@ -2167,13 +2251,22 @@ impl AssignmentState {
                 CompiledConstraint::Capacity {
                     resource_idx,
                     scope_key,
+                    transient,
                     target_limits,
                     ..
                 } if scope_key.is_none() => {
                     for (t, &lim) in target_limits.iter().enumerate() {
-                        let used = self.target_used[t * nr + *resource_idx];
+                        let slot = t * nr + *resource_idx;
+                        let used = self.target_used[slot];
                         if used > lim + EPSILON {
                             v += used - lim;
+                        }
+                        if *transient {
+                            let tr = model.target_transient_base[slot]
+                                + self.target_transient_incoming[slot];
+                            if tr > lim + EPSILON {
+                                v += tr - lim;
+                            }
                         }
                     }
                 }

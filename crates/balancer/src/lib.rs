@@ -18,6 +18,7 @@ pub use scenarios::ScenarioKind;
 pub use session::Session;
 pub use solver::{
     Budget, ExhaustiveEngine, GreedyEngine, LocalSearchEngine, PopEngine, SolveError, Solver,
+    SolverPreset,
 };
 pub use verifier::{
     verify_independent, CandidateReport, ConstraintViolation, Explanation, Move, Solution,

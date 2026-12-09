@@ -34,12 +34,15 @@ impl SplitMix64 {
     }
 }
 
-impl Solver for LocalSearchEngine {
-    fn name(&self) -> &'static str {
-        "local_search"
-    }
-
-    fn solve_compiled(&self, model: &CompiledModel, budget: Budget) -> Result<Solution, SolveError> {
+impl LocalSearchEngine {
+    /// Solves with optional deep-search mode (`TightPack`: extended LAHC ring, 3-way cycle swaps,
+    /// and 2-for-1 swaps to escape tight inversely-correlated packing deadlocks).
+    pub fn solve_with_depth(
+        &self,
+        model: &CompiledModel,
+        budget: Budget,
+        deep_search: bool,
+    ) -> Result<Solution, SolveError> {
         let start = Instant::now();
         let movable = model.units_to_place();
         let num_tiers = model.num_tiers();
@@ -118,7 +121,13 @@ impl Solver for LocalSearchEngine {
         } else {
             true
         };
+        let only_cap_quota_drain = model.constraints.iter().all(|c| match c {
+            CompiledConstraint::Capacity { scope_key, .. } => scope_key.is_none(),
+            CompiledConstraint::Quota { .. } | CompiledConstraint::Drain { .. } => true,
+            _ => false,
+        });
         let fallback_partial: Option<AssignmentState> = if !unplaced_movable.is_empty()
+            && only_cap_quota_drain
             && globally_plausible
             && movable.len() <= 20_000
             && !time_exceeded(evaluations)
@@ -148,6 +157,8 @@ impl Solver for LocalSearchEngine {
         // Phase A: Tier `-1` violation repair (1-move + 2-swap + LAHC on violation_score).
         let mut cur_viol = state.violation_score(model);
         if cur_viol > EPSILON && !movable.is_empty() {
+            let mut best_viol = cur_viol;
+            let mut best_viol_state = state.clone();
             let v_hist_len = 64usize;
             let mut v_hist = vec![cur_viol; v_hist_len];
             let mut v_step = 0usize;
@@ -205,6 +216,10 @@ impl Solver for LocalSearchEngine {
                             improved = true;
                         }
                         cur_viol = best_v;
+                        if cur_viol + EPSILON < best_viol {
+                            best_viol = cur_viol;
+                            best_viol_state = state.clone();
+                        }
                     } else {
                         state.place(model, u, from_t);
                     }
@@ -249,6 +264,10 @@ impl Solver for LocalSearchEngine {
                                 improved = true;
                             }
                             cur_viol = v;
+                            if cur_viol + EPSILON < best_viol {
+                                best_viol = cur_viol;
+                                best_viol_state = state.clone();
+                            }
                         } else {
                             state.unplace(model, u2);
                             state.unplace(model, u1);
@@ -265,6 +284,11 @@ impl Solver for LocalSearchEngine {
                 if !improved && pass >= 20 {
                     break;
                 }
+            }
+
+            if cur_viol > best_viol + EPSILON {
+                state = best_viol_state;
+                cur_viol = best_viol;
             }
 
             // If Phase A0 force-placed unassigned units and we still have violations, restore
@@ -304,7 +328,9 @@ impl Solver for LocalSearchEngine {
                             continue;
                         }
                         evaluations += 1;
-                        if !state.fast_can_place(model, u, t) {
+                        if !state.can_leave_scope(model, u, from_t, t)
+                            || !state.fast_can_place(model, u, t)
+                        {
                             continue;
                         }
                         if model.has_non_separable_goals {
@@ -483,7 +509,13 @@ impl Solver for LocalSearchEngine {
 
                 // Scale-invariant LAHC history ring buffer (Burke & Bykov 2017):
                 // compares lexicographically without any objective-scale temperature tuning.
-                let lahc_len = if movable.len() <= 10 { 16 } else { 128 };
+                let lahc_len = if movable.len() <= 10 {
+                    16
+                } else if deep_search {
+                    256
+                } else {
+                    128
+                };
                 let mut history: Vec<Vec<f64>> = vec![cur_score.clone(); lahc_len];
                 let mut lahc_step: usize = 0;
 
@@ -491,7 +523,13 @@ impl Solver for LocalSearchEngine {
                 let mut target_heat: Vec<(f64, usize)> = Vec::with_capacity(model.num_targets());
                 let mut cache_dirty = true;
                 let mut stale_best = 0usize;
-                let max_stale = if movable.len() <= 10 { 60 } else { 1200 };
+                let max_stale = if movable.len() <= 10 {
+                    60
+                } else if deep_search {
+                    6000
+                } else {
+                    1200
+                };
 
                 let mut trial = 0usize;
                 while stale_best < max_stale && !time_exceeded(evaluations) {
@@ -527,7 +565,14 @@ impl Solver for LocalSearchEngine {
                                     util_heat += used / cap;
                                 }
                             }
-                            target_heat.push((if soft_heat > 0.0 { soft_heat } else { util_heat * 1e-4 }, t));
+                            target_heat.push((
+                                if soft_heat > 0.0 {
+                                    soft_heat
+                                } else {
+                                    util_heat * 1e-4
+                                },
+                                t,
+                            ));
                         }
                         if !any_soft_excess {
                             for (h, _) in &mut target_heat {
@@ -537,6 +582,194 @@ impl Solver for LocalSearchEngine {
                         target_heat
                             .sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal));
                         cache_dirty = false;
+                    }
+
+                    // Deep-search (`TightPack`): 3-Way Cycle Swaps (u1: t1->t2, u2: t2->t3, u3: t3->t1)
+                    // and 2-for-1 Swaps (u1: t1->t2, u2+u3: t2->t1) to break multi-agent packing deadlocks.
+                    if deep_search && trial.is_multiple_of(4) && movable.len() >= 3 {
+                        let cycle_attempts = (movable.len() * 2).clamp(120, 800);
+                        let mut deep_changed = false;
+                        for c_i in 0..cycle_attempts {
+                            if time_exceeded(evaluations) {
+                                break;
+                            }
+                            let u1 = movable[rng.range(movable.len())];
+                            let u2 = movable[rng.range(movable.len())];
+                            let u3 = movable[rng.range(movable.len())];
+                            if u1 == u2 || u2 == u3 || u1 == u3 {
+                                continue;
+                            }
+                            let (Some(t1), Some(t2), Some(t3)) = (
+                                state.unit_to_target[u1],
+                                state.unit_to_target[u2],
+                                state.unit_to_target[u3],
+                            ) else {
+                                continue;
+                            };
+
+                            if c_i.is_multiple_of(2) {
+                                // 3-way cycle: u1 -> t2, u2 -> t3, u3 -> t1
+                                if t1 == t2 || t2 == t3 || t1 == t3 {
+                                    continue;
+                                }
+                                if !model.is_statically_eligible(u1, t2)
+                                    || !model.is_statically_eligible(u2, t3)
+                                    || !model.is_statically_eligible(u3, t1)
+                                {
+                                    continue;
+                                }
+                                evaluations += 1;
+                                state.unplace(model, u1);
+                                state.unplace(model, u2);
+                                state.unplace(model, u3);
+                                let ok = if state.fast_can_place(model, u1, t2) {
+                                    state.place(model, u1, t2);
+                                    if state.fast_can_place(model, u2, t3) {
+                                        state.place(model, u2, t3);
+                                        if state.fast_can_place(model, u3, t1) {
+                                            state.place(model, u3, t1);
+                                            if state.depend_all_ok(model) {
+                                                true
+                                            } else {
+                                                state.unplace(model, u3);
+                                                state.unplace(model, u2);
+                                                state.unplace(model, u1);
+                                                false
+                                            }
+                                        } else {
+                                            state.unplace(model, u2);
+                                            state.unplace(model, u1);
+                                            false
+                                        }
+                                    } else {
+                                        state.unplace(model, u1);
+                                        false
+                                    }
+                                } else {
+                                    false
+                                };
+                                let h_idx = lahc_step % lahc_len;
+                                if ok {
+                                    state.evaluate_dense(model, &mut cand_score);
+                                    let accept = cmp_dense_lex(&cand_score, &cur_score)
+                                        != Ordering::Greater
+                                        || cmp_dense_lex(&cand_score, &history[h_idx])
+                                            == Ordering::Less;
+                                    if accept {
+                                        cur_score.copy_from_slice(&cand_score);
+                                        deep_changed = true;
+                                        if cmp_dense_lex(&cur_score, &global_best_score)
+                                            == Ordering::Less
+                                        {
+                                            global_best_score.copy_from_slice(&cur_score);
+                                            global_best_assign.clone_from(&state.unit_to_target);
+                                            stale_best = 0;
+                                        }
+                                    } else {
+                                        state.unplace(model, u3);
+                                        state.unplace(model, u2);
+                                        state.unplace(model, u1);
+                                        state.place(model, u1, t1);
+                                        state.place(model, u2, t2);
+                                        state.place(model, u3, t3);
+                                    }
+                                } else {
+                                    state.place(model, u1, t1);
+                                    state.place(model, u2, t2);
+                                    state.place(model, u3, t3);
+                                }
+                                if cmp_dense_lex(&cur_score, &history[h_idx]) == Ordering::Less {
+                                    history[h_idx].copy_from_slice(&cur_score);
+                                }
+                                lahc_step += 1;
+                            } else {
+                                // 2-for-1 swap: u1 (on t1) swaps with two units u2, u3 (both on t2).
+                                if t1 == t2 || target_units[t2].len() < 2 {
+                                    continue;
+                                }
+                                let u2b = target_units[t2][rng.range(target_units[t2].len())];
+                                let u3b = target_units[t2][rng.range(target_units[t2].len())];
+                                if u2b == u3b
+                                    || u1 == u2b
+                                    || u1 == u3b
+                                    || state.unit_to_target[u2b] != Some(t2)
+                                    || state.unit_to_target[u3b] != Some(t2)
+                                    || !model.is_statically_eligible(u1, t2)
+                                    || !model.is_statically_eligible(u2b, t1)
+                                    || !model.is_statically_eligible(u3b, t1)
+                                {
+                                    continue;
+                                }
+                                evaluations += 1;
+                                state.unplace(model, u1);
+                                state.unplace(model, u2b);
+                                state.unplace(model, u3b);
+                                let ok = if state.fast_can_place(model, u1, t2) {
+                                    state.place(model, u1, t2);
+                                    if state.fast_can_place(model, u2b, t1) {
+                                        state.place(model, u2b, t1);
+                                        if state.fast_can_place(model, u3b, t1) {
+                                            state.place(model, u3b, t1);
+                                            if state.depend_all_ok(model) {
+                                                true
+                                            } else {
+                                                state.unplace(model, u3b);
+                                                state.unplace(model, u2b);
+                                                state.unplace(model, u1);
+                                                false
+                                            }
+                                        } else {
+                                            state.unplace(model, u2b);
+                                            state.unplace(model, u1);
+                                            false
+                                        }
+                                    } else {
+                                        state.unplace(model, u1);
+                                        false
+                                    }
+                                } else {
+                                    false
+                                };
+                                let h_idx = lahc_step % lahc_len;
+                                if ok {
+                                    state.evaluate_dense(model, &mut cand_score);
+                                    let accept = cmp_dense_lex(&cand_score, &cur_score)
+                                        != Ordering::Greater
+                                        || cmp_dense_lex(&cand_score, &history[h_idx])
+                                            == Ordering::Less;
+                                    if accept {
+                                        cur_score.copy_from_slice(&cand_score);
+                                        deep_changed = true;
+                                        if cmp_dense_lex(&cur_score, &global_best_score)
+                                            == Ordering::Less
+                                        {
+                                            global_best_score.copy_from_slice(&cur_score);
+                                            global_best_assign.clone_from(&state.unit_to_target);
+                                            stale_best = 0;
+                                        }
+                                    } else {
+                                        state.unplace(model, u3b);
+                                        state.unplace(model, u2b);
+                                        state.unplace(model, u1);
+                                        state.place(model, u1, t1);
+                                        state.place(model, u2b, t2);
+                                        state.place(model, u3b, t2);
+                                    }
+                                } else {
+                                    state.place(model, u1, t1);
+                                    state.place(model, u2b, t2);
+                                    state.place(model, u3b, t2);
+                                }
+                                if cmp_dense_lex(&cur_score, &history[h_idx]) == Ordering::Less {
+                                    history[h_idx].copy_from_slice(&cur_score);
+                                }
+                                lahc_step += 1;
+                            }
+                        }
+                        if deep_changed {
+                            cache_dirty = true;
+                        }
+                        continue;
                     }
 
                     // Every 8th trial, run a targeted hot-unit 1-move + 2-swap LAHC burst.
@@ -772,10 +1005,10 @@ impl Solver for LocalSearchEngine {
                     let mut order: Vec<usize> = ruined.iter().map(|&(u, _)| u).collect();
                     match trial % 3 {
                         0 => {
-                            // Largest total demand first.
+                            // Largest total/average demand first (works for target_demand too).
                             order.sort_by(|&a, &b| {
-                                let da: f64 = (0..nr).map(|r| model.unit_demand[a * nr + r]).sum();
-                                let db: f64 = (0..nr).map(|r| model.unit_demand[b * nr + r]).sum();
+                                let da = model.sort_demand(a);
+                                let db = model.sort_demand(b);
                                 db.partial_cmp(&da).unwrap_or(Ordering::Equal)
                             });
                         }
@@ -889,7 +1122,11 @@ impl Solver for LocalSearchEngine {
         }
 
         let stats = SolveStats {
-            engine: self.name().to_string(),
+            engine: if deep_search {
+                "tight_pack".to_string()
+            } else {
+                self.name().to_string()
+            },
             elapsed_micros: start.elapsed().as_micros(),
             evaluations,
         };
@@ -901,5 +1138,15 @@ impl Solver for LocalSearchEngine {
             Explanation::default(),
             stats,
         ))
+    }
+}
+
+impl Solver for LocalSearchEngine {
+    fn name(&self) -> &'static str {
+        "local_search"
+    }
+
+    fn solve_compiled(&self, model: &CompiledModel, budget: Budget) -> Result<Solution, SolveError> {
+        self.solve_with_depth(model, budget, false)
     }
 }

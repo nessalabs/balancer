@@ -60,6 +60,13 @@ impl Session {
     /// microseconds even when 500,000 units are already active).
     pub fn place_unit(&mut self, unit_name: impl Into<String>, spec: &UnitSpec) -> Option<String> {
         let unit_name = unit_name.into();
+        if self.dynamic_assignments.contains_key(&unit_name) {
+            self.remove_dynamic_unit(&unit_name);
+        }
+        let m = self.model.num_targets();
+        if m == 0 {
+            return None;
+        }
         let nr = self.model.num_resources();
         let mut demands = vec![0.0; nr];
         for (r_name, &d) in &spec.demand {
@@ -70,7 +77,6 @@ impl Session {
 
         // Candidate window: scan all targets for M <= 256, or a deterministic strided 128-target
         // window + any explicit affinity targets for huge M.
-        let m = self.model.num_targets();
         let sample_k = m.min(128);
         let stride = (m / sample_k).max(1);
         let offset = (self.cursor * 17) % m;

@@ -753,3 +753,211 @@ fn session_places_and_removes_live_units_incrementally() {
     assert!(session.remove_dynamic_unit("live-thread-7"));
     assert_eq!(session.active_unit_count(), 6);
 }
+
+#[test]
+fn greedy_explain_respects_target_demand_transient_and_zero_units() {
+    use balancer::{ConstraintSpec, GoalKind, GoalSpec, PreferenceSpec, SolveMode, TargetSpec, UnitSpec};
+    use std::collections::BTreeMap;
+
+    // 1. 0-unit problem must not panic in GreedyEngine.
+    let empty = Problem::builder()
+        .target("t0")
+        .capacity([("cpu", 10.0)])
+        .done()
+        .build();
+    let sol_empty = GreedyEngine.solve(&empty, Budget::default()).unwrap();
+    assert_eq!(sol_empty.status, SolveStatus::Optimal);
+
+    // 2. target_demand with explain=true (small problem) must enforce capacity accurately.
+    let mut targets = BTreeMap::new();
+    let mut cap_a = BTreeMap::new();
+    cap_a.insert("cpu".to_string(), 5.0);
+    targets.insert(
+        "a".to_string(),
+        TargetSpec {
+            capacity: cap_a.clone(),
+            ..TargetSpec::default()
+        },
+    );
+    targets.insert(
+        "b".to_string(),
+        TargetSpec {
+            capacity: cap_a,
+            ..TargetSpec::default()
+        },
+    );
+
+    let mut units = BTreeMap::new();
+    for u in ["u1", "u2"] {
+        let mut td = BTreeMap::new();
+        td.insert("a".to_string(), BTreeMap::from([("cpu".to_string(), 4.0)]));
+        td.insert("b".to_string(), BTreeMap::from([("cpu".to_string(), 2.0)]));
+        units.insert(
+            u.to_string(),
+            UnitSpec {
+                target_demand: td,
+                prefer: vec![PreferenceSpec {
+                    target: Some("a".to_string()),
+                    scope: None,
+                    scope_value: None,
+                    score: 100.0,
+                }],
+                ..UnitSpec::default()
+            },
+        );
+    }
+    let problem = Problem {
+        version: 1,
+        mode: SolveMode::Rebalance,
+        targets,
+        units,
+        constraints: vec![ConstraintSpec::Capacity {
+            resource: "cpu".to_string(),
+            max_utilization: None,
+            max_absolute: None,
+            scope: None,
+            transient: false,
+        }],
+        goals: vec![GoalSpec {
+            priority: 0,
+            weight: 1.0,
+            kind: GoalKind::Affinity,
+        }],
+        damping: None,
+    };
+    let sol = GreedyEngine
+        .solve(&problem, Budget::default().with_explanations(true))
+        .unwrap();
+    assert!(sol.violations.is_empty(), "violations: {:?}", sol.violations);
+    assert_eq!(sol.status, SolveStatus::Feasible);
+    assert_ne!(sol.assignments["u1"], sol.assignments["u2"]);
+}
+
+#[test]
+fn soft_capacity_transient_min_scopes_and_depend_verified() {
+    use balancer::{
+        ConstraintSpec, GoalKind, GoalSpec, LocalSearchEngine, SolveMode, TargetSpec, UnitSpec,
+    };
+    use std::collections::BTreeMap;
+
+    let mut targets = BTreeMap::new();
+    for (name, loc, nbh, soft) in [
+        ("m0", "l0", "n0", 5.0),
+        ("m1", "l1", "n0", 10.0),
+        ("m2", "l1", "n1", 10.0),
+    ] {
+        targets.insert(
+            name.to_string(),
+            TargetSpec {
+                capacity: BTreeMap::from([("cpu".to_string(), 10.0)]),
+                soft_capacity: BTreeMap::from([("cpu".to_string(), soft)]),
+                scopes: BTreeMap::from([
+                    ("loc".to_string(), loc.to_string()),
+                    ("nbh".to_string(), nbh.to_string()),
+                ]),
+                ..TargetSpec::default()
+            },
+        );
+    }
+
+    let mut units = BTreeMap::new();
+    // Provider s_prov in n0 on m0, dependent s_dep in n0 on m0 -> moving s_dep to m1 keeps n0
+    // and relieves soft_capacity on m0 while preserving transient capacity and Depend!
+    units.insert(
+        "p_prov".to_string(),
+        UnitSpec {
+            demand: BTreeMap::from([("cpu".to_string(), 4.0)]),
+            groups: BTreeMap::from([("svc".to_string(), "prov".to_string())]),
+            assigned: Some("m0".to_string()),
+            ..UnitSpec::default()
+        },
+    );
+    units.insert(
+        "p_dep".to_string(),
+        UnitSpec {
+            demand: BTreeMap::from([("cpu".to_string(), 4.0)]),
+            groups: BTreeMap::from([("svc".to_string(), "dep".to_string())]),
+            assigned: Some("m0".to_string()),
+            ..UnitSpec::default()
+        },
+    );
+
+    let problem = Problem {
+        version: 1,
+        mode: SolveMode::Rebalance,
+        targets,
+        units,
+        constraints: vec![
+            ConstraintSpec::Capacity {
+                resource: "cpu".to_string(),
+                max_utilization: None,
+                max_absolute: None,
+                scope: None,
+                transient: true,
+            },
+            ConstraintSpec::Depend {
+                group: "svc".to_string(),
+                scope: "nbh".to_string(),
+                dependencies: vec![("dep".to_string(), "prov".to_string())],
+            },
+        ],
+        goals: vec![GoalSpec {
+            priority: 0,
+            weight: 10.0,
+            kind: GoalKind::SoftCapacity {
+                resource: "cpu".to_string(),
+            },
+        }],
+        damping: None,
+    };
+
+    let sol = LocalSearchEngine.solve(&problem, Budget::millis(200)).unwrap();
+    assert!(sol.violations.is_empty(), "violations: {:?}", sol.violations);
+    assert_eq!(sol.status, SolveStatus::Feasible);
+    // Moving p_dep to m1 eliminates the 3.0 soft-capacity overload on m0 while staying in n0!
+    assert_eq!(sol.assignments["p_dep"], "m1");
+}
+
+#[test]
+fn session_duplicate_unit_name_does_not_leak_capacity() {
+    use balancer::{Session, UnitSpec};
+
+    let problem = Problem::builder()
+        .target("only")
+        .capacity([("cpu", 10.0)])
+        .done()
+        .capacity_limit("cpu", 1.0)
+        .build();
+    let mut session = Session::new(problem, Budget::default()).unwrap();
+
+    let mut spec = UnitSpec::default();
+    spec.demand.insert("cpu".to_string(), 6.0);
+
+    // Placing the same unit name 5 times must replace rather than accumulate 30 CPU!
+    for _ in 0..5 {
+        assert_eq!(session.place_unit("dup", &spec).as_deref(), Some("only"));
+    }
+    assert_eq!(session.active_unit_count(), 1);
+}
+
+#[test]
+fn solver_presets_all_produce_valid_solutions() {
+    use balancer::SolverPreset;
+
+    let problem = scenarios::random_fleet(7, 8, 24);
+    for preset in [
+        SolverPreset::BalancedStable,
+        SolverPreset::FastPlace,
+        SolverPreset::TightPack,
+        SolverPreset::DrainSafely,
+    ] {
+        let sol = preset.solve(&problem, Budget::millis(200)).unwrap();
+        assert!(
+            sol.violations.is_empty(),
+            "preset {:?} had violations: {:?}",
+            preset,
+            sol.violations
+        );
+    }
+}
+

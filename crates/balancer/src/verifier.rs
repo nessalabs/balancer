@@ -287,8 +287,14 @@ pub fn verify_independent(
                             (problem.units.get(u_name), problem.targets.get(t_name))
                             && let Some(s_val) = t_spec.scopes.get(s_key)
                         {
-                            *scope_used.entry(s_val.clone()).or_insert(0.0) +=
-                                u_spec.demand.get(resource).copied().unwrap_or(0.0);
+                            let dem = u_spec
+                                .target_demand
+                                .get(t_name)
+                                .and_then(|m| m.get(resource))
+                                .or_else(|| u_spec.demand.get(resource))
+                                .copied()
+                                .unwrap_or(0.0);
+                            *scope_used.entry(s_val.clone()).or_insert(0.0) += dem;
                         }
                     }
                     for (s_val, used) in scope_used {
@@ -321,8 +327,14 @@ pub fn verify_independent(
                     if *transient {
                         for u_spec in problem.units.values() {
                             if let Some(ref init_t) = u_spec.assigned {
-                                *target_transient.entry(init_t.as_str()).or_insert(0.0) +=
-                                    u_spec.demand.get(resource).copied().unwrap_or(0.0);
+                                let dem = u_spec
+                                    .target_demand
+                                    .get(init_t)
+                                    .and_then(|m| m.get(resource))
+                                    .or_else(|| u_spec.demand.get(resource))
+                                    .copied()
+                                    .unwrap_or(0.0);
+                                *target_transient.entry(init_t.as_str()).or_insert(0.0) += dem;
                             }
                         }
                     }
@@ -341,18 +353,17 @@ pub fn verify_independent(
                             }
                         }
                     }
-                    for (t_name, used) in target_used {
-                        let cap = problem
-                            .targets
-                            .get(t_name)
-                            .and_then(|t| t.capacity.get(resource))
+                    for (t_name, t_spec) in &problem.targets {
+                        let used = target_used.get(t_name.as_str()).copied().unwrap_or(0.0);
+                        let tr = target_transient
+                            .get(t_name.as_str())
                             .copied()
                             .unwrap_or(0.0);
-                        let effective_used = if *transient {
-                            used.max(target_transient.get(t_name).copied().unwrap_or(0.0))
-                        } else {
-                            used
-                        };
+                        let effective_used = if *transient { used.max(tr) } else { used };
+                        if effective_used <= 0.0 {
+                            continue;
+                        }
+                        let cap = t_spec.capacity.get(resource).copied().unwrap_or(0.0);
                         if let Some(max_u) = effective_util {
                             let limit = cap * max_u;
                             if effective_used > limit + EPSILON {
@@ -516,18 +527,28 @@ pub fn verify_independent(
                 scope,
                 dependencies,
             } => {
+                let dep_holders: std::collections::BTreeSet<&str> =
+                    dependencies.iter().map(|(a, _)| a.as_str()).collect();
                 let mut group_scopes: BTreeMap<&str, std::collections::BTreeSet<&str>> =
                     BTreeMap::new();
                 for (u_name, t_name) in assignments {
                     if let (Some(u_spec), Some(t_spec)) =
                         (problem.units.get(u_name), problem.targets.get(t_name))
-                        && let (Some(g_val), Some(s_val)) =
-                            (u_spec.groups.get(group), t_spec.scopes.get(scope))
+                        && let Some(g_val) = u_spec.groups.get(group)
                     {
-                        group_scopes
-                            .entry(g_val.as_str())
-                            .or_default()
-                            .insert(s_val.as_str());
+                        if let Some(s_val) = t_spec.scopes.get(scope) {
+                            group_scopes
+                                .entry(g_val.as_str())
+                                .or_default()
+                                .insert(s_val.as_str());
+                        } else if dep_holders.contains(g_val.as_str()) {
+                            violations.push(ConstraintViolation {
+                                kind: "depend".to_string(),
+                                detail: format!(
+                                    "{group}={g_val} on target '{t_name}' is missing required scope '{scope}'"
+                                ),
+                            });
+                        }
                     }
                 }
                 for (dep_a, dep_b) in dependencies {
@@ -700,7 +721,13 @@ pub fn verify_independent(
                         used += if resource == "units" {
                             1.0
                         } else {
-                            u_spec.demand.get(resource).copied().unwrap_or(0.0)
+                            u_spec
+                                .target_demand
+                                .get(t_name)
+                                .and_then(|m| m.get(resource))
+                                .or_else(|| u_spec.demand.get(resource))
+                                .copied()
+                                .unwrap_or(0.0)
                         };
                     }
                 }

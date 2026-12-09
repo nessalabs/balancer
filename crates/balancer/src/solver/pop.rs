@@ -43,10 +43,19 @@ fn can_use_zero_copy(model: &CompiledModel) -> bool {
     if model.has_non_separable_goals || model.unit_target_demand.is_some() {
         return false;
     }
+    if model
+        .goals
+        .iter()
+        .any(|g| matches!(g.kind, CompiledGoalKind::ConsistentHash { .. }))
+    {
+        return false;
+    }
     for c in &model.constraints {
         match c {
             CompiledConstraint::Capacity { scope_key, .. } if scope_key.is_some() => return false,
-            CompiledConstraint::Capacity { transient: true, .. } => return false,
+            CompiledConstraint::Capacity {
+                transient: true, ..
+            } => return false,
             CompiledConstraint::Spread { .. }
             | CompiledConstraint::Colocate { .. }
             | CompiledConstraint::Depend { .. }
@@ -55,6 +64,23 @@ fn can_use_zero_copy(model: &CompiledModel) -> bool {
         }
     }
     true
+}
+
+fn has_cross_shard_constraints(model: &CompiledModel, k: usize) -> bool {
+    for c in &model.constraints {
+        match c {
+            CompiledConstraint::Capacity { scope_key, .. } if scope_key.is_some() => return true,
+            CompiledConstraint::Spread { .. }
+            | CompiledConstraint::Colocate { .. }
+            | CompiledConstraint::Depend { .. } => return true,
+            CompiledConstraint::MaxChurn {
+                max_total_moves: Some(m),
+                ..
+            } if *m < k => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Zero-copy parallel shard solver reading `&CompiledModel` directly with L1-sized per-shard state.
@@ -358,18 +384,22 @@ impl Solver for PopEngine {
     fn solve_compiled(&self, model: &CompiledModel, budget: Budget) -> Result<Solution, SolveError> {
         let start = Instant::now();
         let k = self.shards;
-        if k <= 1 || model.num_targets() < k * 4 || model.num_units() < k * 4 {
+        if k <= 1
+            || model.num_targets() < k * 4
+            || model.num_units() < k * 4
+            || has_cross_shard_constraints(model, k)
+        {
             return LocalSearchEngine.solve_compiled(model, budget);
         }
 
         let problem = &model.problem;
 
-        // 1. Stratify targets by capability signature (labels + tier) and round-robin across k shards
-        // so every shard receives a proportional share of macos/windows/linux/gpu/last_resort hosts.
+        // 1. Stratify targets by capability signature (drained + tier + labels) and round-robin
+        // across k shards so every shard gets a proportional share of healthy hosts.
         let mut target_groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         for (t_idx, t_name) in model.target_names.iter().enumerate() {
             let t_spec = &problem.targets[t_name];
-            let sig = format!("{:?}|{:?}", t_spec.tier, t_spec.labels);
+            let sig = format!("{}|{:?}|{:?}", model.drained[t_idx], t_spec.tier, t_spec.labels);
             target_groups.entry(sig).or_default().push(t_idx);
         }
 

@@ -25,6 +25,7 @@ struct Cli {
 enum EngineArg {
     Greedy,
     LocalSearch,
+    TightPack,
     Pop,
     Exhaustive,
 }
@@ -182,6 +183,7 @@ fn run_solver(
     let res = match engine {
         EngineArg::Greedy => GreedyEngine.solve(problem, budget),
         EngineArg::LocalSearch => LocalSearchEngine.solve(problem, budget),
+        EngineArg::TightPack => balancer::SolverPreset::TightPack.solve(problem, budget),
         EngineArg::Pop => PopEngine::default().solve(problem, budget),
         EngineArg::Exhaustive => ExhaustiveEngine.solve(problem, budget),
     };
@@ -395,6 +397,9 @@ fn main() -> ExitCode {
                         EngineArg::LocalSearch => {
                             LocalSearchEngine.solve_compiled(&model, budget).unwrap()
                         }
+                        EngineArg::TightPack => balancer::SolverPreset::TightPack
+                            .solve_compiled(&model, budget)
+                            .unwrap(),
                         EngineArg::Pop => PopEngine::with_shards(shards)
                             .solve_compiled(&model, budget)
                             .unwrap(),

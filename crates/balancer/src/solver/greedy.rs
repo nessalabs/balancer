@@ -25,7 +25,6 @@ impl GreedyEngine {
         mut units: Vec<usize>,
         explain: bool,
     ) -> (u64, Vec<UnitDecision>) {
-        let nr = model.num_resources();
         // Priority descending -> MRV (fewest eligible targets) ascending -> total demand descending -> name.
         units.sort_by(|&a, &b| {
             model.unit_priority[b]
@@ -37,8 +36,8 @@ impl GreedyEngine {
                         .cmp(&model.eligible_targets_for(b).len())
                 })
                 .then_with(|| {
-                    let dem_a: f64 = (0..nr).map(|r| model.demand(a, r)).sum();
-                    let dem_b: f64 = (0..nr).map(|r| model.demand(b, r)).sum();
+                    let dem_a = model.sort_demand(a);
+                    let dem_b = model.sort_demand(b);
                     dem_b.partial_cmp(&dem_a).unwrap_or(Ordering::Equal)
                 })
                 .then_with(|| model.unit_names[a].cmp(&model.unit_names[b]))
@@ -214,6 +213,7 @@ impl Solver for GreedyEngine {
         let mut state = model.initial_state_for_solving();
         let units = model.units_to_place();
         let unit_count = units.len();
+        let first_u = units.first().copied();
         let explain = budget.should_explain(model);
 
         let (evaluations, decisions) = Self::seed_state(model, &mut state, units, explain);
@@ -225,7 +225,10 @@ impl Solver for GreedyEngine {
             }
         }
 
-        let proved_optimal = unit_count <= 1 && model.eligible_targets_for(0).len() <= 256;
+        let proved_optimal = match first_u {
+            None => true,
+            Some(u) => unit_count == 1 && model.eligible_targets_for(u).len() <= 256,
+        };
 
         let stats = SolveStats {
             engine: self.name().to_string(),
