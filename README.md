@@ -73,9 +73,11 @@ let solution = GreedyEngine.solve(&problem, Budget::default())?;
 println!("status={:?} assignments={:?}", solution.status, solution.assignments);
 ```
 
-## Engines
+## Engines & Continual Sessions
 
 Every engine implements `balancer::Solver`:
 - **`GreedyEngine`**: Sub-millisecond placement with Priority-first + MRV ordering, $O(D)$ incremental scoring, and lazy candidate-by-candidate explanations.
 - **`LocalSearchEngine`**: Incremental 1-move and 2-swap local search with Tier `-1` violation repair and best-improvement move selection under `MaxChurn`.
+- **`PopEngine`**: Multi-core capability-stratified sharding (`rayon`) for 100k–500k+ unit fleets.
 - **`ExhaustiveEngine`**: Exact branch-and-bound solver for small problems and ground-truth oracle for testing heuristic engines.
+- **`Session`**: Stateful in-memory continual placement for live web servers (places newly arriving units in microseconds without recompiling).

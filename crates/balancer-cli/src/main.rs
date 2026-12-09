@@ -1,8 +1,10 @@
 use balancer::scenarios::{self, ScenarioKind};
 use balancer::{
-    Budget, CompiledModel, ExhaustiveEngine, GreedyEngine, LocalSearchEngine, Problem, Solver,
+    Budget, CompiledModel, ExhaustiveEngine, GreedyEngine, LocalSearchEngine, PopEngine, Problem,
+    Session, Solver, UnitSpec,
 };
 use clap::{Parser, Subcommand, ValueEnum};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -23,6 +25,7 @@ struct Cli {
 enum EngineArg {
     Greedy,
     LocalSearch,
+    Pop,
     Exhaustive,
 }
 
@@ -99,11 +102,17 @@ enum Commands {
         #[arg(long)]
         explain: bool,
     },
-    /// Benchmark compile and solve throughput across Nessa-scale and 100k-unit fleets.
+    /// Benchmark compile and solve throughput across Nessa-scale, 100k, and 500k fleets.
     Bench {
         /// PRNG seed for synthetic benchmark fleets.
         #[arg(long, default_value_t = 42)]
         seed: u64,
+        /// Include 500,000 units x 5,000 targets + continual Session arrival benchmark.
+        #[arg(long)]
+        large: bool,
+        /// Number of POP shards for parallel solving.
+        #[arg(long, default_value_t = 8)]
+        shards: usize,
     },
     /// Emit the JSON Schema for Problem specs (useful for agents and editors).
     Schema,
@@ -128,6 +137,7 @@ fn run_solver(
     let res = match engine {
         EngineArg::Greedy => GreedyEngine.solve(problem, budget),
         EngineArg::LocalSearch => LocalSearchEngine.solve(problem, budget),
+        EngineArg::Pop => PopEngine::default().solve(problem, budget),
         EngineArg::Exhaustive => ExhaustiveEngine.solve(problem, budget),
     };
     res.map_err(|e| e.to_string())
@@ -303,12 +313,20 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Commands::Bench { seed } => {
+        Commands::Bench {
+            seed,
+            large,
+            shards,
+        } => {
             println!(
                 "{:<16} {:<14} {:>10} {:>10} {:>10} {:>10} {:>8}",
                 "scale (N x M)", "engine", "compile_ms", "solve_ms", "placed", "evals", "status"
             );
-            for (n_units, n_targets) in [(500, 64), (10_000, 500), (100_000, 2_000)] {
+            let mut scales = vec![(500, 64), (10_000, 500), (100_000, 2_000)];
+            if large {
+                scales.push((500_000, 5_000));
+            }
+            for (n_units, n_targets) in scales {
                 let problem = scenarios::random_fleet(seed, n_targets, n_units);
                 let t0 = Instant::now();
                 let model = match CompiledModel::compile(problem) {
@@ -320,16 +338,21 @@ fn main() -> ExitCode {
                 };
                 let compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
+                let mut last_assignments = BTreeMap::new();
                 for (name, engine) in [
                     ("greedy", EngineArg::Greedy),
                     ("local_search", EngineArg::LocalSearch),
+                    ("pop", EngineArg::Pop),
                 ] {
-                    let budget = Budget::millis(3000).with_explanations(false);
+                    let budget = Budget::millis(5000).with_explanations(false);
                     let sol = match engine {
                         EngineArg::Greedy => GreedyEngine.solve_compiled(&model, budget).unwrap(),
                         EngineArg::LocalSearch => {
                             LocalSearchEngine.solve_compiled(&model, budget).unwrap()
                         }
+                        EngineArg::Pop => PopEngine::with_shards(shards)
+                            .solve_compiled(&model, budget)
+                            .unwrap(),
                         EngineArg::Exhaustive => unreachable!(),
                     };
                     println!(
@@ -342,7 +365,38 @@ fn main() -> ExitCode {
                         sol.stats.evaluations,
                         format!("{:?}", sol.status),
                     );
+                    if name == "greedy" {
+                        last_assignments = sol.assignments;
+                    }
                 }
+
+                // Continual Session benchmark: place 100 newly arriving units live on top of the
+                // already-populated fleet without recompiling!
+                let mut session = Session::from_compiled(model, &last_assignments);
+                let mut arrival_spec = UnitSpec::default();
+                arrival_spec.demand.insert("cpu".to_string(), 1.0);
+                arrival_spec.demand.insert("ram_gb".to_string(), 2.0);
+                let t_live = Instant::now();
+                let mut placed_live = 0usize;
+                for i in 0..100 {
+                    if session
+                        .place_unit(format!("live-{i}"), &arrival_spec)
+                        .is_some()
+                    {
+                        placed_live += 1;
+                    }
+                }
+                let live_us = t_live.elapsed().as_micros();
+                println!(
+                    "{:<16} {:<14} {:>10} {:>10.3} {:>10} {:>10} {:>8}",
+                    format!("{n_units} x {n_targets}"),
+                    "session(+100)",
+                    "-",
+                    live_us as f64 / 1000.0,
+                    placed_live,
+                    100 * 128,
+                    "Live"
+                );
             }
             ExitCode::SUCCESS
         }

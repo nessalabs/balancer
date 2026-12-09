@@ -1,6 +1,7 @@
 pub mod exhaustive;
 pub mod greedy;
 pub mod local_search;
+pub mod pop;
 
 use crate::compiled::{CompileError, CompiledModel};
 use crate::model::Problem;
@@ -11,6 +12,7 @@ use thiserror::Error;
 pub use exhaustive::ExhaustiveEngine;
 pub use greedy::GreedyEngine;
 pub use local_search::LocalSearchEngine;
+pub use pop::PopEngine;
 
 /// Resource limits and determinism controls for a solver run.
 #[derive(Clone, Debug)]

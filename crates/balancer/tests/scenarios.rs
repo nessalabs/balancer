@@ -717,3 +717,39 @@ fn local_search_matches_or_beats_greedy_across_random_fleets() {
         }
     }
 }
+
+#[test]
+fn pop_engine_solves_sharded_fleet_with_zero_violations() {
+    use balancer::PopEngine;
+
+    let problem = scenarios::random_fleet(99, 64, 200);
+    let sol = PopEngine::with_shards(4)
+        .solve(&problem, Budget::millis(1000))
+        .unwrap();
+    assert!(sol.violations.is_empty(), "violations: {:?}", sol.violations);
+    assert_eq!(sol.status, SolveStatus::Feasible);
+    assert_eq!(sol.assignments.len(), 200);
+}
+
+#[test]
+fn session_places_and_removes_live_units_incrementally() {
+    use balancer::{Session, UnitSpec};
+
+    let problem = scenarios::last_resort_fleet(false);
+    let mut session = Session::new(problem, Budget::default()).unwrap();
+    assert_eq!(session.active_unit_count(), 6);
+
+    let mut new_thread = UnitSpec::default();
+    new_thread.demand.insert("cpu".to_string(), 4.0);
+    new_thread.demand.insert("ram_gb".to_string(), 8.0);
+    new_thread.demand.insert("threads".to_string(), 1.0);
+
+    let chosen = session.place_unit("live-thread-7", &new_thread);
+    assert!(chosen.is_some());
+    // Should still avoid cloud-overflow since pc-3 and pc-4 have room!
+    assert_ne!(chosen.as_deref(), Some("cloud-overflow"));
+    assert_eq!(session.active_unit_count(), 7);
+
+    assert!(session.remove_dynamic_unit("live-thread-7"));
+    assert_eq!(session.active_unit_count(), 6);
+}

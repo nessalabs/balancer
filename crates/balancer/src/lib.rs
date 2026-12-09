@@ -2,6 +2,7 @@ pub mod builder;
 pub mod compiled;
 pub mod model;
 pub mod scenarios;
+pub mod session;
 pub mod solver;
 pub mod verifier;
 
@@ -12,7 +13,10 @@ pub use model::{
     LabelValue, PreferenceSpec, Problem, SolveMode, TargetSpec, TargetTier, UnitExpr, UnitSpec,
 };
 pub use scenarios::ScenarioKind;
-pub use solver::{Budget, ExhaustiveEngine, GreedyEngine, LocalSearchEngine, SolveError, Solver};
+pub use session::Session;
+pub use solver::{
+    Budget, ExhaustiveEngine, GreedyEngine, LocalSearchEngine, PopEngine, SolveError, Solver,
+};
 pub use verifier::{
     verify_independent, CandidateReport, ConstraintViolation, Explanation, Move, Solution,
     SolveStats, SolveStatus, UnitDecision,
