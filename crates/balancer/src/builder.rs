@@ -1,6 +1,6 @@
 use crate::model::{
     BalanceFormula, ConstraintSpec, GoalKind, GoalSpec, LabelExpr, LabelValue, PreferenceSpec,
-    Problem, SolveMode, TargetSpec, TargetTier, UnitSpec,
+    Problem, SolveMode, TargetSpec, TargetTier, UnitExpr, UnitSpec,
 };
 use std::collections::BTreeMap;
 
@@ -59,11 +59,40 @@ impl ProblemBuilder {
         })
     }
 
+    /// Rule-level requirement: every unit matching `where_unit` must satisfy `require_target`.
+    pub fn require_when(
+        self,
+        where_unit: impl IntoIterator<Item = UnitExpr>,
+        require_target: impl IntoIterator<Item = LabelExpr>,
+    ) -> Self {
+        self.constraint(ConstraintSpec::Require {
+            where_unit: where_unit.into_iter().collect(),
+            require_target: require_target.into_iter().collect(),
+        })
+    }
+
+    /// Colocates all units matching `where_unit` onto targets sharing the same `target_label`
+    /// (e.g., `machine_type`).
+    pub fn colocate_where_on_label(
+        self,
+        where_unit: impl IntoIterator<Item = UnitExpr>,
+        target_label: impl Into<String>,
+    ) -> Self {
+        self.constraint(ConstraintSpec::Colocate {
+            group: None,
+            where_unit: where_unit.into_iter().collect(),
+            scope: None,
+            on_target_label: Some(target_label.into()),
+        })
+    }
+
     pub fn spread_per_target(self, group: impl Into<String>, max_per_target: usize) -> Self {
         self.constraint(ConstraintSpec::Spread {
-            group: group.into(),
+            group: Some(group.into()),
+            where_unit: Vec::new(),
             max_per_target: Some(max_per_target),
             scope: None,
+            on_target_label: None,
             max_per_scope: None,
         })
     }
@@ -210,6 +239,11 @@ impl UnitBuilder {
         for (k, v) in entries {
             self.spec.demand.insert(k.into(), v);
         }
+        self
+    }
+
+    pub fn label(mut self, key: impl Into<String>, value: impl Into<LabelValue>) -> Self {
+        self.spec.labels.insert(key.into(), value.into());
         self
     }
 

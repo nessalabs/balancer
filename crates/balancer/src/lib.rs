@@ -9,7 +9,7 @@ pub use builder::{ProblemBuilder, TargetBuilder, UnitBuilder};
 pub use compiled::{AssignmentState, CompileError, CompiledModel, TieredScore};
 pub use model::{
     BalanceFormula, ConstraintSpec, GoalKind, GoalSpec, LabelExpr, LabelOp, LabelValue,
-    PreferenceSpec, Problem, SolveMode, TargetSpec, TargetTier, UnitSpec,
+    PreferenceSpec, Problem, SolveMode, TargetSpec, TargetTier, UnitExpr, UnitSpec,
 };
 pub use scenarios::ScenarioKind;
 pub use solver::{Budget, ExhaustiveEngine, GreedyEngine, SolveError, Solver};

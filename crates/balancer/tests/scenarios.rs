@@ -133,8 +133,10 @@ fn spread_and_colocate_constraints_are_enforced_and_verified() {
         .done()
         .spread_per_target("service", 1)
         .constraint(ConstraintSpec::Colocate {
-            group: "pipeline".to_string(),
+            group: Some("pipeline".to_string()),
+            where_unit: Vec::new(),
             scope: None,
+            on_target_label: None,
         })
         .capacity_limit("cpu", 1.0)
         .balance(0, 1.0, "cpu", BalanceFormula::Squares)
@@ -145,6 +147,107 @@ fn spread_and_colocate_constraints_are_enforced_and_verified() {
     assert!(sol.violations.is_empty());
     assert_ne!(sol.assignments["replica-1"], sol.assignments["replica-2"]);
     assert_eq!(sol.assignments["worker-1"], sol.assignments["worker-2"]);
+}
+
+#[test]
+fn task_property_rules_colocate_mac_issues_on_same_machine_type() {
+    use balancer::{LabelValue, UnitExpr};
+
+    let problem = Problem::builder()
+        .target("mac-studio-1")
+        .capacity([("cpu", 16.0), ("ram_gb", 64.0)])
+        .label("os", "macos")
+        .label("machine_type", "mac-studio")
+        .done()
+        .target("mac-studio-2")
+        .capacity([("cpu", 16.0), ("ram_gb", 64.0)])
+        .label("os", "macos")
+        .label("machine_type", "mac-studio")
+        .done()
+        .target("mac-mini-1")
+        .capacity([("cpu", 8.0), ("ram_gb", 24.0)])
+        .label("os", "macos")
+        .label("machine_type", "mac-mini")
+        .done()
+        .target("linux-1")
+        .capacity([("cpu", 32.0), ("ram_gb", 128.0)])
+        .label("os", "linux")
+        .label("machine_type", "linux-box")
+        .done()
+        // Issue X: macOS task needing 20 GB RAM
+        .unit("task-issue-x")
+        .demand([("cpu", 4.0), ("ram_gb", 20.0)])
+        .label("os", "macos")
+        .label("issue", "issue-x")
+        .done()
+        // Issue Y: macOS task needing 8 GB RAM (would normally fit on mac-mini-1,
+        // but must share `machine_type` with issue-x!)
+        .unit("task-issue-y")
+        .demand([("cpu", 2.0), ("ram_gb", 8.0)])
+        .label("os", "macos")
+        .label("issue", "issue-y")
+        .done()
+        // Unrelated macOS task (issue-z): free to use mac-mini-1
+        .unit("task-issue-z")
+        .demand([("cpu", 2.0), ("ram_gb", 4.0)])
+        .label("os", "macos")
+        .label("issue", "issue-z")
+        .done()
+        // Rule 1: any unit labeled os == macos must land on an os == macos target
+        .require_when(
+            [UnitExpr::label_eq("os", "macos")],
+            [LabelExpr::eq("os", "macos")],
+        )
+        // Rule 2: any macOS unit needing >= 16 GB RAM requires a mac-studio
+        .require_when(
+            [
+                UnitExpr::label_eq("os", "macos"),
+                UnitExpr::demand_gte("ram_gb", 16.0),
+            ],
+            [LabelExpr::eq("machine_type", "mac-studio")],
+        )
+        // Rule 3: macOS tasks for issue-x and issue-y must land on the same machine_type
+        .colocate_where_on_label(
+            [
+                UnitExpr::label_eq("os", "macos"),
+                UnitExpr::label_in(
+                    "issue",
+                    vec![LabelValue::from("issue-x"), LabelValue::from("issue-y")],
+                ),
+            ],
+            "machine_type",
+        )
+        .capacity_limit("cpu", 1.0)
+        .capacity_limit("ram_gb", 1.0)
+        .balance(0, 1.0, "ram_gb", BalanceFormula::Squares)
+        .build();
+
+    for engine_name in ["greedy", "exhaustive"] {
+        let sol = match engine_name {
+            "greedy" => GreedyEngine.solve(&problem, Budget::default()).unwrap(),
+            _ => ExhaustiveEngine.solve(&problem, Budget::default()).unwrap(),
+        };
+        assert!(
+            matches!(sol.status, SolveStatus::Feasible | SolveStatus::Optimal),
+            "{engine_name}: {:?}",
+            sol
+        );
+        assert!(sol.violations.is_empty());
+
+        let tx = &problem.targets[&sol.assignments["task-issue-x"]].labels["machine_type"];
+        let ty = &problem.targets[&sol.assignments["task-issue-y"]].labels["machine_type"];
+        assert_eq!(tx, &LabelValue::from("mac-studio"));
+        assert_eq!(
+            tx, ty,
+            "{engine_name}: issue-x and issue-y must share machine_type, got {:?}",
+            sol.assignments
+        );
+    }
+
+    // YAML roundtrip preserves all unit labels and rule-level constraints.
+    let yaml = problem.to_yaml().unwrap();
+    let parsed = Problem::from_yaml(&yaml).unwrap();
+    assert_eq!(problem, parsed);
 }
 
 #[test]

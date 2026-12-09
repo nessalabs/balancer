@@ -91,6 +91,8 @@ pub struct UnitSpec {
     #[serde(default)]
     pub demand: BTreeMap<String, f64>,
     #[serde(default)]
+    pub labels: BTreeMap<String, LabelValue>,
+    #[serde(default)]
     pub groups: BTreeMap<String, String>,
     #[serde(default)]
     pub assigned: Option<String>,
@@ -323,6 +325,113 @@ impl fmt::Display for LabelExpr {
     }
 }
 
+/// Predicate evaluated against a unit's own properties (`label.<k>`, `demand.<r>`, `group.<k>`,
+/// `name`, or bare `<k>` which looks up `unit.labels[<k>]`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UnitExpr {
+    pub field: String,
+    pub op: LabelOp,
+    #[serde(default)]
+    pub value: Option<LabelValue>,
+}
+
+impl UnitExpr {
+    pub fn label_eq(label: impl Into<String>, value: impl Into<LabelValue>) -> Self {
+        Self {
+            field: format!("label.{}", label.into()),
+            op: LabelOp::Eq,
+            value: Some(value.into()),
+        }
+    }
+
+    pub fn label_in(label: impl Into<String>, values: Vec<LabelValue>) -> Self {
+        Self {
+            field: format!("label.{}", label.into()),
+            op: LabelOp::In,
+            value: Some(LabelValue::List(values)),
+        }
+    }
+
+    pub fn demand_gte(resource: impl Into<String>, value: f64) -> Self {
+        Self {
+            field: format!("demand.{}", resource.into()),
+            op: LabelOp::Gte,
+            value: Some(LabelValue::Float(value)),
+        }
+    }
+
+    pub fn demand_lte(resource: impl Into<String>, value: f64) -> Self {
+        Self {
+            field: format!("demand.{}", resource.into()),
+            op: LabelOp::Lte,
+            value: Some(LabelValue::Float(value)),
+        }
+    }
+
+    pub fn matches(&self, unit_name: &str, unit: &UnitSpec) -> bool {
+        let resolved: Option<LabelValue> = if let Some(k) = self.field.strip_prefix("label.") {
+            unit.labels.get(k).cloned()
+        } else if let Some(r) = self.field.strip_prefix("demand.") {
+            unit.demand.get(r).copied().map(LabelValue::Float)
+        } else if let Some(g) = self.field.strip_prefix("group.") {
+            unit.groups.get(g).cloned().map(LabelValue::String)
+        } else if self.field == "name" {
+            Some(LabelValue::String(unit_name.to_string()))
+        } else {
+            unit.labels.get(&self.field).cloned()
+        };
+
+        let actual = resolved.as_ref();
+        match self.op {
+            LabelOp::Exists => actual.is_some(),
+            LabelOp::Eq => match (actual, &self.value) {
+                (Some(a), Some(expected)) => values_equal(a, expected),
+                _ => false,
+            },
+            LabelOp::Ne => match (actual, &self.value) {
+                (Some(a), Some(expected)) => !values_equal(a, expected),
+                (None, Some(_)) => true,
+                _ => false,
+            },
+            LabelOp::Gte => match (
+                actual.and_then(LabelValue::as_f64),
+                self.value.as_ref().and_then(LabelValue::as_f64),
+            ) {
+                (Some(a), Some(expected)) => a >= expected,
+                _ => false,
+            },
+            LabelOp::Lte => match (
+                actual.and_then(LabelValue::as_f64),
+                self.value.as_ref().and_then(LabelValue::as_f64),
+            ) {
+                (Some(a), Some(expected)) => a <= expected,
+                _ => false,
+            },
+            LabelOp::In => match (actual, &self.value) {
+                (Some(a), Some(LabelValue::List(candidates))) => {
+                    candidates.iter().any(|c| values_equal(a, c))
+                }
+                _ => false,
+            },
+        }
+    }
+}
+
+impl fmt::Display for UnitExpr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (self.op, &self.value) {
+            (LabelOp::Exists, _) => write!(f, "exists({})", self.field),
+            (LabelOp::Eq, Some(v)) => write!(f, "{} == {v}", self.field),
+            (LabelOp::Ne, Some(v)) => write!(f, "{} != {v}", self.field),
+            (LabelOp::Gte, Some(v)) => write!(f, "{} >= {v}", self.field),
+            (LabelOp::Lte, Some(v)) => write!(f, "{} <= {v}", self.field),
+            (LabelOp::In, Some(v)) => write!(f, "{} in {v}", self.field),
+            (op, None) => write!(f, "{} {:?}", self.field, op),
+        }
+    }
+}
+
 /// Unit affinity toward a specific target or scope item.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -350,21 +459,40 @@ pub enum ConstraintSpec {
         #[serde(default)]
         scope: Option<String>,
     },
-    /// Limits how many units sharing the same `group` value may land on one target or scope item.
+    /// Applies target label predicates to every unit matching `where_unit`
+    /// (or all units if `where_unit` is empty).
+    Require {
+        #[serde(default)]
+        where_unit: Vec<UnitExpr>,
+        require_target: Vec<LabelExpr>,
+    },
+    /// Limits how many matching units (optionally partitioned by `group`) may land on one target,
+    /// scope item, or target label value.
     Spread {
-        group: String,
+        #[serde(default)]
+        group: Option<String>,
+        #[serde(default)]
+        where_unit: Vec<UnitExpr>,
         #[serde(default)]
         max_per_target: Option<usize>,
         #[serde(default)]
         scope: Option<String>,
         #[serde(default)]
+        on_target_label: Option<String>,
+        #[serde(default)]
         max_per_scope: Option<usize>,
     },
-    /// Requires all units sharing the same `group` value to be placed on the same target or scope item.
+    /// Requires matching units (all together if `group` is omitted, or per `group` value) to land
+    /// on the same target, scope item, or target label value (e.g. `on_target_label: machine_type`).
     Colocate {
-        group: String,
+        #[serde(default)]
+        group: Option<String>,
+        #[serde(default)]
+        where_unit: Vec<UnitExpr>,
         #[serde(default)]
         scope: Option<String>,
+        #[serde(default)]
+        on_target_label: Option<String>,
     },
     /// Evacuates and forbids placing any unit onto the listed targets.
     Drain { targets: Vec<String> },

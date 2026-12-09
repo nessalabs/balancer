@@ -84,14 +84,22 @@ pub enum CompiledConstraint {
         scope_key: Option<String>,
     },
     Spread {
-        group_key: String,
+        label: String,
+        /// Per-unit cohort bucket (None if unit does not participate in this rule).
+        unit_bucket: Vec<Option<String>>,
         max_per_target: Option<usize>,
-        scope_key: Option<String>,
+        /// Optional location key (scope or target label) and per-target location value.
+        location_key: Option<String>,
+        target_location: Vec<Option<String>>,
         max_per_scope: Option<usize>,
     },
     Colocate {
-        group_key: String,
-        scope_key: Option<String>,
+        label: String,
+        /// Per-unit cohort bucket (None if unit does not participate in this rule).
+        unit_bucket: Vec<Option<String>>,
+        /// Optional location key (scope or target label) and per-target location value.
+        location_key: Option<String>,
+        target_location: Vec<Option<String>>,
     },
     Drain {
         target_mask: Vec<bool>,
@@ -307,6 +315,57 @@ impl CompiledModel {
 
         // Compile constraints and collect drained targets.
         let mut drained = vec![false; num_targets];
+        // Effective target `require` predicates per unit (unit's own `require` + matching rule-level `Require`).
+        let mut effective_requires: Vec<Vec<crate::model::LabelExpr>> = unit_names
+            .iter()
+            .map(|n| problem.units[n].require.clone())
+            .collect();
+
+        // Helper closure to compute per-unit bucket from optional `group` + `where_unit` filter.
+        let build_unit_buckets =
+            |group: &Option<String>, where_unit: &[crate::model::UnitExpr]| -> Vec<Option<String>> {
+                unit_names
+                    .iter()
+                    .map(|u_name| {
+                        let u_spec = &problem.units[u_name];
+                        if !where_unit.iter().all(|expr| expr.matches(u_name, u_spec)) {
+                            return None;
+                        }
+                        match group {
+                            Some(g_key) => u_spec.groups.get(g_key).cloned(),
+                            None => Some("*".to_string()),
+                        }
+                    })
+                    .collect()
+            };
+
+        // Helper closure to compute per-target location from `scope` or `on_target_label`.
+        let build_target_locations =
+            |scope: &Option<String>,
+             on_target_label: &Option<String>|
+             -> (Option<String>, Vec<Option<String>>) {
+                if let Some(lbl) = on_target_label {
+                    let locs = target_names
+                        .iter()
+                        .map(|t_name| {
+                            problem.targets[t_name]
+                                .labels
+                                .get(lbl)
+                                .map(ToString::to_string)
+                        })
+                        .collect();
+                    (Some(format!("label.{lbl}")), locs)
+                } else if let Some(s_key) = scope {
+                    let locs = target_names
+                        .iter()
+                        .map(|t_name| problem.targets[t_name].scopes.get(s_key).cloned())
+                        .collect();
+                    (Some(format!("scope.{s_key}")), locs)
+                } else {
+                    (None, Vec::new())
+                }
+            };
+
         let mut constraints = Vec::with_capacity(problem.constraints.len());
         for c in &problem.constraints {
             match c {
@@ -330,12 +389,13 @@ impl CompiledModel {
                         (None, Some(_)) => None,
                     };
                     if let Some(abs) = max_absolute
-                        && (!abs.is_finite() || *abs < 0.0) {
-                            return Err(CompileError::InvalidConstraint {
-                                kind: "capacity",
-                                detail: format!("max_absolute must be >= 0, got {abs}"),
-                            });
-                        }
+                        && (!abs.is_finite() || *abs < 0.0)
+                    {
+                        return Err(CompileError::InvalidConstraint {
+                            kind: "capacity",
+                            detail: format!("max_absolute must be >= 0, got {abs}"),
+                        });
+                    }
                     constraints.push(CompiledConstraint::Capacity {
                         resource_idx: resource_index[resource],
                         resource_name: resource.clone(),
@@ -344,10 +404,41 @@ impl CompiledModel {
                         scope_key: scope.clone(),
                     });
                 }
+                ConstraintSpec::Require {
+                    where_unit,
+                    require_target,
+                } => {
+                    for expr in where_unit {
+                        if expr.op != LabelOp::Exists && expr.value.is_none() {
+                            return Err(CompileError::InvalidConstraint {
+                                kind: "require",
+                                detail: format!("where_unit predicate '{expr}' is missing a value"),
+                            });
+                        }
+                    }
+                    for expr in require_target {
+                        if expr.op != LabelOp::Exists && expr.value.is_none() {
+                            return Err(CompileError::InvalidConstraint {
+                                kind: "require",
+                                detail: format!(
+                                    "require_target predicate '{expr}' is missing a value"
+                                ),
+                            });
+                        }
+                    }
+                    for (u_idx, u_name) in unit_names.iter().enumerate() {
+                        let u_spec = &problem.units[u_name];
+                        if where_unit.iter().all(|expr| expr.matches(u_name, u_spec)) {
+                            effective_requires[u_idx].extend(require_target.iter().cloned());
+                        }
+                    }
+                }
                 ConstraintSpec::Spread {
                     group,
+                    where_unit,
                     max_per_target,
                     scope,
+                    on_target_label,
                     max_per_scope,
                 } => {
                     if max_per_target.is_none() && max_per_scope.is_none() {
@@ -356,17 +447,50 @@ impl CompiledModel {
                             detail: "specify max_per_target and/or max_per_scope".to_string(),
                         });
                     }
+                    if group.is_none() && where_unit.is_empty() {
+                        return Err(CompileError::InvalidConstraint {
+                            kind: "spread",
+                            detail: "specify `group` and/or `where_unit`".to_string(),
+                        });
+                    }
+                    let unit_bucket = build_unit_buckets(group, where_unit);
+                    let (location_key, target_location) =
+                        build_target_locations(scope, on_target_label);
+                    let label = group
+                        .clone()
+                        .unwrap_or_else(|| "where_unit".to_string());
                     constraints.push(CompiledConstraint::Spread {
-                        group_key: group.clone(),
+                        label,
+                        unit_bucket,
                         max_per_target: *max_per_target,
-                        scope_key: scope.clone(),
+                        location_key,
+                        target_location,
                         max_per_scope: *max_per_scope,
                     });
                 }
-                ConstraintSpec::Colocate { group, scope } => {
+                ConstraintSpec::Colocate {
+                    group,
+                    where_unit,
+                    scope,
+                    on_target_label,
+                } => {
+                    if group.is_none() && where_unit.is_empty() {
+                        return Err(CompileError::InvalidConstraint {
+                            kind: "colocate",
+                            detail: "specify `group` and/or `where_unit`".to_string(),
+                        });
+                    }
+                    let unit_bucket = build_unit_buckets(group, where_unit);
+                    let (location_key, target_location) =
+                        build_target_locations(scope, on_target_label);
+                    let label = group
+                        .clone()
+                        .unwrap_or_else(|| "where_unit".to_string());
                     constraints.push(CompiledConstraint::Colocate {
-                        group_key: group.clone(),
-                        scope_key: scope.clone(),
+                        label,
+                        unit_bucket,
+                        location_key,
+                        target_location,
                     });
                 }
                 ConstraintSpec::Drain { targets } => {
@@ -385,17 +509,16 @@ impl CompiledModel {
             }
         }
 
-        // Precompute static eligibility (Require + Drain).
+        // Precompute static eligibility (unit + rule Require + Drain).
         let mut static_rejections = vec![vec![Vec::new(); num_targets]; num_units];
         let mut eligible_targets = vec![Vec::new(); num_units];
-        for (u_idx, u_name) in unit_names.iter().enumerate() {
-            let u_spec = &problem.units[u_name];
+        for u_idx in 0..num_units {
             for (t_idx, t_name) in target_names.iter().enumerate() {
                 let t_spec = &problem.targets[t_name];
                 if drained[t_idx] {
                     static_rejections[u_idx][t_idx].push("target is draining".to_string());
                 }
-                for expr in &u_spec.require {
+                for expr in &effective_requires[u_idx] {
                     if !expr.matches(&t_spec.labels) {
                         static_rejections[u_idx][t_idx]
                             .push(format!("require failed: {expr}"));
@@ -459,9 +582,8 @@ impl CompiledModel {
                         })
                         .collect();
                     let mut unit_target_penalty = vec![vec![0.0; num_targets]; num_units];
-                    for (u_idx, u_name) in unit_names.iter().enumerate() {
-                        let unit_needs_it = problem.units[u_name]
-                            .require
+                    for u_idx in 0..num_units {
+                        let unit_needs_it = effective_requires[u_idx]
                             .iter()
                             .any(|expr| expr.requires_capability(label, value));
                         if !unit_needs_it {
@@ -663,12 +785,14 @@ impl AssignmentState {
                     }
                 }
                 CompiledConstraint::Spread {
-                    group_key,
+                    label,
+                    unit_bucket,
                     max_per_target,
-                    scope_key,
+                    location_key,
+                    target_location,
                     max_per_scope,
                 } => {
-                    let Some(g_val) = model.unit_groups[u].get(group_key) else {
+                    let Some(ref bucket) = unit_bucket[u] else {
                         continue;
                     };
                     if let Some(max_t) = max_per_target {
@@ -678,63 +802,72 @@ impl AssignmentState {
                             .enumerate()
                             .filter(|&(other_u, assigned)| {
                                 *assigned == Some(t)
-                                    && model.unit_groups[other_u].get(group_key) == Some(g_val)
+                                    && unit_bucket[other_u].as_deref() == Some(bucket.as_str())
                             })
                             .count();
                         if existing + 1 > *max_t {
                             reasons.push(format!(
-                                "spread exceeded ({group_key}={g_val}): {} > max_per_target {max_t}",
+                                "spread exceeded ({label}={bucket}): {} > max_per_target {max_t}",
                                 existing + 1
                             ));
                         }
                     }
-                    if let (Some(s_key), Some(max_s)) = (scope_key, max_per_scope)
-                        && let Some(s_val) = model.target_scopes[t].get(s_key) {
-                            let existing = self
-                                .unit_to_target
-                                .iter()
-                                .enumerate()
-                                .filter(|&(other_u, assigned)| {
-                                    assigned.is_some_and(|ot| {
-                                        model.target_scopes[ot].get(s_key) == Some(s_val)
-                                    }) && model.unit_groups[other_u].get(group_key) == Some(g_val)
-                                })
-                                .count();
-                            if existing + 1 > *max_s {
-                                reasons.push(format!(
-                                    "scope spread exceeded ({group_key}={g_val} in {s_key}={s_val}): {} > max_per_scope {max_s}",
-                                    existing + 1
-                                ));
-                            }
+                    if let (Some(loc_key), Some(max_s)) = (location_key, max_per_scope)
+                        && let Some(ref loc_val) = target_location[t]
+                    {
+                        let existing = self
+                            .unit_to_target
+                            .iter()
+                            .enumerate()
+                            .filter(|&(other_u, assigned)| {
+                                assigned.is_some_and(|ot| {
+                                    target_location[ot].as_deref() == Some(loc_val.as_str())
+                                }) && unit_bucket[other_u].as_deref() == Some(bucket.as_str())
+                            })
+                            .count();
+                        if existing + 1 > *max_s {
+                            reasons.push(format!(
+                                "scope spread exceeded ({label}={bucket} in {loc_key}={loc_val}): {} > max_per_scope {max_s}",
+                                existing + 1
+                            ));
                         }
+                    }
                 }
                 CompiledConstraint::Colocate {
-                    group_key,
-                    scope_key,
+                    label,
+                    unit_bucket,
+                    location_key,
+                    target_location,
                 } => {
-                    let Some(g_val) = model.unit_groups[u].get(group_key) else {
+                    let Some(ref bucket) = unit_bucket[u] else {
                         continue;
                     };
+                    if let Some(loc_key) = location_key
+                        && target_location[t].is_none()
+                    {
+                        reasons.push(format!(
+                            "colocate violated ({label}={bucket} requires target to define {loc_key})"
+                        ));
+                        continue;
+                    }
                     for (other_u, assigned) in self.unit_to_target.iter().enumerate() {
                         let Some(other_t) = *assigned else {
                             continue;
                         };
-                        if model.unit_groups[other_u].get(group_key) != Some(g_val) {
+                        if unit_bucket[other_u].as_deref() != Some(bucket.as_str()) {
                             continue;
                         }
-                        if let Some(s_key) = scope_key {
-                            if model.target_scopes[t].get(s_key)
-                                != model.target_scopes[other_t].get(s_key)
-                            {
+                        if let Some(loc_key) = location_key {
+                            if target_location[t] != target_location[other_t] {
                                 reasons.push(format!(
-                                    "colocate violated ({group_key}={g_val} must share scope {s_key} with '{}')",
-                                    model.unit_names[other_u]
+                                    "colocate violated ({label}={bucket} must share {loc_key} {:?} with '{}')",
+                                    target_location[other_t], model.unit_names[other_u]
                                 ));
                                 break;
                             }
                         } else if other_t != t {
                             reasons.push(format!(
-                                "colocate violated ({group_key}={g_val} must share target '{}' with '{}')",
+                                "colocate violated ({label}={bucket} must share target '{}' with '{}')",
                                 model.target_names[other_t], model.unit_names[other_u]
                             ));
                             break;

@@ -270,82 +270,172 @@ pub fn verify_independent(
                     }
                 }
             }
-            ConstraintSpec::Spread {
-                group,
-                max_per_target,
-                scope,
-                max_per_scope,
+            ConstraintSpec::Require {
+                where_unit,
+                require_target,
             } => {
-                if let Some(max_t) = max_per_target {
-                    let mut counts: BTreeMap<(&str, &str), usize> = BTreeMap::new();
-                    for (u_name, t_name) in assignments {
-                        if let Some(g_val) =
-                            problem.units.get(u_name).and_then(|u| u.groups.get(group))
-                        {
-                            *counts.entry((t_name.as_str(), g_val.as_str())).or_insert(0) += 1;
+                for (u_name, t_name) in assignments {
+                    if let (Some(u_spec), Some(t_spec)) =
+                        (problem.units.get(u_name), problem.targets.get(t_name))
+                        && where_unit.iter().all(|expr| expr.matches(u_name, u_spec))
+                    {
+                        for expr in require_target {
+                            if !expr.matches(&t_spec.labels) {
+                                violations.push(ConstraintViolation {
+                                    kind: "require".to_string(),
+                                    detail: format!(
+                                        "unit '{u_name}' on target '{t_name}' violates rule require: {expr}"
+                                    ),
+                                });
+                            }
                         }
                     }
-                    for ((t_name, g_val), count) in counts {
+                }
+            }
+            ConstraintSpec::Spread {
+                group,
+                where_unit,
+                max_per_target,
+                scope,
+                on_target_label,
+                max_per_scope,
+            } => {
+                let bucket_for = |u_name: &str| -> Option<String> {
+                    let u_spec = problem.units.get(u_name)?;
+                    if !where_unit.iter().all(|expr| expr.matches(u_name, u_spec)) {
+                        return None;
+                    }
+                    match group {
+                        Some(g_key) => u_spec.groups.get(g_key).cloned(),
+                        None => Some("*".to_string()),
+                    }
+                };
+                let rule_label = group.as_deref().unwrap_or("where_unit");
+
+                if let Some(max_t) = max_per_target {
+                    let mut counts: BTreeMap<(&str, String), usize> = BTreeMap::new();
+                    for (u_name, t_name) in assignments {
+                        if let Some(bucket) = bucket_for(u_name) {
+                            *counts.entry((t_name.as_str(), bucket)).or_insert(0) += 1;
+                        }
+                    }
+                    for ((t_name, bucket), count) in counts {
                         if count > *max_t {
                             violations.push(ConstraintViolation {
                                 kind: "spread".to_string(),
                                 detail: format!(
-                                    "target '{t_name}' has {count} units of {group}={g_val} (max {max_t})"
+                                    "target '{t_name}' has {count} units of {rule_label}={bucket} (max {max_t})"
                                 ),
                             });
                         }
                     }
                 }
-                if let (Some(s_key), Some(max_s)) = (scope, max_per_scope) {
-                    let mut counts: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+                if let Some(max_s) = max_per_scope
+                    && (on_target_label.is_some() || scope.is_some())
+                {
+                    let mut counts: BTreeMap<(String, String), usize> = BTreeMap::new();
                     for (u_name, t_name) in assignments {
-                        if let (Some(g_val), Some(s_val)) = (
-                            problem.units.get(u_name).and_then(|u| u.groups.get(group)),
-                            problem
-                                .targets
-                                .get(t_name)
-                                .and_then(|t| t.scopes.get(s_key)),
-                        ) {
-                            *counts.entry((s_val.as_str(), g_val.as_str())).or_insert(0) += 1;
+                        let Some(bucket) = bucket_for(u_name) else {
+                            continue;
+                        };
+                        let loc = problem.targets.get(t_name).and_then(|t| {
+                            if let Some(lbl) = on_target_label {
+                                t.labels.get(lbl).map(ToString::to_string)
+                            } else if let Some(s_key) = scope {
+                                t.scopes.get(s_key).cloned()
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(loc_val) = loc {
+                            *counts.entry((loc_val, bucket)).or_insert(0) += 1;
                         }
                     }
-                    for ((s_val, g_val), count) in counts {
+                    let loc_name = on_target_label
+                        .as_deref()
+                        .or(scope.as_deref())
+                        .unwrap_or("scope");
+                    for ((loc_val, bucket), count) in counts {
                         if count > *max_s {
                             violations.push(ConstraintViolation {
                                 kind: "spread".to_string(),
                                 detail: format!(
-                                    "scope {s_key}={s_val} has {count} units of {group}={g_val} (max {max_s})"
+                                    "{loc_name}={loc_val} has {count} units of {rule_label}={bucket} (max {max_s})"
                                 ),
                             });
                         }
                     }
                 }
             }
-            ConstraintSpec::Colocate { group, scope } => {
-                let mut group_locations: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+            ConstraintSpec::Colocate {
+                group,
+                where_unit,
+                scope,
+                on_target_label,
+            } => {
+                let rule_label = group.as_deref().unwrap_or("where_unit");
+                let mut bucket_locations: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
                 for (u_name, t_name) in assignments {
-                    let Some(g_val) = problem.units.get(u_name).and_then(|u| u.groups.get(group))
-                    else {
+                    let Some(u_spec) = problem.units.get(u_name) else {
                         continue;
                     };
-                    let loc = if let Some(s_key) = scope {
-                        problem
+                    if !where_unit.iter().all(|expr| expr.matches(u_name, u_spec)) {
+                        continue;
+                    }
+                    let Some(bucket) = (match group {
+                        Some(g_key) => u_spec.groups.get(g_key).cloned(),
+                        None => Some("*".to_string()),
+                    }) else {
+                        continue;
+                    };
+
+                    let loc = if let Some(lbl) = on_target_label {
+                        match problem
+                            .targets
+                            .get(t_name)
+                            .and_then(|t| t.labels.get(lbl))
+                            .map(ToString::to_string)
+                        {
+                            Some(v) => v,
+                            None => {
+                                violations.push(ConstraintViolation {
+                                    kind: "colocate".to_string(),
+                                    detail: format!(
+                                        "unit '{u_name}' on target '{t_name}' is missing required target label '{lbl}'"
+                                    ),
+                                });
+                                continue;
+                            }
+                        }
+                    } else if let Some(s_key) = scope {
+                        match problem
                             .targets
                             .get(t_name)
                             .and_then(|t| t.scopes.get(s_key))
-                            .map(String::as_str)
-                            .unwrap_or("")
+                            .cloned()
+                        {
+                            Some(v) => v,
+                            None => {
+                                violations.push(ConstraintViolation {
+                                    kind: "colocate".to_string(),
+                                    detail: format!(
+                                        "unit '{u_name}' on target '{t_name}' is missing required target scope '{s_key}'"
+                                    ),
+                                });
+                                continue;
+                            }
+                        }
                     } else {
-                        t_name.as_str()
+                        t_name.clone()
                     };
-                    group_locations.entry(g_val.as_str()).or_default().insert(loc);
+                    bucket_locations.entry(bucket).or_default().insert(loc);
                 }
-                for (g_val, locs) in group_locations {
+                for (bucket, locs) in bucket_locations {
                     if locs.len() > 1 {
                         violations.push(ConstraintViolation {
                             kind: "colocate".to_string(),
                             detail: format!(
-                                "group {group}={g_val} spread across {} locations: {:?}",
+                                "{rule_label}={bucket} spread across {} locations: {:?}",
                                 locs.len(),
                                 locs
                             ),

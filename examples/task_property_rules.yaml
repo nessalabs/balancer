@@ -1,0 +1,63 @@
+version: 1
+mode: place_pending
+
+targets:
+  mac-studio-1:
+    capacity: { cpu: 16, ram_gb: 64 }
+    labels: { os: macos, machine_type: mac-studio }
+  mac-studio-2:
+    capacity: { cpu: 16, ram_gb: 64 }
+    labels: { os: macos, machine_type: mac-studio }
+  mac-mini-1:
+    capacity: { cpu: 8, ram_gb: 24 }
+    labels: { os: macos, machine_type: mac-mini }
+  linux-1:
+    capacity: { cpu: 32, ram_gb: 128 }
+    labels: { os: linux, machine_type: linux-box }
+
+units:
+  task-issue-x:
+    demand: { cpu: 4, ram_gb: 20 }
+    labels: { os: macos, issue: issue-x }
+  task-issue-y:
+    demand: { cpu: 2, ram_gb: 8 }
+    labels: { os: macos, issue: issue-y }
+  task-issue-z:
+    demand: { cpu: 2, ram_gb: 4 }
+    labels: { os: macos, issue: issue-z }
+
+constraints:
+  # Rule 1: any task labeled os=macos must run on a macos target
+  - kind: require
+    where_unit:
+      - { field: label.os, op: eq, value: macos }
+    require_target:
+      - { label: os, op: eq, value: macos }
+
+  # Rule 2: heavy macOS tasks (>= 16 GB RAM) require a mac-studio
+  - kind: require
+    where_unit:
+      - { field: label.os, op: eq, value: macos }
+      - { field: demand.ram_gb, op: gte, value: 16 }
+    require_target:
+      - { label: machine_type, op: eq, value: mac-studio }
+
+  # Rule 3: macOS tasks for issue-x and issue-y must land on the same machine_type
+  - kind: colocate
+    where_unit:
+      - { field: label.os, op: eq, value: macos }
+      - { field: label.issue, op: in, value: [issue-x, issue-y] }
+    on_target_label: machine_type
+
+  - kind: capacity
+    resource: cpu
+    max_utilization: 1.0
+  - kind: capacity
+    resource: ram_gb
+    max_utilization: 1.0
+
+goals:
+  - priority: 0
+    kind: balance
+    resource: ram_gb
+    formula: squares
