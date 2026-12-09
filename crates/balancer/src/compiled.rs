@@ -230,6 +230,9 @@ pub struct CompiledModel {
     pub target_transient_base: Vec<f64>,
     /// Flat `[u * num_resources + r]` demand slab.
     pub unit_demand: Vec<f64>,
+    /// Optional flat `[(u * num_targets + t) * num_resources + r]` target-specific demand overrides
+    /// (`None` when no unit sets `target_demand`, preserving zero-$N\times M$ memory).
+    pub unit_target_demand: Option<Vec<f64>>,
     pub initial_assignment: Vec<Option<usize>>,
     pub pinned: Vec<bool>,
     pub cooldown: Vec<bool>,
@@ -360,6 +363,15 @@ impl CompiledModel {
         }
 
         let mut unit_demand = vec![0.0; num_units * num_resources];
+        let any_target_demand = problem
+            .units
+            .values()
+            .any(|u| !u.target_demand.is_empty());
+        let mut unit_target_demand: Option<Vec<f64>> = if any_target_demand {
+            Some(vec![0.0; num_units * num_targets * num_resources])
+        } else {
+            None
+        };
         let mut initial_assignment = vec![None; num_units];
         let mut pinned = vec![false; num_units];
         let mut cooldown = vec![false; num_units];
@@ -380,6 +392,30 @@ impl CompiledModel {
                 }
                 let r_idx = resource_index[r_name];
                 unit_demand[u_idx * num_resources + r_idx] = dem;
+                if let Some(ref mut utd) = unit_target_demand {
+                    for t_idx in 0..num_targets {
+                        utd[(u_idx * num_targets + t_idx) * num_resources + r_idx] = dem;
+                    }
+                }
+            }
+            if let Some(ref mut utd) = unit_target_demand {
+                for (t_name, res_map) in &spec.target_demand {
+                    let Some(&t_idx) = target_index.get(t_name) else {
+                        continue;
+                    };
+                    for (r_name, &dem) in res_map {
+                        if !dem.is_finite() || dem < 0.0 {
+                            return Err(CompileError::InvalidDemand {
+                                unit: u_name.clone(),
+                                resource: r_name.clone(),
+                                value: dem,
+                            });
+                        }
+                        if let Some(&r_idx) = resource_index.get(r_name) {
+                            utd[(u_idx * num_targets + t_idx) * num_resources + r_idx] = dem;
+                        }
+                    }
+                }
             }
             if let Some(ref assigned_name) = spec.assigned {
                 let Some(&t_idx) = target_index.get(assigned_name) else {
@@ -1081,6 +1117,7 @@ impl CompiledModel {
             target_cap_inv_sq,
             target_transient_base,
             unit_demand,
+            unit_target_demand,
             initial_assignment,
             pinned,
             cooldown,
@@ -1136,6 +1173,16 @@ impl CompiledModel {
     #[inline]
     pub fn demand(&self, u: usize, r: usize) -> f64 {
         self.unit_demand[u * self.num_resources() + r]
+    }
+
+    #[inline]
+    pub fn demand_on(&self, u: usize, t: usize, r: usize) -> f64 {
+        let nr = self.num_resources();
+        if let Some(ref utd) = self.unit_target_demand {
+            utd[(u * self.num_targets() + t) * nr + r]
+        } else {
+            self.unit_demand[u * nr + r]
+        }
     }
 
     #[inline]
@@ -1314,7 +1361,7 @@ impl AssignmentState {
                     } else {
                         let inv_sq = model.target_cap_inv_sq[t * nr + *resource_idx];
                         if inv_sq > 0.0 {
-                            let d = model.unit_demand[u * nr + *resource_idx];
+                            let d = model.demand_on(u, t, *resource_idx);
                             let cur = self.target_used[t * nr + *resource_idx];
                             d * (d + 2.0 * cur) * inv_sq
                         } else {
@@ -1329,7 +1376,7 @@ impl AssignmentState {
                     } else {
                         let slot = t * nr + *resource_idx;
                         let soft = model.target_soft_capacity[slot];
-                        let d = model.unit_demand[u * nr + *resource_idx];
+                        let d = model.demand_on(u, t, *resource_idx);
                         let cur = self.target_used[slot];
                         (cur + d - soft).max(0.0) - (cur - soft).max(0.0)
                     }
@@ -1387,7 +1434,7 @@ impl AssignmentState {
         let nr = model.num_resources();
         let moved_in = model.initial_assignment[u] != Some(t);
         for r in 0..nr {
-            let d = model.unit_demand[u * nr + r];
+            let d = model.demand_on(u, t, r);
             self.target_used[t * nr + r] += d;
             if moved_in {
                 self.target_transient_incoming[t * nr + r] += d;
@@ -1412,7 +1459,7 @@ impl AssignmentState {
                     ..
                 } if unit_mask[u] && target_mask[t] => {
                     let inc = match resource_idx {
-                        Some(ri) => model.unit_demand[u * nr + *ri],
+                        Some(ri) => model.demand_on(u, t, *ri),
                         None => 1.0,
                     };
                     self.quota_used[*quota_idx] += inc;
@@ -1439,7 +1486,7 @@ impl AssignmentState {
         let nr = model.num_resources();
         let moved_in = model.initial_assignment[u] != Some(t);
         for r in 0..nr {
-            let d = model.unit_demand[u * nr + r];
+            let d = model.demand_on(u, t, r);
             self.target_used[t * nr + r] -= d;
             if moved_in {
                 self.target_transient_incoming[t * nr + r] -= d;
@@ -1464,7 +1511,7 @@ impl AssignmentState {
                     ..
                 } if unit_mask[u] && target_mask[t] => {
                     let dec = match resource_idx {
-                        Some(ri) => model.unit_demand[u * nr + *ri],
+                        Some(ri) => model.demand_on(u, t, *ri),
                         None => 1.0,
                     };
                     self.quota_used[*quota_idx] -= dec;
@@ -1503,7 +1550,7 @@ impl AssignmentState {
                     target_limits,
                     ..
                 } => {
-                    let dem = model.unit_demand[u * nr + *resource_idx];
+                    let dem = model.demand_on(u, t, *resource_idx);
                     if dem <= 0.0 {
                         continue;
                     }
@@ -1554,7 +1601,7 @@ impl AssignmentState {
                 } => {
                     if unit_mask[u] && target_mask[t] {
                         let inc = match resource_idx {
-                            Some(ri) => model.unit_demand[u * nr + *ri],
+                            Some(ri) => model.demand_on(u, t, *ri),
                             None => 1.0,
                         };
                         if self.quota_used[*quota_idx] + inc > *limit + EPSILON {

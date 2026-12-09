@@ -328,7 +328,13 @@ pub fn verify_independent(
                     }
                     for (u_name, t_name) in assignments {
                         if let Some(u_spec) = problem.units.get(u_name) {
-                            let dem = u_spec.demand.get(resource).copied().unwrap_or(0.0);
+                            let dem = u_spec
+                                .target_demand
+                                .get(t_name)
+                                .and_then(|m| m.get(resource))
+                                .or_else(|| u_spec.demand.get(resource))
+                                .copied()
+                                .unwrap_or(0.0);
                             *target_used.entry(t_name.as_str()).or_insert(0.0) += dem;
                             if *transient && u_spec.assigned.as_deref() != Some(t_name.as_str()) {
                                 *target_transient.entry(t_name.as_str()).or_insert(0.0) += dem;

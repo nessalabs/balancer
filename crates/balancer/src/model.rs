@@ -116,6 +116,11 @@ pub struct TargetSpec {
 pub struct UnitSpec {
     #[serde(default)]
     pub demand: BTreeMap<String, f64>,
+    /// Optional per-target resource demand overrides (`target_name -> resource -> amount`).
+    /// Falls back to `demand[resource]` when a target is not overridden (models heterogeneous
+    /// hardware efficiency and Generalized Assignment Problems).
+    #[serde(default)]
+    pub target_demand: BTreeMap<String, BTreeMap<String, f64>>,
     #[serde(default)]
     pub labels: BTreeMap<String, LabelValue>,
     #[serde(default)]

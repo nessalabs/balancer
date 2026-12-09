@@ -93,28 +93,87 @@ impl Solver for LocalSearchEngine {
             false
         };
 
-        // Phase A: Tier `-1` violation repair (if initial state has capacity/drain/quota violations).
+        // Phase A0: If greedy seeding left movable units unassigned (tight capacity packing),
+        // force-place them onto lowest-violation targets and attempt Tier `-1` feasibility repair.
+        // If full feasibility cannot be reached (genuinely oversubscribed fleet), roll back to
+        // the valid partial placement so we never return an overloaded assignment.
+        let unplaced_movable: Vec<usize> = movable
+            .iter()
+            .copied()
+            .filter(|&u| state.unit_to_target[u].is_none() && !model.eligible_targets_for(u).is_empty())
+            .collect();
+        let globally_plausible = if !unplaced_movable.is_empty() && model.unit_target_demand.is_none()
+        {
+            let nr = model.num_resources();
+            (0..nr).all(|r| {
+                let total_cap: f64 = (0..model.num_targets())
+                    .filter(|&t| !model.drained[t])
+                    .map(|t| model.target_capacity[t * nr + r])
+                    .sum();
+                let total_dem: f64 = (0..model.num_units())
+                    .map(|u| model.unit_demand[u * nr + r])
+                    .sum();
+                total_dem <= total_cap + EPSILON
+            })
+        } else {
+            true
+        };
+        let fallback_partial: Option<AssignmentState> = if !unplaced_movable.is_empty()
+            && globally_plausible
+            && movable.len() <= 20_000
+            && !time_exceeded(evaluations)
+        {
+            let snapshot = state.clone();
+            for &u in &unplaced_movable {
+                let elig = model.eligible_targets_for(u);
+                let mut best_t = elig[0];
+                let mut best_v = f64::INFINITY;
+                for &t in elig {
+                    evaluations += 1;
+                    state.place(model, u, t);
+                    let v = state.violation_score(model);
+                    state.unplace(model, u);
+                    if v < best_v {
+                        best_v = v;
+                        best_t = t;
+                    }
+                }
+                state.place(model, u, best_t);
+            }
+            Some(snapshot)
+        } else {
+            None
+        };
+
+        // Phase A: Tier `-1` violation repair (1-move + 2-swap + LAHC on violation_score).
         let mut cur_viol = state.violation_score(model);
         if cur_viol > EPSILON && !movable.is_empty() {
-            for _pass in 0..8 {
+            let v_hist_len = 64usize;
+            let mut v_hist = vec![cur_viol; v_hist_len];
+            let mut v_step = 0usize;
+            let max_repair_passes = if fallback_partial.is_some() { 120 } else { 16 };
+
+            for pass in 0..max_repair_passes {
                 if cur_viol <= EPSILON || time_exceeded(evaluations) {
                     break;
                 }
                 let mut improved = false;
+
+                // 1-Move violation descent (with LAHC after initial greedy passes).
                 for &u in &movable {
-                    if time_exceeded(evaluations) {
+                    if cur_viol <= EPSILON || time_exceeded(evaluations) {
                         break;
                     }
                     let Some(from_t) = state.unit_to_target[u] else {
                         continue;
                     };
                     let elig = model.eligible_targets_for(u);
-                    if elig.is_empty() {
+                    if elig.len() <= 1 {
                         continue;
                     }
                     state.unplace(model, u);
                     let mut best_t: Option<usize> = None;
-                    let mut best_v = cur_viol;
+                    let mut best_v = f64::INFINITY;
 
                     let sample_k = elig.len().min(64);
                     for s_i in 0..sample_k {
@@ -130,23 +189,91 @@ impl Solver for LocalSearchEngine {
                         state.place(model, u, t);
                         let v = state.violation_score(model);
                         state.unplace(model, u);
-                        if v + EPSILON < best_v {
+                        if v < best_v {
                             best_v = v;
                             best_t = Some(t);
                         }
                     }
 
-                    if let Some(t) = best_t {
+                    let h_idx = v_step % v_hist_len;
+                    let accept = best_t.is_some()
+                        && (best_v + EPSILON < cur_viol
+                            || (pass >= 2 && best_v <= v_hist[h_idx] + EPSILON));
+                    if accept && let Some(t) = best_t {
                         state.place(model, u, t);
+                        if best_v + EPSILON < cur_viol {
+                            improved = true;
+                        }
                         cur_viol = best_v;
-                        improved = true;
                     } else {
                         state.place(model, u, from_t);
                     }
+                    if cur_viol < v_hist[h_idx] {
+                        v_hist[h_idx] = cur_viol;
+                    }
+                    v_step += 1;
                 }
-                if !improved {
+
+                // 2-Swap violation repair (breaks tight heterogeneous-demand capacity deadlocks).
+                if cur_viol > EPSILON && movable.len() >= 2 {
+                    let swap_k = (movable.len() * 3).min(2000);
+                    for _ in 0..swap_k {
+                        if cur_viol <= EPSILON || time_exceeded(evaluations) {
+                            break;
+                        }
+                        let u1 = movable[rng.range(movable.len())];
+                        let u2 = movable[rng.range(movable.len())];
+                        if u1 == u2 {
+                            continue;
+                        }
+                        let (Some(t1), Some(t2)) =
+                            (state.unit_to_target[u1], state.unit_to_target[u2])
+                        else {
+                            continue;
+                        };
+                        if t1 == t2
+                            || !model.is_statically_eligible(u1, t2)
+                            || !model.is_statically_eligible(u2, t1)
+                        {
+                            continue;
+                        }
+                        evaluations += 1;
+                        state.unplace(model, u1);
+                        state.unplace(model, u2);
+                        state.place(model, u1, t2);
+                        state.place(model, u2, t1);
+                        let v = state.violation_score(model);
+                        let h_idx = v_step % v_hist_len;
+                        if v + EPSILON < cur_viol || (pass >= 2 && v <= v_hist[h_idx] + EPSILON) {
+                            if v + EPSILON < cur_viol {
+                                improved = true;
+                            }
+                            cur_viol = v;
+                        } else {
+                            state.unplace(model, u2);
+                            state.unplace(model, u1);
+                            state.place(model, u1, t1);
+                            state.place(model, u2, t2);
+                        }
+                        if cur_viol < v_hist[h_idx] {
+                            v_hist[h_idx] = cur_viol;
+                        }
+                        v_step += 1;
+                    }
+                }
+
+                if !improved && pass >= 20 {
                     break;
                 }
+            }
+
+            // If Phase A0 force-placed unassigned units and we still have violations, restore
+            // the valid partial placement.
+            if cur_viol > EPSILON
+                && let Some(snapshot) = fallback_partial
+            {
+                state = snapshot;
+                cur_viol = state.violation_score(model);
             }
             state.evaluate_dense(model, &mut cur_score);
         }
@@ -356,7 +483,7 @@ impl Solver for LocalSearchEngine {
 
                 // Scale-invariant LAHC history ring buffer (Burke & Bykov 2017):
                 // compares lexicographically without any objective-scale temperature tuning.
-                let lahc_len = if movable.len() <= 32 { 16 } else { 128 };
+                let lahc_len = if movable.len() <= 10 { 16 } else { 128 };
                 let mut history: Vec<Vec<f64>> = vec![cur_score.clone(); lahc_len];
                 let mut lahc_step: usize = 0;
 
@@ -364,7 +491,7 @@ impl Solver for LocalSearchEngine {
                 let mut target_heat: Vec<(f64, usize)> = Vec::with_capacity(model.num_targets());
                 let mut cache_dirty = true;
                 let mut stale_best = 0usize;
-                let max_stale = if movable.len() <= 32 { 60 } else { 1200 };
+                let max_stale = if movable.len() <= 10 { 60 } else { 1200 };
 
                 let mut trial = 0usize;
                 while stale_best < max_stale && !time_exceeded(evaluations) {
@@ -380,21 +507,32 @@ impl Solver for LocalSearchEngine {
                             }
                         }
                         target_heat.clear();
+                        let mut any_soft_excess = false;
                         for t in 0..model.num_targets() {
                             if model.drained[t] {
                                 continue;
                             }
-                            let mut heat = 0.0_f64;
+                            let mut soft_heat = 0.0_f64;
+                            let mut util_heat = 0.0_f64;
                             for r in 0..nr {
                                 let slot = t * nr + r;
                                 let used = state.target_used[slot];
                                 let soft = model.target_soft_capacity[slot];
                                 let cap = model.target_capacity[slot];
                                 if used > soft {
-                                    heat += (used - soft) / cap.max(1.0);
+                                    soft_heat += (used - soft) / cap.max(1.0);
+                                    any_soft_excess = true;
+                                }
+                                if cap > 0.0 {
+                                    util_heat += used / cap;
                                 }
                             }
-                            target_heat.push((heat, t));
+                            target_heat.push((if soft_heat > 0.0 { soft_heat } else { util_heat * 1e-4 }, t));
+                        }
+                        if !any_soft_excess {
+                            for (h, _) in &mut target_heat {
+                                *h *= 1e4;
+                            }
                         }
                         target_heat
                             .sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal));

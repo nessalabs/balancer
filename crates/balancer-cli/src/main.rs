@@ -132,6 +132,33 @@ enum Commands {
         #[arg(long, default_value_t = 5000)]
         timeout_ms: u64,
     },
+    /// Benchmark against OR-Library Generalized Assignment Problem (GAP) instances.
+    Gap {
+        /// Directory containing gap1.txt .. gap12.txt and/or gapa.txt .. gapd.txt.
+        #[arg(long)]
+        dir: PathBuf,
+        /// Run the harder Chu-Beasley minimization suites (gapa..gapd, up to 20x200).
+        #[arg(long)]
+        hard: bool,
+        /// Solver engine to use.
+        #[arg(long, value_enum, default_value_t = EngineArg::LocalSearch)]
+        engine: EngineArg,
+        /// Time budget in milliseconds per instance.
+        #[arg(long, default_value_t = 1000)]
+        timeout_ms: u64,
+    },
+    /// Benchmark continual online placement latency and utilization balance on a streaming trace.
+    Stream {
+        /// Number of heterogeneous devices in the fleet.
+        #[arg(long, default_value_t = 500)]
+        targets: usize,
+        /// Number of streaming task arrivals to simulate.
+        #[arg(long, default_value_t = 10000)]
+        events: usize,
+        /// PRNG seed.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+    },
     /// Emit the JSON Schema for Problem specs (useful for agents and editors).
     Schema,
 }
@@ -470,6 +497,162 @@ fn main() -> ExitCode {
                 eval.moved_processes,
                 sol.stats.evaluations,
                 elapsed_ms,
+            );
+            ExitCode::SUCCESS
+        }
+        Commands::Gap {
+            dir,
+            hard,
+            engine,
+            timeout_ms,
+        } => {
+            println!(
+                "{:<10} {:>7} {:>7} {:>7} {:>8} {:>9} {:>9}",
+                "Instance", "Size", "Feas", "Our", "RefBKS", "Gap%", "Time(ms)"
+            );
+            let mut total_inst = 0usize;
+            let mut feasible_count = 0usize;
+            let mut exact_hits = 0usize;
+            let mut gap_sum = 0.0_f64;
+            let mut total_ms = 0.0_f64;
+
+            let files: Vec<(String, bool)> = if hard {
+                ["gapa", "gapb", "gapc", "gapd"]
+                    .iter()
+                    .map(|s| (format!("{s}.txt"), false))
+                    .collect()
+            } else {
+                (1..=12).map(|i| (format!("gap{i}.txt"), true)).collect()
+            };
+
+            for (fname, maximize) in files {
+                let path = dir.join(&fname);
+                let instances = match balancer::gap::parse_orlib_file(&path, maximize) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                for inst in instances {
+                    total_inst += 1;
+                    let problem = inst.to_balancer_problem();
+                    let t0 = Instant::now();
+                    let sol = match run_solver(&problem, engine, timeout_ms, false) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            eprintln!("solver error on {}: {e}", inst.name);
+                            return ExitCode::FAILURE;
+                        }
+                    };
+                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    total_ms += ms;
+                    let (feas, placed, obj) = inst.evaluate_solution(&sol);
+                    let opt = inst.exact_optimum.unwrap_or(obj);
+                    let gap_pct = if feas && opt > 0 {
+                        if maximize {
+                            ((opt - obj) as f64 / opt as f64) * 100.0
+                        } else {
+                            ((obj - opt) as f64 / opt as f64) * 100.0
+                        }
+                    } else {
+                        100.0
+                    };
+                    if feas {
+                        feasible_count += 1;
+                        gap_sum += gap_pct;
+                        if (maximize && obj >= opt) || (!maximize && obj <= opt) {
+                            exact_hits += 1;
+                        }
+                    }
+                    println!(
+                        "{:<10} {:>3}x{:<3} {:>7} {:>7} {:>8} {:>8.2}% {:>9.2}",
+                        inst.name,
+                        inst.num_agents,
+                        inst.num_jobs,
+                        if feas {
+                            "OK".to_string()
+                        } else {
+                            format!("{placed}/{}", inst.num_jobs)
+                        },
+                        obj,
+                        opt,
+                        gap_pct,
+                        ms
+                    );
+                }
+            }
+            let avg_gap = if feasible_count > 0 {
+                gap_sum / feasible_count as f64
+            } else {
+                100.0
+            };
+            println!(
+                "\nSUMMARY: {feasible_count}/{total_inst} feasible | {exact_hits}/{total_inst} MATCHED/BEAT BKS | avg gap (feasible) = {avg_gap:.3}% | total time = {total_ms:.1} ms"
+            );
+            ExitCode::SUCCESS
+        }
+        Commands::Stream {
+            targets,
+            events,
+            seed,
+        } => {
+            // Simulate a Borg/Alibaba-style continual cluster trace with heterogeneous devices
+            // and rolling arrivals + completions (sliding window of active tasks).
+            let problem = scenarios::random_fleet(seed, targets, 0);
+            let model = CompiledModel::compile(problem).expect("compile stream fleet");
+            let mut session = Session::from_compiled(model, &BTreeMap::new());
+
+            let mut rng = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut next_u64 = || -> u64 {
+                rng = rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = rng;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^ (z >> 31)
+            };
+
+            let mut latencies_ns: Vec<u128> = Vec::with_capacity(events);
+            let mut active_queue: std::collections::VecDeque<String> =
+                std::collections::VecDeque::new();
+            let window = (targets * 3).max(64);
+            let mut placed_total = 0usize;
+            let mut rejected_total = 0usize;
+
+            let t_wall = Instant::now();
+            for i in 0..events {
+                if active_queue.len() >= window
+                    && let Some(old_id) = active_queue.pop_front()
+                {
+                    session.remove_dynamic_unit(&old_id);
+                }
+                let cpu = 1.0 + ((next_u64() % 4) as f64);
+                let ram = cpu * 2.0;
+                let mut spec = UnitSpec::default();
+                spec.demand.insert("cpu".to_string(), cpu);
+                spec.demand.insert("ram_gb".to_string(), ram);
+                let id = format!("task-{i}");
+
+                let t0 = Instant::now();
+                let res = session.place_unit(id.clone(), &spec);
+                latencies_ns.push(t0.elapsed().as_nanos());
+
+                if res.is_some() {
+                    placed_total += 1;
+                    active_queue.push_back(id);
+                } else {
+                    rejected_total += 1;
+                }
+            }
+            let wall_ms = t_wall.elapsed().as_secs_f64() * 1000.0;
+            latencies_ns.sort_unstable();
+            let p50_us = latencies_ns[latencies_ns.len() / 2] as f64 / 1000.0;
+            let p99_us = latencies_ns[(latencies_ns.len() * 99) / 100] as f64 / 1000.0;
+            let max_us = *latencies_ns.last().unwrap_or(&0) as f64 / 1000.0;
+            let throughput = (events as f64) / (wall_ms / 1000.0);
+
+            println!(
+                "STREAM TRACE ({events} arrivals across {targets} devices, window={window}):\n  placed={placed_total} | rejected={rejected_total} | wall={wall_ms:.1} ms | throughput={throughput:.0} placements/s\n  latency: p50={p50_us:.2} us | p99={p99_us:.2} us | max={max_us:.2} us"
             );
             ExitCode::SUCCESS
         }

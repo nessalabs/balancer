@@ -1,5 +1,6 @@
 pub mod builder;
 pub mod compiled;
+pub mod gap;
 pub mod model;
 pub mod roadef;
 pub mod scenarios;

@@ -1,9 +1,12 @@
-use crate::compiled::CompiledModel;
-use crate::model::{ConstraintSpec, Problem};
+use crate::compiled::{
+    cmp_dense_lex, CompiledConstraint, CompiledGoalKind, CompiledModel, EPSILON,
+};
+use crate::model::{BalanceFormula, ConstraintSpec, Problem, SolveMode};
 use crate::solver::local_search::LocalSearchEngine;
 use crate::solver::{Budget, SolveError, Solver};
 use crate::verifier::{verify_and_build_solution, Explanation, Solution, SolveStats};
 use rayon::prelude::*;
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;
 
@@ -13,7 +16,10 @@ use std::time::Instant;
 /// solves all shards in parallel using `rayon`, merges the assignments, and independently verifies
 /// the global solution against the full original [`Problem`].
 ///
-/// Falls back directly to [`LocalSearchEngine`] on small problems (`targets < shards * 4`).
+/// For separable fleets (the 10k–500k scale path), shards operate **zero-copy** directly over
+/// `&CompiledModel` index slices (no `Problem` cloning or recompilation). Falls back to
+/// sub-problem compilation when cross-unit constraints (`Spread`/`Colocate`/`Depend`/`MaxChurn`)
+/// are present, and directly to [`LocalSearchEngine`] on small problems (`targets < shards * 4`).
 #[derive(Clone, Debug)]
 pub struct PopEngine {
     pub shards: usize,
@@ -31,6 +37,317 @@ impl PopEngine {
             shards: shards.max(1),
         }
     }
+}
+
+fn can_use_zero_copy(model: &CompiledModel) -> bool {
+    if model.has_non_separable_goals || model.unit_target_demand.is_some() {
+        return false;
+    }
+    for c in &model.constraints {
+        match c {
+            CompiledConstraint::Capacity { scope_key, .. } if scope_key.is_some() => return false,
+            CompiledConstraint::Capacity { transient: true, .. } => return false,
+            CompiledConstraint::Spread { .. }
+            | CompiledConstraint::Colocate { .. }
+            | CompiledConstraint::Depend { .. }
+            | CompiledConstraint::MaxChurn { .. } => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Zero-copy parallel shard solver reading `&CompiledModel` directly with L1-sized per-shard state.
+fn solve_shard_zero_copy(
+    model: &CompiledModel,
+    shard_units: &[usize],
+    shard_targets: &[usize],
+    global_to_local_t: &[usize],
+    shard_elig_groups: &[Vec<usize>],
+    k_shards: usize,
+    seed: u64,
+) -> (Vec<(usize, usize)>, u64) {
+    let nr = model.num_resources();
+    let nt = model.num_tiers();
+    let local_m = shard_targets.len();
+
+    // Compact per-shard target limits for direct capacity checks.
+    let mut local_limits = vec![f64::INFINITY; local_m * nr];
+    for c in &model.constraints {
+        if let CompiledConstraint::Capacity {
+            resource_idx,
+            scope_key: None,
+            target_limits,
+            ..
+        } = c
+        {
+            for (lt, &gt) in shard_targets.iter().enumerate() {
+                let slot = lt * nr + *resource_idx;
+                local_limits[slot] = local_limits[slot].min(target_limits[gt]);
+            }
+        }
+    }
+
+    // Per-shard quota budgets (proportional 1/k share of global quota limits).
+    let mut quota_used = vec![0.0_f64; model.num_quotas];
+    let mut quota_limits = vec![f64::INFINITY; model.num_quotas];
+    for c in &model.constraints {
+        if let CompiledConstraint::Quota {
+            quota_idx, limit, ..
+        } = c
+        {
+            quota_limits[*quota_idx] = *limit / (k_shards as f64);
+        }
+    }
+
+    let mut local_used = vec![0.0_f64; local_m * nr];
+    let mut local_unit_count = vec![0usize; local_m];
+    let mut placed: Vec<(usize, usize)> = Vec::with_capacity(shard_units.len());
+
+    // Pre-place fixed/kept units in this shard (PlacePending / pinned / cooldown).
+    let mut to_place: Vec<usize> = Vec::with_capacity(shard_units.len());
+    for &u in shard_units {
+        let must_place = match model.mode {
+            SolveMode::PlacePending => match model.initial_assignment[u] {
+                None => true,
+                Some(gt) => !model.pinned[u] && model.drained[gt],
+            },
+            SolveMode::Rebalance => {
+                if model.pinned[u] {
+                    false
+                } else {
+                    !(model.cooldown[u]
+                        && model.initial_assignment[u].is_some_and(|gt| !model.drained[gt]))
+                }
+            }
+        };
+        if must_place {
+            to_place.push(u);
+        } else if let Some(gt) = model.initial_assignment[u] {
+            let lt = global_to_local_t[gt];
+            if lt < local_m {
+                for r in 0..nr {
+                    local_used[lt * nr + r] += model.unit_demand[u * nr + r];
+                }
+                local_unit_count[lt] += 1;
+                for c in &model.constraints {
+                    if let CompiledConstraint::Quota {
+                        quota_idx,
+                        unit_mask,
+                        target_mask,
+                        resource_idx,
+                        ..
+                    } = c
+                        && unit_mask[u]
+                        && target_mask[gt]
+                    {
+                        quota_used[*quota_idx] += match resource_idx {
+                            Some(ri) => model.unit_demand[u * nr + *ri],
+                            None => 1.0,
+                        };
+                    }
+                }
+                placed.push((u, gt));
+            }
+        }
+    }
+
+    // Order movable units: higher priority -> fewer eligible targets -> larger total demand.
+    to_place.sort_by(|&a, &b| {
+        model.unit_priority[b]
+            .cmp(&model.unit_priority[a])
+            .then_with(|| {
+                shard_elig_groups[model.unit_elig_group[a]]
+                    .len()
+                    .cmp(&shard_elig_groups[model.unit_elig_group[b]].len())
+            })
+            .then_with(|| {
+                let da: f64 = (0..nr).map(|r| model.unit_demand[a * nr + r]).sum();
+                let db: f64 = (0..nr).map(|r| model.unit_demand[b * nr + r]).sum();
+                db.partial_cmp(&da).unwrap_or(Ordering::Equal)
+            })
+            .then_with(|| a.cmp(&b))
+    });
+
+    let mut evals: u64 = 0;
+    let mut cand_score = vec![0.0_f64; nt];
+    let mut best_score = vec![0.0_f64; nt];
+    let mut rng_state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut next_rand = || -> usize {
+        rng_state = rng_state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = rng_state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (z ^ (z >> 31)) as usize
+    };
+
+    let sample_cap = 128usize;
+    for &u in &to_place {
+        let elig = &shard_elig_groups[model.unit_elig_group[u]];
+        if elig.is_empty() {
+            continue;
+        }
+        let mut best_lt: Option<usize> = None;
+        let check_k = elig.len().min(sample_cap);
+        for idx in 0..check_k {
+            let lt = if elig.len() <= sample_cap {
+                elig[idx]
+            } else {
+                elig[next_rand() % elig.len()]
+            };
+            let gt = shard_targets[lt];
+            evals += 1;
+
+            // Fast O(D) capacity check.
+            let mut fits = true;
+            for r in 0..nr {
+                let dem = model.unit_demand[u * nr + r];
+                if dem > 0.0 && local_used[lt * nr + r] + dem > local_limits[lt * nr + r] + EPSILON
+                {
+                    fits = false;
+                    break;
+                }
+            }
+            if !fits {
+                continue;
+            }
+            // Fast quota check.
+            if model.num_quotas > 0 {
+                let mut q_ok = true;
+                for c in &model.constraints {
+                    if let CompiledConstraint::Quota {
+                        quota_idx,
+                        unit_mask,
+                        target_mask,
+                        resource_idx,
+                        ..
+                    } = c
+                        && unit_mask[u]
+                        && target_mask[gt]
+                    {
+                        let inc = match resource_idx {
+                            Some(ri) => model.unit_demand[u * nr + *ri],
+                            None => 1.0,
+                        };
+                        if quota_used[*quota_idx] + inc > quota_limits[*quota_idx] + EPSILON {
+                            q_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !q_ok {
+                    continue;
+                }
+            }
+
+            // O(D + |G|) separable delta scoring.
+            cand_score.fill(0.0);
+            for g in &model.goals {
+                let delta = match &g.kind {
+                    CompiledGoalKind::LastResort { target_penalties } => target_penalties[gt],
+                    CompiledGoalKind::ReserveSpecialized {
+                        unit_exempt,
+                        target_has_cap,
+                        penalty,
+                    } => {
+                        if target_has_cap[gt] && !unit_exempt[u] {
+                            *penalty
+                        } else {
+                            0.0
+                        }
+                    }
+                    CompiledGoalKind::Affinity => -model.affinity_for(u, gt),
+                    CompiledGoalKind::Balance {
+                        resource_idx,
+                        formula: BalanceFormula::Squares,
+                    } => {
+                        let inv_sq = model.target_cap_inv_sq[gt * nr + *resource_idx];
+                        if inv_sq > 0.0 {
+                            let d = model.unit_demand[u * nr + *resource_idx];
+                            let cur = local_used[lt * nr + *resource_idx];
+                            d * (d + 2.0 * cur) * inv_sq
+                        } else {
+                            0.0
+                        }
+                    }
+                    CompiledGoalKind::SoftCapacity { resource_idx } => {
+                        let soft = model.target_soft_capacity[gt * nr + *resource_idx];
+                        let d = model.unit_demand[u * nr + *resource_idx];
+                        let cur = local_used[lt * nr + *resource_idx];
+                        (cur + d - soft).max(0.0) - (cur - soft).max(0.0)
+                    }
+                    CompiledGoalKind::Pack => {
+                        if local_unit_count[lt] == 0 {
+                            1.0
+                        } else {
+                            0.0
+                        }
+                    }
+                    CompiledGoalKind::MinimizeMovement => {
+                        if model.initial_assignment[u].is_some_and(|init_t| init_t != gt) {
+                            1.0 + model.stickiness[u]
+                        } else {
+                            0.0
+                        }
+                    }
+                    CompiledGoalKind::DampingMoveCost { base_penalty } => {
+                        if model.initial_assignment[u].is_some_and(|init_t| init_t != gt) {
+                            *base_penalty + model.stickiness[u]
+                        } else {
+                            0.0
+                        }
+                    }
+                    CompiledGoalKind::ConsistentHash { .. } | CompiledGoalKind::Balance { .. } => {
+                        0.0
+                    }
+                };
+                cand_score[g.tier_idx] += delta * g.weight;
+            }
+
+            let is_better = match best_lt {
+                None => true,
+                Some(blt) => match cmp_dense_lex(&cand_score, &best_score) {
+                    Ordering::Less => true,
+                    Ordering::Greater => false,
+                    Ordering::Equal => shard_targets[lt] < shard_targets[blt],
+                },
+            };
+            if is_better {
+                best_lt = Some(lt);
+                best_score.copy_from_slice(&cand_score);
+            }
+        }
+
+        if let Some(lt) = best_lt {
+            let gt = shard_targets[lt];
+            for r in 0..nr {
+                local_used[lt * nr + r] += model.unit_demand[u * nr + r];
+            }
+            local_unit_count[lt] += 1;
+            if model.num_quotas > 0 {
+                for c in &model.constraints {
+                    if let CompiledConstraint::Quota {
+                        quota_idx,
+                        unit_mask,
+                        target_mask,
+                        resource_idx,
+                        ..
+                    } = c
+                        && unit_mask[u]
+                        && target_mask[gt]
+                    {
+                        quota_used[*quota_idx] += match resource_idx {
+                            Some(ri) => model.unit_demand[u * nr + *ri],
+                            None => 1.0,
+                        };
+                    }
+                }
+            }
+            placed.push((u, gt));
+        }
+    }
+
+    (placed, evals)
 }
 
 impl Solver for PopEngine {
@@ -58,12 +375,15 @@ impl Solver for PopEngine {
 
         let mut shard_targets: Vec<Vec<usize>> = vec![Vec::new(); k];
         let mut target_to_shard = vec![0usize; model.num_targets()];
+        let mut global_to_local_t = vec![usize::MAX; model.num_targets()];
         let mut rr = 0usize;
         for group in target_groups.values() {
             for &t_idx in group {
                 let s = rr % k;
+                let lt = shard_targets[s].len();
                 shard_targets[s].push(t_idx);
                 target_to_shard[t_idx] = s;
+                global_to_local_t[t_idx] = lt;
                 rr += 1;
             }
         }
@@ -91,8 +411,65 @@ impl Solver for PopEngine {
             }
         }
 
+        // Fast path: zero-copy `&CompiledModel` parallel sharding (no Problem clone / recompile).
+        if can_use_zero_copy(model) {
+            let shard_elig: Vec<Vec<Vec<usize>>> = (0..k)
+                .map(|s| {
+                    model
+                        .elig_groups
+                        .iter()
+                        .map(|eg| {
+                            eg.iter()
+                                .copied()
+                                .filter(|&gt| target_to_shard[gt] == s)
+                                .map(|gt| global_to_local_t[gt])
+                                .collect()
+                        })
+                        .collect()
+                })
+                .collect();
+
+            let shard_outputs: Vec<(Vec<(usize, usize)>, u64)> = (0..k)
+                .into_par_iter()
+                .map(|s| {
+                    solve_shard_zero_copy(
+                        model,
+                        &shard_units[s],
+                        &shard_targets[s],
+                        &global_to_local_t,
+                        &shard_elig[s],
+                        k,
+                        budget.seed.wrapping_add(s as u64),
+                    )
+                })
+                .collect();
+
+            let mut merged = BTreeMap::new();
+            let mut total_evals: u64 = 0;
+            for (pairs, evals) in shard_outputs {
+                total_evals += evals;
+                for (u, gt) in pairs {
+                    merged.insert(model.unit_names[u].clone(), model.target_names[gt].clone());
+                }
+            }
+
+            let stats = SolveStats {
+                engine: self.name().to_string(),
+                elapsed_micros: start.elapsed().as_micros(),
+                evaluations: total_evals,
+            };
+
+            return Ok(verify_and_build_solution(
+                model,
+                merged,
+                false,
+                Explanation::default(),
+                stats,
+            ));
+        }
+
         type ShardOutput = (BTreeMap<String, String>, u64);
-        // 3. Build and solve each shard in parallel via rayon.
+        // General fallback path for problems with cross-unit constraints (Spread/Colocate/Depend).
         let shard_results: Result<Vec<ShardOutput>, SolveError> = (0..k)
             .into_par_iter()
             .map(|s| {
@@ -111,7 +488,6 @@ impl Solver for PopEngine {
                     sub_units.insert(name.clone(), problem.units[name].clone());
                 }
 
-                // Adapt global constraints cleanly to the shard.
                 let mut sub_constraints = Vec::with_capacity(problem.constraints.len());
                 for c in &problem.constraints {
                     match c {
