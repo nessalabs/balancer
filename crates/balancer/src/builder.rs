@@ -171,6 +171,7 @@ impl ProblemBuilder {
             max_utilization: Some(max_utilization),
             max_absolute: None,
             scope: None,
+            transient: false,
         })
     }
 
@@ -209,6 +210,7 @@ impl ProblemBuilder {
             scope: None,
             on_target_label: None,
             max_per_scope: None,
+            min_scopes: None,
         })
     }
 

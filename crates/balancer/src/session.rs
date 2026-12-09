@@ -143,6 +143,13 @@ impl Session {
                             0.0
                         }
                     }
+                    crate::compiled::CompiledGoalKind::SoftCapacity { resource_idx } => {
+                        let slot = t * nr + *resource_idx;
+                        let soft = model.target_soft_capacity[slot];
+                        let d = demands[*resource_idx];
+                        let cur = state.target_used[slot];
+                        (cur + d - soft).max(0.0) - (cur - soft).max(0.0)
+                    }
                     crate::compiled::CompiledGoalKind::Pack if state.target_unit_count[t] == 0 => {
                         1.0
                     }

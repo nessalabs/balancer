@@ -208,8 +208,8 @@ impl Solver for LocalSearchEngine {
             }
         } else if !movable.is_empty() && cur_viol <= EPSILON {
             // Phase C: General incremental 1-Move + 2-Swap hill-climbing passes.
-            let max_passes = if movable.len() > 20_000 { 2 } else { 12 };
-            let target_sample = 32usize;
+            let max_passes = if movable.len() > 20_000 { 2 } else { 200 };
+            let target_sample = if movable.len() > 20_000 { 32 } else { 128 };
 
             for _pass in 0..max_passes {
                 if time_exceeded(evaluations) {
@@ -245,7 +245,9 @@ impl Solver for LocalSearchEngine {
                             continue;
                         }
                         evaluations += 1;
-                        if !state.fast_can_place(model, u, t) {
+                        if !state.can_leave_scope(model, u, from_t, t)
+                            || !state.fast_can_place(model, u, t)
+                        {
                             continue;
                         }
                         if model.has_non_separable_goals {
@@ -306,7 +308,13 @@ impl Solver for LocalSearchEngine {
                             let ok2 = state.fast_can_place(model, u2, t1);
                             if ok2 {
                                 state.place(model, u2, t1);
-                                true
+                                if state.depend_all_ok(model) {
+                                    true
+                                } else {
+                                    state.unplace(model, u2);
+                                    state.unplace(model, u1);
+                                    false
+                                }
                             } else {
                                 state.unplace(model, u1);
                                 false
@@ -333,6 +341,405 @@ impl Solver for LocalSearchEngine {
                 if !improved_pass {
                     break;
                 }
+            }
+
+            // Phase D: Alternating Scale-Invariant Late Acceptance Hill Climbing (LAHC),
+            // Targeted Hot-Target 2-Swap, and Adaptive Multi-Mode Ruin-and-Recreate (LNS).
+            if movable.len() <= 20_000 && model.num_targets() >= 2 && !time_exceeded(evaluations) {
+                let nr = model.num_resources();
+                let mut is_movable = vec![false; model.num_units()];
+                for &u in &movable {
+                    is_movable[u] = true;
+                }
+                let mut global_best_assign = state.unit_to_target.clone();
+                let mut global_best_score = cur_score.clone();
+
+                // Scale-invariant LAHC history ring buffer (Burke & Bykov 2017):
+                // compares lexicographically without any objective-scale temperature tuning.
+                let lahc_len = if movable.len() <= 32 { 16 } else { 128 };
+                let mut history: Vec<Vec<f64>> = vec![cur_score.clone(); lahc_len];
+                let mut lahc_step: usize = 0;
+
+                let mut target_units: Vec<Vec<usize>> = vec![Vec::new(); model.num_targets()];
+                let mut target_heat: Vec<(f64, usize)> = Vec::with_capacity(model.num_targets());
+                let mut cache_dirty = true;
+                let mut stale_best = 0usize;
+                let max_stale = if movable.len() <= 32 { 60 } else { 1200 };
+
+                let mut trial = 0usize;
+                while stale_best < max_stale && !time_exceeded(evaluations) {
+                    trial += 1;
+
+                    if cache_dirty {
+                        for v in &mut target_units {
+                            v.clear();
+                        }
+                        for &u in &movable {
+                            if let Some(t) = state.unit_to_target[u] {
+                                target_units[t].push(u);
+                            }
+                        }
+                        target_heat.clear();
+                        for t in 0..model.num_targets() {
+                            if model.drained[t] {
+                                continue;
+                            }
+                            let mut heat = 0.0_f64;
+                            for r in 0..nr {
+                                let slot = t * nr + r;
+                                let used = state.target_used[slot];
+                                let soft = model.target_soft_capacity[slot];
+                                let cap = model.target_capacity[slot];
+                                if used > soft {
+                                    heat += (used - soft) / cap.max(1.0);
+                                }
+                            }
+                            target_heat.push((heat, t));
+                        }
+                        target_heat
+                            .sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal));
+                        cache_dirty = false;
+                    }
+
+                    // Every 8th trial, run a targeted hot-unit 1-move + 2-swap LAHC burst.
+                    if trial.is_multiple_of(8) {
+                        let hot_pool = target_heat.len().min(16);
+                        let burst_moves = (movable.len() / 2).clamp(32, 400);
+                        let mut burst_changed = false;
+                        for b_i in 0..burst_moves {
+                            if time_exceeded(evaluations) {
+                                break;
+                            }
+                            // Pick u1 preferentially from a hot target.
+                            let u1 = if hot_pool > 0
+                                && target_heat[0].0 > EPSILON
+                                && !b_i.is_multiple_of(4)
+                            {
+                                let ht = target_heat[rng.range(hot_pool)].1;
+                                if target_units[ht].is_empty() {
+                                    movable[rng.range(movable.len())]
+                                } else {
+                                    target_units[ht][rng.range(target_units[ht].len())]
+                                }
+                            } else {
+                                movable[rng.range(movable.len())]
+                            };
+                            let Some(t1) = state.unit_to_target[u1] else {
+                                continue;
+                            };
+
+                            if b_i.is_multiple_of(2) {
+                                // Targeted 1-move with LAHC acceptance.
+                                let elig = model.eligible_targets_for(u1);
+                                if elig.len() <= 1 {
+                                    continue;
+                                }
+                                state.unplace(model, u1);
+                                let mut cand_t: Option<usize> = None;
+                                let check_k = elig.len().min(32);
+                                for _ in 0..check_k {
+                                    let t = elig[rng.range(elig.len())];
+                                    if t == t1 {
+                                        continue;
+                                    }
+                                    evaluations += 1;
+                                    if !state.can_leave_scope(model, u1, t1, t)
+                                        || !state.fast_can_place(model, u1, t)
+                                    {
+                                        continue;
+                                    }
+                                    if model.has_non_separable_goals {
+                                        state.place(model, u1, t);
+                                        state.evaluate_dense(model, &mut cand_score);
+                                        state.unplace(model, u1);
+                                    } else {
+                                        state.delta_place_separable(model, u1, t, &mut delta_buf);
+                                        for idx in 0..num_tiers {
+                                            cand_score[idx] =
+                                                state.separable_scores[idx] + delta_buf[idx];
+                                        }
+                                    }
+                                    if cand_t.is_none()
+                                        || cmp_dense_lex(&cand_score, &best_score) == Ordering::Less
+                                    {
+                                        best_score.copy_from_slice(&cand_score);
+                                        cand_t = Some(t);
+                                    }
+                                }
+                                let h_idx = lahc_step % lahc_len;
+                                let accept = cand_t.is_some()
+                                    && (cmp_dense_lex(&best_score, &cur_score) != Ordering::Greater
+                                        || cmp_dense_lex(&best_score, &history[h_idx])
+                                            == Ordering::Less);
+                                if accept && let Some(nt) = cand_t {
+                                    state.place(model, u1, nt);
+                                    cur_score.copy_from_slice(&best_score);
+                                    burst_changed = true;
+                                    if cmp_dense_lex(&cur_score, &global_best_score)
+                                        == Ordering::Less
+                                    {
+                                        global_best_score.copy_from_slice(&cur_score);
+                                        global_best_assign.clone_from(&state.unit_to_target);
+                                        stale_best = 0;
+                                    }
+                                } else {
+                                    state.place(model, u1, t1);
+                                }
+                                if cmp_dense_lex(&cur_score, &history[h_idx]) == Ordering::Less {
+                                    history[h_idx].copy_from_slice(&cur_score);
+                                }
+                                lahc_step += 1;
+                            } else {
+                                // Targeted 2-swap (hot u1 <-> random u2) with LAHC acceptance.
+                                let u2 = movable[rng.range(movable.len())];
+                                if u1 == u2 {
+                                    continue;
+                                }
+                                let Some(t2) = state.unit_to_target[u2] else {
+                                    continue;
+                                };
+                                if t1 == t2
+                                    || !model.is_statically_eligible(u1, t2)
+                                    || !model.is_statically_eligible(u2, t1)
+                                {
+                                    continue;
+                                }
+                                evaluations += 1;
+                                state.unplace(model, u1);
+                                state.unplace(model, u2);
+                                let feasible = state.fast_can_place(model, u1, t2) && {
+                                    state.place(model, u1, t2);
+                                    if state.fast_can_place(model, u2, t1) {
+                                        state.place(model, u2, t1);
+                                        if state.depend_all_ok(model) {
+                                            true
+                                        } else {
+                                            state.unplace(model, u2);
+                                            state.unplace(model, u1);
+                                            false
+                                        }
+                                    } else {
+                                        state.unplace(model, u1);
+                                        false
+                                    }
+                                };
+                                let h_idx = lahc_step % lahc_len;
+                                if feasible {
+                                    state.evaluate_dense(model, &mut cand_score);
+                                    let accept = cmp_dense_lex(&cand_score, &cur_score)
+                                        != Ordering::Greater
+                                        || cmp_dense_lex(&cand_score, &history[h_idx])
+                                            == Ordering::Less;
+                                    if accept {
+                                        cur_score.copy_from_slice(&cand_score);
+                                        burst_changed = true;
+                                        if cmp_dense_lex(&cur_score, &global_best_score)
+                                            == Ordering::Less
+                                        {
+                                            global_best_score.copy_from_slice(&cur_score);
+                                            global_best_assign.clone_from(&state.unit_to_target);
+                                            stale_best = 0;
+                                        }
+                                    } else {
+                                        state.unplace(model, u2);
+                                        state.unplace(model, u1);
+                                        state.place(model, u1, t1);
+                                        state.place(model, u2, t2);
+                                    }
+                                } else {
+                                    state.place(model, u1, t1);
+                                    state.place(model, u2, t2);
+                                }
+                                if cmp_dense_lex(&cur_score, &history[h_idx]) == Ordering::Less {
+                                    history[h_idx].copy_from_slice(&cur_score);
+                                }
+                                lahc_step += 1;
+                            }
+                        }
+                        if burst_changed {
+                            cache_dirty = true;
+                        }
+                        continue;
+                    }
+
+                    // Adaptive Multi-Mode Ruin-and-Recreate LNS:
+                    // Mode 0/1: Hot-target + random-target ruin (good for vector packing).
+                    // Mode 2: Focused unit-subset ruin across hot targets (preserves Depend providers).
+                    let mut ruined: Vec<(usize, usize)> = Vec::new();
+                    let hot_pool = target_heat.len().min(16);
+                    if trial % 3 == 2 {
+                        let subset_k = 8 + rng.range(17);
+                        for _ in 0..subset_k {
+                            let u = if hot_pool > 0 && target_heat[0].0 > EPSILON && rng.range(3) != 0
+                            {
+                                let ht = target_heat[rng.range(hot_pool)].1;
+                                if target_units[ht].is_empty() {
+                                    movable[rng.range(movable.len())]
+                                } else {
+                                    target_units[ht][rng.range(target_units[ht].len())]
+                                }
+                            } else {
+                                movable[rng.range(movable.len())]
+                            };
+                            if let Some(t) = state.unit_to_target[u]
+                                && !ruined.iter().any(|&(ru, _)| ru == u)
+                            {
+                                ruined.push((u, t));
+                            }
+                        }
+                    } else {
+                        let mut picked_targets: Vec<usize> = Vec::with_capacity(5);
+                        if hot_pool > 0 && target_heat[0].0 > EPSILON {
+                            picked_targets.push(target_heat[rng.range(hot_pool)].1);
+                            if hot_pool > 1 {
+                                let t2 = target_heat[rng.range(hot_pool)].1;
+                                if !picked_targets.contains(&t2) {
+                                    picked_targets.push(t2);
+                                }
+                            }
+                        }
+                        let extra = 1 + (trial % 3);
+                        for _ in 0..extra {
+                            let rt = rng.range(model.num_targets());
+                            if !model.drained[rt] && !picked_targets.contains(&rt) {
+                                picked_targets.push(rt);
+                            }
+                        }
+                        for &t in &picked_targets {
+                            for &u in &target_units[t] {
+                                if is_movable[u] {
+                                    ruined.push((u, t));
+                                }
+                            }
+                        }
+                    }
+
+                    if ruined.len() < 2 {
+                        stale_best += 1;
+                        continue;
+                    }
+                    let cap_ruin = if trial.is_multiple_of(5) { 64 } else { 36 };
+                    if ruined.len() > cap_ruin {
+                        for i in 0..cap_ruin {
+                            let j = i + rng.range(ruined.len() - i);
+                            ruined.swap(i, j);
+                        }
+                        ruined.truncate(cap_ruin);
+                    }
+
+                    for &(u, _) in &ruined {
+                        state.unplace(model, u);
+                    }
+
+                    let mut order: Vec<usize> = ruined.iter().map(|&(u, _)| u).collect();
+                    match trial % 3 {
+                        0 => {
+                            // Largest total demand first.
+                            order.sort_by(|&a, &b| {
+                                let da: f64 = (0..nr).map(|r| model.unit_demand[a * nr + r]).sum();
+                                let db: f64 = (0..nr).map(|r| model.unit_demand[b * nr + r]).sum();
+                                db.partial_cmp(&da).unwrap_or(Ordering::Equal)
+                            });
+                        }
+                        1 => {
+                            // Largest peak single-resource demand first.
+                            order.sort_by(|&a, &b| {
+                                let da: f64 = (0..nr)
+                                    .map(|r| model.unit_demand[a * nr + r])
+                                    .fold(0.0, f64::max);
+                                let db: f64 = (0..nr)
+                                    .map(|r| model.unit_demand[b * nr + r])
+                                    .fold(0.0, f64::max);
+                                db.partial_cmp(&da).unwrap_or(Ordering::Equal)
+                            });
+                        }
+                        _ => {
+                            // Randomized order for diversification.
+                            for i in 0..order.len() {
+                                let j = i + rng.range(order.len() - i);
+                                order.swap(i, j);
+                            }
+                        }
+                    }
+
+                    let mut all_placed = true;
+                    let mut placed_order: Vec<usize> = Vec::with_capacity(order.len());
+                    for &u in &order {
+                        let elig = model.eligible_targets_for(u);
+                        let mut best_t: Option<usize> = None;
+                        let check_count = elig.len().min(target_sample);
+                        for k in 0..check_count {
+                            let t = if elig.len() <= target_sample {
+                                elig[k]
+                            } else {
+                                elig[rng.range(elig.len())]
+                            };
+                            evaluations += 1;
+                            if !state.fast_can_place(model, u, t) {
+                                continue;
+                            }
+                            if model.has_non_separable_goals {
+                                state.place(model, u, t);
+                                state.evaluate_dense(model, &mut cand_score);
+                                state.unplace(model, u);
+                            } else {
+                                state.delta_place_separable(model, u, t, &mut delta_buf);
+                                for idx in 0..num_tiers {
+                                    cand_score[idx] = state.separable_scores[idx] + delta_buf[idx];
+                                }
+                            }
+                            if best_t.is_none()
+                                || cmp_dense_lex(&cand_score, &best_score) == Ordering::Less
+                            {
+                                best_score.copy_from_slice(&cand_score);
+                                best_t = Some(t);
+                            }
+                        }
+                        if let Some(bt) = best_t {
+                            state.place(model, u, bt);
+                            placed_order.push(u);
+                        } else {
+                            all_placed = false;
+                            break;
+                        }
+                    }
+
+                    let h_idx = lahc_step % lahc_len;
+                    let accepted = if all_placed && state.depend_all_ok(model) {
+                        state.evaluate_dense(model, &mut cand_score);
+                        cmp_dense_lex(&cand_score, &cur_score) != Ordering::Greater
+                            || cmp_dense_lex(&cand_score, &history[h_idx]) == Ordering::Less
+                    } else {
+                        false
+                    };
+
+                    if accepted {
+                        cur_score.copy_from_slice(&cand_score);
+                        cache_dirty = true;
+                        if cmp_dense_lex(&cur_score, &global_best_score) == Ordering::Less {
+                            global_best_score.copy_from_slice(&cur_score);
+                            global_best_assign.clone_from(&state.unit_to_target);
+                            stale_best = 0;
+                        } else {
+                            stale_best += 1;
+                        }
+                    } else {
+                        for &u in &placed_order {
+                            state.unplace(model, u);
+                        }
+                        for &(u, old_t) in &ruined {
+                            state.place(model, u, old_t);
+                        }
+                        stale_best += 1;
+                    }
+                    if cmp_dense_lex(&cur_score, &history[h_idx]) == Ordering::Less {
+                        history[h_idx].copy_from_slice(&cur_score);
+                    }
+                    lahc_step += 1;
+                }
+
+                // Restore the global best feasible assignment discovered across LAHC/LNS.
+                state.unit_to_target = global_best_assign;
             }
         }
 

@@ -1,6 +1,7 @@
 pub mod builder;
 pub mod compiled;
 pub mod model;
+pub mod roadef;
 pub mod scenarios;
 pub mod session;
 pub mod solver;

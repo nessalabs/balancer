@@ -266,6 +266,7 @@ pub fn verify_independent(
                 max_utilization,
                 max_absolute,
                 scope,
+                transient,
             } => {
                 let effective_util = match (max_utilization, max_absolute) {
                     (Some(u), _) => Some(*u),
@@ -284,10 +285,11 @@ pub fn verify_independent(
                     for (u_name, t_name) in assignments {
                         if let (Some(u_spec), Some(t_spec)) =
                             (problem.units.get(u_name), problem.targets.get(t_name))
-                            && let Some(s_val) = t_spec.scopes.get(s_key) {
-                                *scope_used.entry(s_val.clone()).or_insert(0.0) +=
-                                    u_spec.demand.get(resource).copied().unwrap_or(0.0);
-                            }
+                            && let Some(s_val) = t_spec.scopes.get(s_key)
+                        {
+                            *scope_used.entry(s_val.clone()).or_insert(0.0) +=
+                                u_spec.demand.get(resource).copied().unwrap_or(0.0);
+                        }
                     }
                     for (s_val, used) in scope_used {
                         let cap = scope_cap.get(&s_val).copied().unwrap_or(0.0);
@@ -303,21 +305,34 @@ pub fn verify_independent(
                             }
                         }
                         if let Some(max_a) = max_absolute
-                            && used > *max_a + EPSILON {
-                                violations.push(ConstraintViolation {
-                                    kind: "capacity".to_string(),
-                                    detail: format!(
-                                        "scope {s_key}={s_val} exceeded absolute {resource}: {used:.2} > {max_a:.2}"
-                                    ),
-                                });
-                            }
+                            && used > *max_a + EPSILON
+                        {
+                            violations.push(ConstraintViolation {
+                                kind: "capacity".to_string(),
+                                detail: format!(
+                                    "scope {s_key}={s_val} exceeded absolute {resource}: {used:.2} > {max_a:.2}"
+                                ),
+                            });
+                        }
                     }
                 } else {
                     let mut target_used: BTreeMap<&str, f64> = BTreeMap::new();
+                    let mut target_transient: BTreeMap<&str, f64> = BTreeMap::new();
+                    if *transient {
+                        for u_spec in problem.units.values() {
+                            if let Some(ref init_t) = u_spec.assigned {
+                                *target_transient.entry(init_t.as_str()).or_insert(0.0) +=
+                                    u_spec.demand.get(resource).copied().unwrap_or(0.0);
+                            }
+                        }
+                    }
                     for (u_name, t_name) in assignments {
                         if let Some(u_spec) = problem.units.get(u_name) {
-                            *target_used.entry(t_name.as_str()).or_insert(0.0) +=
-                                u_spec.demand.get(resource).copied().unwrap_or(0.0);
+                            let dem = u_spec.demand.get(resource).copied().unwrap_or(0.0);
+                            *target_used.entry(t_name.as_str()).or_insert(0.0) += dem;
+                            if *transient && u_spec.assigned.as_deref() != Some(t_name.as_str()) {
+                                *target_transient.entry(t_name.as_str()).or_insert(0.0) += dem;
+                            }
                         }
                     }
                     for (t_name, used) in target_used {
@@ -327,26 +342,32 @@ pub fn verify_independent(
                             .and_then(|t| t.capacity.get(resource))
                             .copied()
                             .unwrap_or(0.0);
+                        let effective_used = if *transient {
+                            used.max(target_transient.get(t_name).copied().unwrap_or(0.0))
+                        } else {
+                            used
+                        };
                         if let Some(max_u) = effective_util {
                             let limit = cap * max_u;
-                            if used > limit + EPSILON {
+                            if effective_used > limit + EPSILON {
                                 violations.push(ConstraintViolation {
                                     kind: "capacity".to_string(),
                                     detail: format!(
-                                        "target '{t_name}' exceeded {resource}: {used:.2} > {limit:.2}"
+                                        "target '{t_name}' exceeded {resource}: {effective_used:.2} > {limit:.2}"
                                     ),
                                 });
                             }
                         }
                         if let Some(max_a) = max_absolute
-                            && used > *max_a + EPSILON {
-                                violations.push(ConstraintViolation {
-                                    kind: "capacity".to_string(),
-                                    detail: format!(
-                                        "target '{t_name}' exceeded absolute {resource}: {used:.2} > {max_a:.2}"
-                                    ),
-                                });
-                            }
+                            && effective_used > *max_a + EPSILON
+                        {
+                            violations.push(ConstraintViolation {
+                                kind: "capacity".to_string(),
+                                detail: format!(
+                                    "target '{t_name}' exceeded absolute {resource}: {effective_used:.2} > {max_a:.2}"
+                                ),
+                            });
+                        }
                     }
                 }
             }
@@ -379,6 +400,7 @@ pub fn verify_independent(
                 scope,
                 on_target_label,
                 max_per_scope,
+                min_scopes,
             } => {
                 let bucket_for = |u_name: &str| -> Option<String> {
                     let u_spec = problem.units.get(u_name)?;
@@ -443,6 +465,77 @@ pub fn verify_independent(
                                     "{loc_name}={loc_val} has {count} units of {rule_label}={bucket} (max {max_s})"
                                 ),
                             });
+                        }
+                    }
+                }
+                if let Some(min_s) = min_scopes
+                    && *min_s > 1
+                    && (on_target_label.is_some() || scope.is_some())
+                {
+                    let mut bucket_locs: BTreeMap<String, std::collections::BTreeSet<String>> =
+                        BTreeMap::new();
+                    for (u_name, t_name) in assignments {
+                        let Some(bucket) = bucket_for(u_name) else {
+                            continue;
+                        };
+                        let loc = problem.targets.get(t_name).and_then(|t| {
+                            if let Some(lbl) = on_target_label {
+                                t.labels.get(lbl).map(ToString::to_string)
+                            } else if let Some(s_key) = scope {
+                                t.scopes.get(s_key).cloned()
+                            } else {
+                                None
+                            }
+                        });
+                        let entry = bucket_locs.entry(bucket).or_default();
+                        if let Some(loc_val) = loc {
+                            entry.insert(loc_val);
+                        }
+                    }
+                    for (bucket, locs) in bucket_locs {
+                        if locs.len() < *min_s {
+                            violations.push(ConstraintViolation {
+                                kind: "spread".to_string(),
+                                detail: format!(
+                                    "{rule_label}={bucket} spans {} distinct scopes (min {min_s})",
+                                    locs.len()
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+            ConstraintSpec::Depend {
+                group,
+                scope,
+                dependencies,
+            } => {
+                let mut group_scopes: BTreeMap<&str, std::collections::BTreeSet<&str>> =
+                    BTreeMap::new();
+                for (u_name, t_name) in assignments {
+                    if let (Some(u_spec), Some(t_spec)) =
+                        (problem.units.get(u_name), problem.targets.get(t_name))
+                        && let (Some(g_val), Some(s_val)) =
+                            (u_spec.groups.get(group), t_spec.scopes.get(scope))
+                    {
+                        group_scopes
+                            .entry(g_val.as_str())
+                            .or_default()
+                            .insert(s_val.as_str());
+                    }
+                }
+                for (dep_a, dep_b) in dependencies {
+                    if let Some(a_scopes) = group_scopes.get(dep_a.as_str()) {
+                        let b_scopes = group_scopes.get(dep_b.as_str());
+                        for &s_val in a_scopes {
+                            if !b_scopes.is_some_and(|bs| bs.contains(s_val)) {
+                                violations.push(ConstraintViolation {
+                                    kind: "depend".to_string(),
+                                    detail: format!(
+                                        "{group}={dep_a} in {scope}={s_val} requires {group}={dep_b}"
+                                    ),
+                                });
+                            }
                         }
                     }
                 }

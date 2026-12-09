@@ -114,6 +114,24 @@ enum Commands {
         #[arg(long, default_value_t = 8)]
         shards: usize,
     },
+    /// Solve and evaluate a Google ROADEF/EURO Challenge 2012 Machine Reassignment instance.
+    Roadef {
+        /// Path to ROADEF model file (e.g. model_a1_1.txt).
+        #[arg(long)]
+        model: PathBuf,
+        /// Path to ROADEF initial assignment file (e.g. assignment_a1_1.txt).
+        #[arg(long)]
+        init: PathBuf,
+        /// Optional path to write the output assignment for Google's official solution_checker.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Solver engine to use.
+        #[arg(long, value_enum, default_value_t = EngineArg::LocalSearch)]
+        engine: EngineArg,
+        /// Time budget in milliseconds.
+        #[arg(long, default_value_t = 5000)]
+        timeout_ms: u64,
+    },
     /// Emit the JSON Schema for Problem specs (useful for agents and editors).
     Schema,
 }
@@ -398,6 +416,61 @@ fn main() -> ExitCode {
                     "Live"
                 );
             }
+            ExitCode::SUCCESS
+        }
+        Commands::Roadef {
+            model,
+            init,
+            out,
+            engine,
+            timeout_ms,
+        } => {
+            let inst = match balancer::roadef::RoadefInstance::from_files(&model, &init) {
+                Ok(i) => i,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let init_eval = inst.evaluate(&inst.initial_assignment);
+            let problem = inst.to_balancer_problem();
+            let t0 = Instant::now();
+            let sol = match run_solver(&problem, engine, timeout_ms, false) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("solver error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let assigned = inst.extract_assignment(&sol);
+            let eval = inst.evaluate(&assigned);
+            if let Some(out_path) = out {
+                let text = balancer::roadef::RoadefInstance::format_assignment(&assigned);
+                if let Err(e) = fs::write(&out_path, text) {
+                    eprintln!("failed to write {}: {e}", out_path.display());
+                    return ExitCode::FAILURE;
+                }
+            }
+            println!(
+                "valid={} (cap={} tr={} conf={} spr={} dep={}) | init={} | cost={} (load={} bal={} pmc={} smc={} mmc={}) | moves={} | evals={} | time={:.2}ms",
+                eval.is_valid(),
+                eval.capacity_ok,
+                eval.transient_ok,
+                eval.conflict_ok,
+                eval.spread_ok,
+                eval.dependency_ok,
+                init_eval.total_cost,
+                eval.total_cost,
+                eval.load_cost,
+                eval.balance_cost,
+                eval.process_move_cost,
+                eval.service_move_cost,
+                eval.machine_move_cost,
+                eval.moved_processes,
+                sol.stats.evaluations,
+                elapsed_ms,
+            );
             ExitCode::SUCCESS
         }
         Commands::Schema => {

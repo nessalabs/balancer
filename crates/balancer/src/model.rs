@@ -98,6 +98,10 @@ pub enum TargetTier {
 pub struct TargetSpec {
     #[serde(default)]
     pub capacity: BTreeMap<String, f64>,
+    /// Optional soft headroom threshold per resource used by [`GoalKind::SoftCapacity`].
+    /// Usage above `soft_capacity` is still feasible (up to `capacity`), but penalized linearly.
+    #[serde(default)]
+    pub soft_capacity: BTreeMap<String, f64>,
     #[serde(default)]
     pub labels: BTreeMap<String, LabelValue>,
     #[serde(default)]
@@ -483,6 +487,8 @@ pub struct PreferenceSpec {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ConstraintSpec {
     /// Limits resource usage on each target (or aggregated over a scope).
+    /// When `transient` is true, moving a unit off its initial target still consumes that resource
+    /// on the initial target during migration (`init_usage + incoming_usage <= capacity`).
     Capacity {
         resource: String,
         #[serde(default)]
@@ -491,6 +497,8 @@ pub enum ConstraintSpec {
         max_absolute: Option<f64>,
         #[serde(default)]
         scope: Option<String>,
+        #[serde(default)]
+        transient: bool,
     },
     /// Applies target label predicates to every unit matching `where_unit`
     /// (or all units if `where_unit` is empty).
@@ -500,7 +508,8 @@ pub enum ConstraintSpec {
         require_target: Vec<LabelExpr>,
     },
     /// Limits how many matching units (optionally partitioned by `group`) may land on one target,
-    /// scope item, or target label value.
+    /// scope item, or target label value, and optionally enforces a minimum number of distinct
+    /// scope values (`min_scopes`) per group.
     Spread {
         #[serde(default)]
         group: Option<String>,
@@ -514,6 +523,8 @@ pub enum ConstraintSpec {
         on_target_label: Option<String>,
         #[serde(default)]
         max_per_scope: Option<usize>,
+        #[serde(default)]
+        min_scopes: Option<usize>,
     },
     /// Requires matching units (all together if `group` is omitted, or per `group` value) to land
     /// on the same target, scope item, or target label value (e.g. `on_target_label: machine_type`).
@@ -526,6 +537,14 @@ pub enum ConstraintSpec {
         scope: Option<String>,
         #[serde(default)]
         on_target_label: Option<String>,
+    },
+    /// Scope-level dependency between unit groups: for every `(dependent, dependency)` pair, each
+    /// unit in `group == dependent` must be placed in a `scope` that hosts at least one unit in
+    /// `group == dependency`.
+    Depend {
+        group: String,
+        scope: String,
+        dependencies: Vec<(String, String)>,
     },
     /// Evacuates and forbids placing any unit onto the listed targets.
     Drain { targets: Vec<String> },
@@ -634,6 +653,9 @@ pub enum GoalKind {
         #[serde(default)]
         formula: BalanceFormula,
     },
+    /// Penalizes usage exceeding each target's `soft_capacity[resource]` (`max(0, used - soft)`).
+    /// Useful for keeping devices within a comfortable safety headroom before spilling over.
+    SoftCapacity { resource: String },
     /// Minimizes the number of active targets hosting at least one unit.
     Pack,
     /// Minimizes weighted movement of already-assigned units (`1.0 + unit.stickiness` per move).
