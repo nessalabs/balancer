@@ -1,0 +1,294 @@
+use balancer::scenarios::{self, ScenarioKind};
+use balancer::{Budget, CompiledModel, ExhaustiveEngine, GreedyEngine, Problem, Solver};
+use clap::{Parser, Subcommand, ValueEnum};
+use std::fs;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+#[derive(Parser)]
+#[command(
+    name = "balancer",
+    version,
+    about = "Generic assignment and placement solver with YAML specs and pluggable engines"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum EngineArg {
+    Greedy,
+    Exhaustive,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum ScenarioArg {
+    LastResortIdle,
+    LastResortSpillover,
+    OsSpecialization,
+    BatteryAndAffinity,
+    DeviceDrain,
+    Random,
+}
+
+impl From<ScenarioArg> for ScenarioKind {
+    fn from(value: ScenarioArg) -> Self {
+        match value {
+            ScenarioArg::LastResortIdle => ScenarioKind::LastResortIdle,
+            ScenarioArg::LastResortSpillover => ScenarioKind::LastResortSpillover,
+            ScenarioArg::OsSpecialization => ScenarioKind::OsSpecialization,
+            ScenarioArg::BatteryAndAffinity => ScenarioKind::BatteryAndAffinity,
+            ScenarioArg::DeviceDrain => ScenarioKind::DeviceDrain,
+            ScenarioArg::Random => ScenarioKind::Random,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Solve a YAML or JSON problem file.
+    Solve {
+        /// Path to the problem YAML/JSON file.
+        file: PathBuf,
+        /// Solver engine to use.
+        #[arg(long, value_enum, default_value_t = EngineArg::Greedy)]
+        engine: EngineArg,
+        /// Time budget in milliseconds.
+        #[arg(long, default_value_t = 5000)]
+        timeout_ms: u64,
+        /// Show candidate-by-candidate placement explanations.
+        #[arg(long)]
+        explain: bool,
+        /// Output full machine-readable JSON instead of human summary.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Validate a YAML or JSON problem file without solving it.
+    Validate {
+        /// Path to the problem YAML/JSON file.
+        file: PathBuf,
+    },
+    /// Generate a synthetic scenario as YAML (and optionally solve it right away).
+    Gen {
+        /// Scenario preset to generate.
+        #[arg(value_enum)]
+        scenario: ScenarioArg,
+        /// PRNG seed (used by `random`).
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        /// Number of targets (used by `random`).
+        #[arg(long, default_value_t = 5)]
+        targets: usize,
+        /// Number of units (used by `random`).
+        #[arg(long, default_value_t = 8)]
+        units: usize,
+        /// Solve the generated scenario immediately instead of printing YAML.
+        #[arg(long)]
+        solve: bool,
+        /// Engine to use when `--solve` is passed.
+        #[arg(long, value_enum, default_value_t = EngineArg::Greedy)]
+        engine: EngineArg,
+        /// Include candidate explanations when `--solve` is passed.
+        #[arg(long)]
+        explain: bool,
+    },
+    /// Emit the JSON Schema for Problem specs (useful for agents and editors).
+    Schema,
+}
+
+fn load_problem(path: &PathBuf) -> Result<Problem, String> {
+    let raw = fs::read_to_string(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    if path.extension().and_then(|e| e.to_str()) == Some("json") {
+        Problem::from_json(&raw).map_err(|e| format!("invalid JSON problem: {e}"))
+    } else {
+        Problem::from_yaml(&raw).map_err(|e| format!("invalid YAML problem: {e}"))
+    }
+}
+
+fn run_solver(
+    problem: &Problem,
+    engine: EngineArg,
+    timeout_ms: u64,
+) -> Result<balancer::Solution, String> {
+    let budget = Budget::millis(timeout_ms);
+    let res = match engine {
+        EngineArg::Greedy => GreedyEngine.solve(problem, budget),
+        EngineArg::Exhaustive => ExhaustiveEngine.solve(problem, budget),
+    };
+    res.map_err(|e| e.to_string())
+}
+
+fn print_human_solution(sol: &balancer::Solution, explain: bool) {
+    println!(
+        "status: {:?} | engine: {} | evals: {} | elapsed: {:.2} ms",
+        sol.status,
+        sol.stats.engine,
+        sol.stats.evaluations,
+        sol.stats.elapsed_micros as f64 / 1000.0
+    );
+
+    if !sol.objective.tiers.is_empty() {
+        let tiers: Vec<String> = sol
+            .objective
+            .tiers
+            .iter()
+            .map(|(p, v)| format!("tier{p}={v:.3}"))
+            .collect();
+        println!("score:  {}", tiers.join(", "));
+    }
+
+    println!("\nassignments ({}):", sol.assignments.len());
+    for (unit, target) in &sol.assignments {
+        println!("  {unit:<22} -> {target}");
+    }
+
+    if !sol.unassigned.is_empty() {
+        println!("\nunassigned ({}): {:?}", sol.unassigned.len(), sol.unassigned);
+    }
+
+    if !sol.violations.is_empty() {
+        println!("\nviolations ({}):", sol.violations.len());
+        for v in &sol.violations {
+            println!("  [{}] {}", v.kind, v.detail);
+        }
+    }
+
+    if explain && !sol.explanation.decisions.is_empty() {
+        println!("\nexplanations:");
+        for d in &sol.explanation.decisions {
+            println!(
+                "  unit '{}' -> {}",
+                d.unit,
+                d.chosen.as_deref().unwrap_or("<unassigned>")
+            );
+            for c in &d.candidates {
+                if c.feasible {
+                    let score_str = c
+                        .score
+                        .as_ref()
+                        .map(|s| {
+                            s.tiers
+                                .iter()
+                                .map(|(p, v)| format!("t{p}={v:.2}"))
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        })
+                        .unwrap_or_default();
+                    let marker = if d.chosen.as_deref() == Some(c.target.as_str()) {
+                        "*"
+                    } else {
+                        " "
+                    };
+                    println!("    {marker} {:<18} OK       [{score_str}]", c.target);
+                } else {
+                    println!(
+                        "      {:<18} REJECTED ({})",
+                        c.target,
+                        c.rejection_reasons.join("; ")
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::Solve {
+            file,
+            engine,
+            timeout_ms,
+            explain,
+            json,
+        } => {
+            let problem = match load_problem(&file) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match run_solver(&problem, engine, timeout_ms) {
+                Ok(sol) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&sol).unwrap());
+                    } else {
+                        print_human_solution(&sol, explain);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Commands::Validate { file } => {
+            let problem = match load_problem(&file) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match CompiledModel::compile(problem) {
+                Ok(model) => {
+                    println!(
+                        "valid: {} targets, {} units, {} resources, {} constraints, {} goals",
+                        model.num_targets(),
+                        model.num_units(),
+                        model.num_resources(),
+                        model.constraints.len(),
+                        model.goals.len()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("invalid: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Commands::Gen {
+            scenario,
+            seed,
+            targets,
+            units,
+            solve,
+            engine,
+            explain,
+        } => {
+            let problem = scenarios::generate(scenario.into(), seed, targets, units);
+            if solve {
+                match run_solver(&problem, engine, 5000) {
+                    Ok(sol) => {
+                        print_human_solution(&sol, explain);
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        ExitCode::FAILURE
+                    }
+                }
+            } else {
+                match problem.to_yaml() {
+                    Ok(yaml) => {
+                        print!("{yaml}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+        }
+        Commands::Schema => {
+            let schema = Problem::json_schema();
+            println!("{}", serde_json::to_string_pretty(&schema).unwrap());
+            ExitCode::SUCCESS
+        }
+    }
+}

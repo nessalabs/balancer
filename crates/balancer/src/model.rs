@@ -1,0 +1,447 @@
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fmt;
+
+/// Canonical declarative specification of an assignment/placement problem.
+///
+/// Can be authored in YAML/JSON or constructed programmatically via [`crate::ProblemBuilder`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Problem {
+    #[serde(default = "default_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub mode: SolveMode,
+    pub targets: BTreeMap<String, TargetSpec>,
+    pub units: BTreeMap<String, UnitSpec>,
+    #[serde(default)]
+    pub constraints: Vec<ConstraintSpec>,
+    #[serde(default)]
+    pub goals: Vec<GoalSpec>,
+}
+
+fn default_version() -> u32 {
+    1
+}
+
+impl Problem {
+    /// Parses a [`Problem`] from a YAML string, rejecting unknown fields.
+    pub fn from_yaml(yaml: &str) -> Result<Self, serde_yaml::Error> {
+        serde_yaml::from_str(yaml)
+    }
+
+    /// Serializes this [`Problem`] to a human-readable YAML string.
+    pub fn to_yaml(&self) -> Result<String, serde_yaml::Error> {
+        serde_yaml::to_string(self)
+    }
+
+    /// Parses a [`Problem`] from a JSON string, rejecting unknown fields.
+    pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(json)
+    }
+
+    /// Returns the JSON Schema for [`Problem`] so agents and editors can validate specs.
+    pub fn json_schema() -> schemars::schema::RootSchema {
+        schemars::schema_for!(Problem)
+    }
+}
+
+/// Controls which units the solver is allowed to place or move.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SolveMode {
+    /// Place unassigned units (and evacuate unpinned units on drained targets), leaving other
+    /// already-assigned units in place.
+    #[default]
+    PlacePending,
+    /// Re-optimize placement of all unpinned units (both unassigned and already assigned).
+    Rebalance,
+}
+
+/// Priority tier of a target, used by [`GoalKind::LastResort`] to keep fallback/overflow targets
+/// idle until preferred targets cannot absorb the workload.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetTier {
+    #[default]
+    Primary,
+    Secondary,
+    LastResort,
+}
+
+/// A container/bin/device capable of hosting units.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TargetSpec {
+    #[serde(default)]
+    pub capacity: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub labels: BTreeMap<String, LabelValue>,
+    #[serde(default)]
+    pub scopes: BTreeMap<String, String>,
+    #[serde(default)]
+    pub tier: TargetTier,
+}
+
+/// An object/task/thread to be placed onto a target.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UnitSpec {
+    #[serde(default)]
+    pub demand: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub groups: BTreeMap<String, String>,
+    #[serde(default)]
+    pub assigned: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub require: Vec<LabelExpr>,
+    #[serde(default)]
+    pub prefer: Vec<PreferenceSpec>,
+}
+
+/// Typed label value attached to targets and referenced in [`LabelExpr`] predicates.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum LabelValue {
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    String(String),
+    List(Vec<LabelValue>),
+}
+
+impl LabelValue {
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Self::Int(v) => Some(*v as f64),
+            Self::Float(v) => Some(*v),
+            _ => None,
+        }
+    }
+}
+
+impl From<bool> for LabelValue {
+    fn from(v: bool) -> Self {
+        Self::Bool(v)
+    }
+}
+
+impl From<i64> for LabelValue {
+    fn from(v: i64) -> Self {
+        Self::Int(v)
+    }
+}
+
+impl From<f64> for LabelValue {
+    fn from(v: f64) -> Self {
+        Self::Float(v)
+    }
+}
+
+impl From<&str> for LabelValue {
+    fn from(v: &str) -> Self {
+        Self::String(v.to_string())
+    }
+}
+
+impl From<String> for LabelValue {
+    fn from(v: String) -> Self {
+        Self::String(v)
+    }
+}
+
+impl fmt::Display for LabelValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Bool(b) => write!(f, "{b}"),
+            Self::Int(i) => write!(f, "{i}"),
+            Self::Float(v) => write!(f, "{v}"),
+            Self::String(s) => write!(f, "\"{s}\""),
+            Self::List(items) => {
+                write!(f, "[")?;
+                for (idx, item) in items.iter().enumerate() {
+                    if idx > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{item}")?;
+                }
+                write!(f, "]")
+            }
+        }
+    }
+}
+
+/// Comparison operator for [`LabelExpr`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LabelOp {
+    Eq,
+    Ne,
+    Gte,
+    Lte,
+    In,
+    Exists,
+}
+
+/// Hard capability predicate evaluated against a target's `labels`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LabelExpr {
+    pub label: String,
+    pub op: LabelOp,
+    #[serde(default)]
+    pub value: Option<LabelValue>,
+}
+
+impl LabelExpr {
+    pub fn eq(label: impl Into<String>, value: impl Into<LabelValue>) -> Self {
+        Self {
+            label: label.into(),
+            op: LabelOp::Eq,
+            value: Some(value.into()),
+        }
+    }
+
+    pub fn ne(label: impl Into<String>, value: impl Into<LabelValue>) -> Self {
+        Self {
+            label: label.into(),
+            op: LabelOp::Ne,
+            value: Some(value.into()),
+        }
+    }
+
+    pub fn gte(label: impl Into<String>, value: impl Into<LabelValue>) -> Self {
+        Self {
+            label: label.into(),
+            op: LabelOp::Gte,
+            value: Some(value.into()),
+        }
+    }
+
+    pub fn lte(label: impl Into<String>, value: impl Into<LabelValue>) -> Self {
+        Self {
+            label: label.into(),
+            op: LabelOp::Lte,
+            value: Some(value.into()),
+        }
+    }
+
+    pub fn one_of(label: impl Into<String>, values: Vec<LabelValue>) -> Self {
+        Self {
+            label: label.into(),
+            op: LabelOp::In,
+            value: Some(LabelValue::List(values)),
+        }
+    }
+
+    pub fn exists(label: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            op: LabelOp::Exists,
+            value: None,
+        }
+    }
+
+    /// Evaluates whether a target's labels satisfy this predicate.
+    pub fn matches(&self, labels: &BTreeMap<String, LabelValue>) -> bool {
+        let actual = labels.get(&self.label);
+        match self.op {
+            LabelOp::Exists => actual.is_some(),
+            LabelOp::Eq => match (actual, &self.value) {
+                (Some(a), Some(expected)) => values_equal(a, expected),
+                _ => false,
+            },
+            LabelOp::Ne => match (actual, &self.value) {
+                (Some(a), Some(expected)) => !values_equal(a, expected),
+                (None, Some(_)) => true,
+                _ => false,
+            },
+            LabelOp::Gte => match (actual.and_then(LabelValue::as_f64), self.value.as_ref().and_then(LabelValue::as_f64)) {
+                (Some(a), Some(expected)) => a >= expected,
+                _ => false,
+            },
+            LabelOp::Lte => match (actual.and_then(LabelValue::as_f64), self.value.as_ref().and_then(LabelValue::as_f64)) {
+                (Some(a), Some(expected)) => a <= expected,
+                _ => false,
+            },
+            LabelOp::In => match (actual, &self.value) {
+                (Some(a), Some(LabelValue::List(candidates))) => {
+                    candidates.iter().any(|c| values_equal(a, c))
+                }
+                _ => false,
+            },
+        }
+    }
+
+    /// Returns true if this predicate explicitly requires `label == value` (or `label in [value]`).
+    /// Used by [`GoalKind::ReserveSpecialized`] to recognize units that genuinely need a scarce
+    /// capability vs. units that are agnostic to it.
+    pub fn requires_capability(&self, label: &str, value: &LabelValue) -> bool {
+        if self.label != label {
+            return false;
+        }
+        match self.op {
+            LabelOp::Eq => self
+                .value
+                .as_ref()
+                .is_some_and(|expected| values_equal(expected, value)),
+            LabelOp::In => match &self.value {
+                Some(LabelValue::List(items)) => {
+                    items.len() == 1 && values_equal(&items[0], value)
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+}
+
+pub(crate) fn values_equal(a: &LabelValue, b: &LabelValue) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a.as_f64(), b.as_f64()) {
+        (Some(x), Some(y)) => (x - y).abs() <= 1e-9,
+        _ => false,
+    }
+}
+
+impl fmt::Display for LabelExpr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (self.op, &self.value) {
+            (LabelOp::Exists, _) => write!(f, "exists({})", self.label),
+            (LabelOp::Eq, Some(v)) => write!(f, "{} == {v}", self.label),
+            (LabelOp::Ne, Some(v)) => write!(f, "{} != {v}", self.label),
+            (LabelOp::Gte, Some(v)) => write!(f, "{} >= {v}", self.label),
+            (LabelOp::Lte, Some(v)) => write!(f, "{} <= {v}", self.label),
+            (LabelOp::In, Some(v)) => write!(f, "{} in {v}", self.label),
+            (op, None) => write!(f, "{} {:?}", self.label, op),
+        }
+    }
+}
+
+/// Unit affinity toward a specific target or scope item.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PreferenceSpec {
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub scope_value: Option<String>,
+    pub score: f64,
+}
+
+/// Hard placement constraints that every feasible solution must satisfy.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ConstraintSpec {
+    /// Limits resource usage on each target (or aggregated over a scope).
+    Capacity {
+        resource: String,
+        #[serde(default)]
+        max_utilization: Option<f64>,
+        #[serde(default)]
+        max_absolute: Option<f64>,
+        #[serde(default)]
+        scope: Option<String>,
+    },
+    /// Limits how many units sharing the same `group` value may land on one target or scope item.
+    Spread {
+        group: String,
+        #[serde(default)]
+        max_per_target: Option<usize>,
+        #[serde(default)]
+        scope: Option<String>,
+        #[serde(default)]
+        max_per_scope: Option<usize>,
+    },
+    /// Requires all units sharing the same `group` value to be placed on the same target or scope item.
+    Colocate {
+        group: String,
+        #[serde(default)]
+        scope: Option<String>,
+    },
+    /// Evacuates and forbids placing any unit onto the listed targets.
+    Drain { targets: Vec<String> },
+}
+
+/// Formula used by [`GoalKind::Balance`] to measure utilization imbalance across targets.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BalanceFormula {
+    /// Sum of absolute deviations from mean utilization.
+    Linear,
+    /// Sum of squared utilizations (penalizes hot spots more strongly).
+    #[default]
+    Squares,
+    /// Peak utilization across all targets.
+    Max,
+}
+
+/// Tiered optimization objective. Lower `priority` tiers always win lexicographically;
+/// `weight` trades off goals within the same priority tier.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct GoalSpec {
+    #[serde(default)]
+    pub priority: u32,
+    #[serde(default = "default_weight")]
+    pub weight: f64,
+    #[serde(flatten)]
+    pub kind: GoalKind,
+}
+
+fn default_weight() -> f64 {
+    1.0
+}
+
+fn default_secondary_penalty() -> f64 {
+    10.0
+}
+
+fn default_last_resort_penalty() -> f64 {
+    1000.0
+}
+
+fn default_reserve_penalty() -> f64 {
+    10.0
+}
+
+/// Built-in optimization goal kinds.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum GoalKind {
+    /// Penalizes placing units onto `secondary` or `last_resort` targets so fallback devices stay
+    /// idle unless preferred targets cannot satisfy constraints.
+    LastResort {
+        #[serde(default = "default_secondary_penalty")]
+        secondary_penalty: f64,
+        #[serde(default = "default_last_resort_penalty")]
+        last_resort_penalty: f64,
+    },
+    /// Penalizes placing a unit onto a target carrying a scarce capability (`label == value`) when
+    /// the unit does NOT explicitly require that capability (e.g. keeping Windows or GPU boxes free
+    /// from OS-agnostic/CPU-only tasks).
+    ReserveSpecialized {
+        label: String,
+        value: LabelValue,
+        #[serde(default = "default_reserve_penalty")]
+        penalty: f64,
+    },
+    /// Rewards matching unit `prefer` target/scope affinities (minimizes `-affinity_sum`).
+    Affinity,
+    /// Minimizes utilization imbalance for `resource` across targets.
+    Balance {
+        resource: String,
+        #[serde(default)]
+        formula: BalanceFormula,
+    },
+    /// Minimizes the number of active targets hosting at least one unit.
+    Pack,
+    /// Minimizes the number of already-assigned units moved away from their initial target.
+    MinimizeMovement,
+}

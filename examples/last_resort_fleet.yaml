@@ -1,0 +1,47 @@
+version: 1
+mode: place_pending
+
+targets:
+  pc-1:
+    capacity: { cpu: 8, ram_gb: 32, threads: 4 }
+    labels: { os: linux }
+  pc-2:
+    capacity: { cpu: 8, ram_gb: 32, threads: 4 }
+    labels: { os: linux }
+  pc-3:
+    capacity: { cpu: 8, ram_gb: 32, threads: 4 }
+    labels: { os: macos }
+  pc-4:
+    capacity: { cpu: 8, ram_gb: 32, threads: 4 }
+    labels: { os: linux }
+  cloud-overflow:
+    capacity: { cpu: 32, ram_gb: 128, threads: 16 }
+    labels: { os: linux }
+    tier: last_resort
+
+units:
+  thread-01: { demand: { cpu: 4, ram_gb: 8, threads: 1 } }
+  thread-02: { demand: { cpu: 4, ram_gb: 8, threads: 1 } }
+  thread-03: { demand: { cpu: 4, ram_gb: 8, threads: 1 } }
+  thread-04: { demand: { cpu: 4, ram_gb: 8, threads: 1 } }
+  thread-05: { demand: { cpu: 4, ram_gb: 8, threads: 1 } }
+  thread-06: { demand: { cpu: 4, ram_gb: 8, threads: 1 } }
+
+constraints:
+  - kind: capacity
+    resource: cpu
+    max_utilization: 1.0
+  - kind: capacity
+    resource: ram_gb
+    max_utilization: 1.0
+  - kind: capacity
+    resource: threads
+    max_utilization: 1.0
+
+goals:
+  - priority: 0
+    kind: last_resort
+  - priority: 1
+    kind: balance
+    resource: cpu
+    formula: squares

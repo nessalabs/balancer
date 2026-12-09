@@ -1,0 +1,72 @@
+version: 1
+mode: place_pending
+
+targets:
+  linux-a:
+    capacity: { cpu: 16, ram_gb: 64, threads: 8 }
+    labels: { os: linux, gpu: false }
+  linux-gpu:
+    capacity: { cpu: 16, ram_gb: 64, threads: 8 }
+    labels: { os: linux, gpu: true }
+  mac-studio:
+    capacity: { cpu: 12, ram_gb: 64, threads: 6 }
+    labels: { os: macos, gpu: true }
+  win-box:
+    capacity: { cpu: 12, ram_gb: 32, threads: 4 }
+    labels: { os: windows, gpu: false }
+  cloud-fallback:
+    capacity: { cpu: 32, ram_gb: 128, threads: 16 }
+    labels: { os: linux, gpu: true }
+    tier: last_resort
+
+units:
+  chat-generic-1:
+    demand: { cpu: 2, ram_gb: 4, threads: 1 }
+  chat-generic-2:
+    demand: { cpu: 2, ram_gb: 4, threads: 1 }
+  win-driver-test:
+    demand: { cpu: 4, ram_gb: 8, threads: 1 }
+    require:
+      - { label: os, op: eq, value: windows }
+  xcode-archive:
+    demand: { cpu: 6, ram_gb: 16, threads: 1 }
+    require:
+      - { label: os, op: eq, value: macos }
+  local-embed-eval:
+    demand: { cpu: 4, ram_gb: 16, threads: 1 }
+    require:
+      - { label: gpu, op: eq, value: true }
+
+constraints:
+  - kind: capacity
+    resource: cpu
+    max_utilization: 0.90
+  - kind: capacity
+    resource: ram_gb
+    max_utilization: 0.90
+  - kind: capacity
+    resource: threads
+    max_utilization: 1.0
+
+goals:
+  - priority: 0
+    kind: last_resort
+  - priority: 1
+    kind: reserve_specialized
+    label: os
+    value: windows
+    penalty: 50
+  - priority: 1
+    kind: reserve_specialized
+    label: os
+    value: macos
+    penalty: 40
+  - priority: 1
+    kind: reserve_specialized
+    label: gpu
+    value: true
+    penalty: 20
+  - priority: 2
+    kind: balance
+    resource: cpu
+    formula: squares
