@@ -6,6 +6,8 @@ fn run_vrptw_cli(args: &[String]) {
     let path = PathBuf::from(&args[0]);
     let timeout_ms: u64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(2000);
     let limit: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(10);
+    let threads: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1);
+    let sol_out: Option<PathBuf> = args.get(4).map(PathBuf::from);
 
     let mut files: Vec<PathBuf> = if path.is_file() {
         vec![path]
@@ -42,6 +44,7 @@ fn run_vrptw_cli(args: &[String]) {
         let cfg = VrptwConfig {
             time_limit: Duration::from_millis(timeout_ms),
             seed: 1,
+            threads,
             ..VrptwConfig::default()
         };
         let sol = solve_vrptw(&inst, &cfg);
@@ -49,6 +52,18 @@ fn run_vrptw_cli(args: &[String]) {
             Ok(vc) => {
                 assert_eq!(vc, sol.cost, "VRPTW cost mismatch on {}", inst.name);
                 valid += 1;
+                if let Some(ref out_p) = sol_out {
+                    let mut buf = String::new();
+                    for (idx, r) in sol.routes.iter().enumerate() {
+                        buf.push_str(&format!("Route #{}:", idx + 1));
+                        for &u in r {
+                            buf.push_str(&format!(" {u}"));
+                        }
+                        buf.push('\n');
+                    }
+                    buf.push_str(&format!("Cost {vc}\n"));
+                    let _ = std::fs::write(out_p, buf);
+                }
                 println!(
                     "{:<42} {:>4} {:>4} {:>10} {:>6} {:>6.0}ms {:>7}",
                     inst.name,

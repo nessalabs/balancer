@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const EPS: f64 = 1e-6;
@@ -353,6 +354,7 @@ pub struct VrptwConfig {
     pub nb_elite: usize,
     pub nb_close: usize,
     pub target_feasible: f64,
+    pub threads: usize,
 }
 
 impl Default for VrptwConfig {
@@ -365,6 +367,7 @@ impl Default for VrptwConfig {
             nb_elite: 4,
             nb_close: 5,
             target_feasible: 0.20,
+            threads: 1,
         }
     }
 }
@@ -469,6 +472,7 @@ impl VrptwLocalSearch {
             self.order.swap(i, j);
         }
 
+        let mut last_ss_clock: u64 = 0;
         for loop_id in 0..48 {
             let mut moved = false;
             for oi in 0..m {
@@ -497,6 +501,13 @@ impl VrptwLocalSearch {
                 if !u_moved {
                     self.clock += 1;
                     self.node_tested[u] = self.clock;
+                }
+            }
+            if !moved {
+                let prev_ss = last_ss_clock;
+                last_ss_clock = self.clock;
+                if self.try_swap_star_vrptw(inst, routes, pen_cap, pen_tw, prev_ss) {
+                    moved = true;
                 }
             }
             if !moved {
@@ -757,6 +768,188 @@ impl VrptwLocalSearch {
             return true;
         }
         routes[r].swap(pu, pv);
+        false
+    }
+
+    /// VRPTW SWAP*: uses O(1) `TimeWarpSeq` prefix/suffix top-3 insertion caches as a fast
+    /// filter per route pair `(r1, r2)`, then verifies exact `eval_route_seq` before committing.
+    fn try_swap_star_vrptw(
+        &mut self,
+        inst: &VrptwInstance,
+        routes: &mut [Vec<usize>],
+        pen_cap: f64,
+        pen_tw: f64,
+        prev_ss_clock: u64,
+    ) -> bool {
+        let nr = routes.len();
+        let cap = inst.capacity;
+        let active: Vec<usize> = (0..nr).filter(|&r| !routes[r].is_empty()).collect();
+        if active.len() < 2 {
+            return false;
+        }
+
+        let use_sectors = active.len() > 18;
+        let mut sectors = vec![(0.0_f64, 0.0_f64); nr];
+        if use_sectors {
+            for &r in &active {
+                let mut min_a = f64::INFINITY;
+                let mut max_a = f64::NEG_INFINITY;
+                for &u in &routes[r] {
+                    let a = inst.polar_angle[u];
+                    if a < min_a {
+                        min_a = a;
+                    }
+                    if a > max_a {
+                        max_a = a;
+                    }
+                }
+                sectors[r] = (min_a, max_a);
+            }
+        }
+
+        let mut best_u_r2: Vec<[(f64, usize); 3]> = Vec::new();
+        let mut best_v_r1: Vec<[(f64, usize); 3]> = Vec::new();
+        let mut rem_r1: Vec<f64> = Vec::new();
+        let mut rem_r2: Vec<f64> = Vec::new();
+
+        for (i, &r1) in active.iter().enumerate() {
+            let m1 = self.route_mod[r1];
+            for &r2 in active.iter().skip(i + 1) {
+                if prev_ss_clock > 0 && m1 <= prev_ss_clock && self.route_mod[r2] <= prev_ss_clock {
+                    continue;
+                }
+                if use_sectors {
+                    let (a1, b1) = sectors[r1];
+                    let (a2, b2) = sectors[r2];
+                    if b1 < a2 - 0.25 || b2 < a1 - 0.25 {
+                        continue;
+                    }
+                }
+                let len1 = routes[r1].len();
+                let len2 = routes[r2].len();
+                let c1_orig = self.route_summary[r1].penalized_cost(cap, pen_cap, pen_tw);
+                let c2_orig = self.route_summary[r2].penalized_cost(cap, pen_cap, pen_tw);
+                let orig_sum = c1_orig + c2_orig;
+
+                rem_r1.clear();
+                for p in 0..len1 {
+                    let seq = if len1 == 1 {
+                        TimeWarpSeq::default()
+                    } else {
+                        TimeWarpSeq::concat(inst, self.pref[r1][p], self.suff[r1][p + 1])
+                    };
+                    rem_r1.push(seq.penalized_cost(cap, pen_cap, pen_tw) - c1_orig);
+                }
+                rem_r2.clear();
+                for p in 0..len2 {
+                    let seq = if len2 == 1 {
+                        TimeWarpSeq::default()
+                    } else {
+                        TimeWarpSeq::concat(inst, self.pref[r2][p], self.suff[r2][p + 1])
+                    };
+                    rem_r2.push(seq.penalized_cost(cap, pen_cap, pen_tw) - c2_orig);
+                }
+
+                // Top-3 insertion deltas of each u in r1 into r2 (ignoring capacity/tw interaction with removed v).
+                best_u_r2.clear();
+                best_u_r2.resize(len1, [(f64::INFINITY, 0); 3]);
+                for (pu, &u) in routes[r1].iter().enumerate() {
+                    let su = TimeWarpSeq::single(inst, u);
+                    let top = &mut best_u_r2[pu];
+                    for k in 0..=len2 {
+                        let cand = TimeWarpSeq::concat(
+                            inst,
+                            TimeWarpSeq::concat(inst, self.pref[r2][k], su),
+                            self.suff[r2][k],
+                        );
+                        let delta = cand.penalized_cost(cap, pen_cap, pen_tw) - c2_orig;
+                        if delta < top[0].0 {
+                            top[2] = top[1];
+                            top[1] = top[0];
+                            top[0] = (delta, k);
+                        } else if delta < top[1].0 {
+                            top[2] = top[1];
+                            top[1] = (delta, k);
+                        } else if delta < top[2].0 {
+                            top[2] = (delta, k);
+                        }
+                    }
+                }
+
+                best_v_r1.clear();
+                best_v_r1.resize(len2, [(f64::INFINITY, 0); 3]);
+                for (pv, &v) in routes[r2].iter().enumerate() {
+                    let sv = TimeWarpSeq::single(inst, v);
+                    let top = &mut best_v_r1[pv];
+                    for k in 0..=len1 {
+                        let cand = TimeWarpSeq::concat(
+                            inst,
+                            TimeWarpSeq::concat(inst, self.pref[r1][k], sv),
+                            self.suff[r1][k],
+                        );
+                        let delta = cand.penalized_cost(cap, pen_cap, pen_tw) - c1_orig;
+                        if delta < top[0].0 {
+                            top[2] = top[1];
+                            top[1] = top[0];
+                            top[0] = (delta, k);
+                        } else if delta < top[1].0 {
+                            top[2] = top[1];
+                            top[1] = (delta, k);
+                        } else if delta < top[2].0 {
+                            top[2] = (delta, k);
+                        }
+                    }
+                }
+
+                let mut best_est = -EPS;
+                let mut best_cand: Option<(usize, usize, usize, usize)> = None;
+                for pu in 0..len1 {
+                    for pv in 0..len2 {
+                        let mut ins_u = (f64::INFINITY, pv);
+                        for &(dc, k) in &best_u_r2[pu] {
+                            if k != pv && k != pv + 1 {
+                                ins_u = (dc, k);
+                                break;
+                            }
+                        }
+                        let mut ins_v = (f64::INFINITY, pu);
+                        for &(dc, k) in &best_v_r1[pv] {
+                            if k != pu && k != pu + 1 {
+                                ins_v = (dc, k);
+                                break;
+                            }
+                        }
+                        let est = rem_r1[pu] + rem_r2[pv] + ins_u.0 + ins_v.0;
+                        if est < best_est {
+                            best_est = est;
+                            best_cand = Some((pu, pv, ins_u.1, ins_v.1));
+                        }
+                    }
+                }
+
+                if let Some((pu, pv, ins_u_pos, ins_v_pos)) = best_cand {
+                    let u = routes[r1][pu];
+                    let v = routes[r2][pv];
+                    let mut nr1 = routes[r1].clone();
+                    let mut nr2 = routes[r2].clone();
+                    nr1.remove(pu);
+                    let adj_v = if ins_v_pos > pu { ins_v_pos - 1 } else { ins_v_pos };
+                    nr1.insert(adj_v, v);
+                    nr2.remove(pv);
+                    let adj_u = if ins_u_pos > pv { ins_u_pos - 1 } else { ins_u_pos };
+                    nr2.insert(adj_u, u);
+                    let exact_new = eval_route_seq(inst, &nr1).penalized_cost(cap, pen_cap, pen_tw)
+                        + eval_route_seq(inst, &nr2).penalized_cost(cap, pen_cap, pen_tw);
+                    if exact_new + EPS < orig_sum {
+                        routes[r1] = nr1;
+                        routes[r2] = nr2;
+                        self.sync_route(inst, routes, r1);
+                        self.sync_route(inst, routes, r2);
+                        return true;
+                    }
+                }
+            }
+        }
         false
     }
 }
@@ -1192,12 +1385,18 @@ fn construct_greedy_vrptw(
     routes
 }
 
-/// Solves an asymmetric VRPTW instance using HGS + O(1) Time-Warp LS + SISRs.
-pub fn solve_vrptw(inst: &VrptwInstance, cfg: &VrptwConfig) -> VrptwSolution {
+type SharedVrptwBest = Arc<Mutex<(i64, Vec<Vec<usize>>)>>;
+
+fn solve_vrptw_island(
+    inst: &VrptwInstance,
+    cfg: &VrptwConfig,
+    seed: u64,
+    shared_best: Option<&SharedVrptwBest>,
+) -> VrptwSolution {
     let start = Instant::now();
     let n = inst.num_nodes;
     let m = inst.num_customers();
-    let mut rng = cfg.seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut rng = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
 
     // Scale initial penalties to the instance's travel-time magnitude.
     let avg_edge: f64 = if m > 0 {
@@ -1362,6 +1561,25 @@ pub fn solve_vrptw(inst: &VrptwInstance, cfg: &VrptwConfig) -> VrptwSolution {
             }
         }
 
+        if let Some(sh) = shared_best
+            && iterations.is_multiple_of(50)
+            && let Ok(mut guard) = sh.lock()
+        {
+            if best_cost < guard.0 {
+                guard.0 = best_cost;
+                guard.1 = best_routes.clone();
+            } else if guard.0 < best_cost && !guard.1.is_empty() {
+                best_cost = guard.0;
+                best_routes = guard.1.clone();
+                feas_pop.push(VrptwIndiv::from_routes(
+                    inst,
+                    best_routes.clone(),
+                    pen_cap,
+                    pen_tw,
+                ));
+            }
+        }
+
         if rec_tot >= 80 {
             let fc = (rec_cap_feas as f64) / (rec_tot as f64);
             let ft = (rec_tw_feas as f64) / (rec_tot as f64);
@@ -1391,6 +1609,47 @@ pub fn solve_vrptw(inst: &VrptwInstance, cfg: &VrptwConfig) -> VrptwSolution {
         routes: best_routes,
         cost: best_cost,
         iterations,
+        elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+    }
+}
+
+/// Solves an asymmetric VRPTW instance using HGS + O(1) Time-Warp LS + SWAP* + SISRs
+/// (single-core when `cfg.threads <= 1`, or cooperative parallel islands when `cfg.threads > 1`).
+pub fn solve_vrptw(inst: &VrptwInstance, cfg: &VrptwConfig) -> VrptwSolution {
+    let threads = cfg.threads.max(1);
+    if threads == 1 {
+        return solve_vrptw_island(inst, cfg, cfg.seed, None);
+    }
+
+    let start = Instant::now();
+    let shared_best = Arc::new(Mutex::new((i64::MAX, Vec::<Vec<usize>>::new())));
+    let mut total_iters = 0usize;
+
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(threads);
+        for tid in 0..threads {
+            let sh = Arc::clone(&shared_best);
+            let island_seed = cfg.seed.wrapping_add((tid as u64).wrapping_mul(1009));
+            handles.push(s.spawn(move || solve_vrptw_island(inst, cfg, island_seed, Some(&sh))));
+        }
+        for h in handles {
+            if let Ok(sol) = h.join() {
+                total_iters += sol.iterations;
+                if let Ok(mut guard) = shared_best.lock()
+                    && sol.cost < guard.0
+                {
+                    guard.0 = sol.cost;
+                    guard.1 = sol.routes;
+                }
+            }
+        }
+    });
+
+    let guard = shared_best.lock().unwrap();
+    VrptwSolution {
+        routes: guard.1.clone(),
+        cost: guard.0,
+        iterations: total_iters,
         elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
     }
 }

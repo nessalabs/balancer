@@ -99,7 +99,8 @@ All results below were measured with `--release` using the generic `balancer` so
 | **Yang et al. (2012) TB3 SSCFLP** (`p1`–`p20`, up to 80×400) | 20 | 1.0 s | **20 / 20 VALID** | — | **-1.39%** vs. HiGHS (15 s) | `+2.33%` on `p1`–`p15` (30×200–60×300); **-12.56%** on `p16`–`p20` (80×400, beating 15 s HiGHS on 3/5) |
 | **CVRPLIB Uchoa X-instances (Medium)** (`X-n101-k25`–`X-n214-k11`, `balancer-cvrp`) | 25 | 1.0 s | **25 / 25 VALID** | — | **-0.065%** (1T) · **-0.303%** (2T) vs. C++ HGS-CVRP (1 s) | Same CPU, `seed = 1`; HGS + SWAP* + SISRs; **14/25** (1T) and **21/25** (2T) `<=` C++ HGS-CVRP; exact BKS `27,591` on `X-n101-k25` |
 | **CVRPLIB Uchoa X-instances (Large)** (`X-n303-k21`–`X-n1001-k43`, `balancer-cvrp`) | 5 | 3.0 s | **5 / 5 VALID** | — | **-0.715%** (1T) · **-0.777%** (2T) vs. C++ HGS-CVRP (3 s) | `X-n701-k44`: **-1.887%**; `X-n1001-k43`: **-1.347%**; `X-n303-k21`: **-0.447%** (1T) / **-0.565%** (2T) |
-| **EURO-NeurIPS 2022 ORTEC Asymmetric VRPTW** (213–470 custs, `balancer-cvrp --vrptw`) | 10 | 2.0 s | **10 / 10 VALID** | — | **+0.925%** vs. official C++ HGS-VRPTW (2 s) | Real asymmetric road matrices + time windows; beat C++ HGS-VRPTW on **3 / 10** (`n258`: `-1.263%`, `n458`: `-0.010%`, `n470`: `-1.733%`) |
+| **EURO-NeurIPS 2022 ORTEC Asymmetric VRPTW** (213–470 custs, `balancer-cvrp --vrptw`) | 10 | 2.0 s | **10 / 10 VALID** | — | **+0.821%** (2T) vs. official C++ HGS-VRPTW (2 s) | O(1) `TimeWarpSeq` + SWAP* + SISRs; beat C++ HGS-VRPTW on `n470` (`-2.337%`) & `n258` (`-1.392%`); `n254`: `+0.028%`, `n313`: `+0.062%` |
+| **EURO-NeurIPS 2022 Dynamic Dispatch Waves** (`ORTEC-n213-k25`, 8 epochs, official `environment.py`) | 1 | 1.0 s/ep | **OFFICIAL VALID** | — | **-0.294%** vs. C++ HGS-VRPTW (`greedy`) | Rust `regret-350s`: **`344,799`** vs. C++ `greedy` `345,817` and C++ `lazy` `1,682,472` |
 
 ### Head-to-Head vs. Meta Rebalancer 1.0.4 (C++ PyPI Wheel)
 
@@ -109,6 +110,7 @@ All comparisons use the exact same problem instances, objective functions, and i
 |---|---:|---:|---:|---:|
 | **500 hosts × 5,000 tasks** (2D `Squares`, 2 s) | `301.41` (Cauchy–Schwarz LB) | `378.15` (+25.46%, `2,058 ms`) | **`301.71`** (**+0.10%**, `2,002 ms`) | **`304.13`** (**+0.90%**, **`9.8 ms`**) |
 | **2,000 hosts × 25,000 tasks** (2D `Squares`, 2 s) | `1,204.42` (Cauchy–Schwarz LB) | `1,984.86` (+64.80%, `2,242 ms`) | **`1,209.64`** (**+0.43%**, **`154.8 ms`**) | **`1,212.69`** (**+0.69%**, **`119.9 ms`**) |
+| **Multi-Constraint Shard Allocation** (`200` hosts / `20` racks / `2,000` shards / `100` groups, host CPU + rack net + rack spread $\le 2$, 2 s) | `88.00` (Cauchy–Schwarz LB) | `92.14` (+4.71%, `2,056 ms`, `VALID`) | **`88.02`** (**+0.02%**, `2,003 ms`, `VALID`) | — |
 | **1D Bin Packing** (`5 × 120` items, `cap=150`, 1 s) | `246` total bins (exact LB) | `250` bins (`+4` extra, `+1.63%`, `1/5` exact) | **`246` bins** (**`+0` extra, `+0.00%`, `5/5` exact**) | — |
 
 ### Scale & Online Streaming Latency (2-core Linux VM)
