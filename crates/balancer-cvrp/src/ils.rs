@@ -813,8 +813,8 @@ fn local_search_dirty(
             let d_pv_v = st.d_prev[v];
             let d_v_nv = st.d_next[v];
 
-            // 1. Relocate u after v (uses cached duv and d_v_nv -> only 1 dist call!)
-            if nv != u {
+            // 1. Relocate u after v (exact bound: d(u, nv) >= 0 => skip sqrt if rem_u + duv - d_v_nv >= 0)
+            if nv != u && rem_u + duv - d_v_nv < 0 {
                 let add_after_v = duv + cache.dist(inst, u, nv) - d_v_nv;
                 let delta = (rem_u + add_after_v) as i64;
                 if delta < 0 {
@@ -864,6 +864,10 @@ fn local_search_dirty(
                                         } else {
                                             st.d_next[z]
                                         };
+                                        let lb = delta + (rem_w + w_cdist[wi] - d_z_nz) as i64;
+                                        if lb >= 0 {
+                                            continue;
+                                        }
                                         let add_w = w_cdist[wi] + cache.dist(inst, w, nz) - d_z_nz;
                                         let total_d = delta + (rem_w + add_w) as i64;
                                         if total_d < 0
@@ -908,21 +912,42 @@ fn local_search_dirty(
                 }
             }
 
-            // 2. Swap u and v
+            // 2. Swap u and v (with exact incremental lower-bound exits to skip unnecessary sqrts)
             if ru == rv || (st.r_load[ru] - du + dv <= cap && st.r_load[rv] - dv + du <= cap) {
                 let delta: i64 = if nu == v {
-                    (cache.dist(inst, pu, v) + cache.dist(inst, u, nv) - d_pu_u - d_v_nv) as i64
+                    let budget = d_pu_u + d_v_nv;
+                    let d1 = cache.dist(inst, pu, v);
+                    if d1 >= budget {
+                        0
+                    } else {
+                        (d1 + cache.dist(inst, u, nv) - budget) as i64
+                    }
                 } else if nv == u {
-                    (cache.dist(inst, pv, u) + cache.dist(inst, v, nu) - d_pv_v - d_u_nu) as i64
+                    let budget = d_pv_v + d_u_nu;
+                    let d1 = cache.dist(inst, pv, u);
+                    if d1 >= budget {
+                        0
+                    } else {
+                        (d1 + cache.dist(inst, v, nu) - budget) as i64
+                    }
                 } else {
-                    (cache.dist(inst, pu, v)
-                        + cache.dist(inst, v, nu)
-                        + cache.dist(inst, pv, u)
-                        + cache.dist(inst, u, nv)
-                        - d_pu_u
-                        - d_u_nu
-                        - d_pv_v
-                        - d_v_nv) as i64
+                    let budget = d_pu_u + d_u_nu + d_pv_v + d_v_nv;
+                    let d1 = cache.dist(inst, pu, v);
+                    if d1 >= budget {
+                        0
+                    } else {
+                        let d12 = d1 + cache.dist(inst, pv, u);
+                        if d12 >= budget {
+                            0
+                        } else {
+                            let d123 = d12 + cache.dist(inst, v, nu);
+                            if d123 >= budget {
+                                0
+                            } else {
+                                (d123 + cache.dist(inst, u, nv) - budget) as i64
+                            }
+                        }
+                    }
                 };
                 if delta < 0 {
                     if nu == v {
@@ -946,12 +971,25 @@ fn local_search_dirty(
                 }
             }
 
-            // 3. Or-opt-2: relocate pair (u, nu) after v
+            // 3. Or-opt-2: relocate pair (u, nu) after v (exact bound skips sqrt on impossible moves)
             if nu != 0 && v != nu && nv != u && (ru == rv || st.r_load[rv] + d_pair <= cap) {
-                let add_fwd = duv + cache.dist(inst, nu, nv) - d_v_nv;
-                let add_rev = cache.dist(inst, v, nu) + cache.dist(inst, u, nv) - d_v_nv;
-                if rem_pair + add_fwd < 0 || rem_pair + add_rev < 0 {
-                    let rev = add_rev < add_fwd;
+                let fwd_d = if rem_pair + duv - d_v_nv < 0 {
+                    rem_pair + duv + cache.dist(inst, nu, nv) - d_v_nv
+                } else {
+                    0
+                };
+                let rev_d = if rem_pair - d_v_nv < 0 {
+                    let d_v_nu = cache.dist(inst, v, nu);
+                    if rem_pair + d_v_nu - d_v_nv < 0 {
+                        rem_pair + d_v_nu + cache.dist(inst, u, nv) - d_v_nv
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                if fwd_d < 0 || rev_d < 0 {
+                    let rev = rev_d < fwd_d;
                     let (op, _, _) = st.remove_node(inst, cache, u, undo);
                     let (_, on2, _) = st.remove_node(inst, cache, nu, undo);
                     if rev {
@@ -971,73 +1009,83 @@ fn local_search_dirty(
                 }
             }
 
-            // 4. Swap-2-1: swap (u, nu) with v (inter-route)
-            if ru != rv
+            // 4. Swap-2-1: swap (u, nu) with v (inter-route, checked on top-12 neighbors with early exit)
+            if idx < 12
+                && ru != rv
                 && nu != 0
                 && st.r_load[ru] - d_pair + dv <= cap
                 && st.r_load[rv] - dv + d_pair <= cap
             {
-                let base = cache.dist(inst, pu, v) + cache.dist(inst, v, nnu)
-                    - d_pu_u
-                    - st.d_next[nu]
-                    - d_pv_v
-                    - d_v_nv;
-                let delta_fwd = (base + cache.dist(inst, pv, u) + cache.dist(inst, nu, nv)) as i64;
-                let delta_rev = (base + cache.dist(inst, pv, nu) + cache.dist(inst, u, nv)) as i64;
-                if delta_fwd < 0 || delta_rev < 0 {
-                    let rev = delta_rev < delta_fwd;
-                    st.remove_node(inst, cache, u, undo);
-                    st.remove_node(inst, cache, nu, undo);
-                    st.remove_node(inst, cache, v, undo);
-                    st.insert_after(inst, cache, v, ru, pu, undo);
-                    if rev {
-                        st.insert_after(inst, cache, nu, rv, pv, undo);
-                        st.insert_after(inst, cache, u, rv, nu, undo);
-                    } else {
-                        st.insert_after(inst, cache, u, rv, pv, undo);
-                        st.insert_after(inst, cache, nu, rv, u, undo);
+                let budget = d_pu_u + st.d_next[nu] + d_pv_v + d_v_nv;
+                let d_a = cache.dist(inst, pu, v);
+                if d_a < budget {
+                    let d_ab = d_a + cache.dist(inst, v, nnu);
+                    if d_ab < budget {
+                        let base = d_ab - budget;
+                        let delta_fwd =
+                            (base + cache.dist(inst, pv, u) + cache.dist(inst, nu, nv)) as i64;
+                        let delta_rev =
+                            (base + cache.dist(inst, pv, nu) + cache.dist(inst, u, nv)) as i64;
+                        if delta_fwd < 0 || delta_rev < 0 {
+                            let rev = delta_rev < delta_fwd;
+                            st.remove_node(inst, cache, u, undo);
+                            st.remove_node(inst, cache, nu, undo);
+                            st.remove_node(inst, cache, v, undo);
+                            st.insert_after(inst, cache, v, ru, pu, undo);
+                            if rev {
+                                st.insert_after(inst, cache, nu, rv, pv, undo);
+                                st.insert_after(inst, cache, u, rv, nu, undo);
+                            } else {
+                                st.insert_after(inst, cache, u, rv, pv, undo);
+                                st.insert_after(inst, cache, nu, rv, u, undo);
+                            }
+                            frontier.mark_neighborhood(st, u);
+                            frontier.mark_neighborhood(st, nu);
+                            frontier.mark_neighborhood(st, v);
+                            moves_guard += 1;
+                            break;
+                        }
                     }
-                    frontier.mark_neighborhood(st, u);
-                    frontier.mark_neighborhood(st, nu);
-                    frontier.mark_neighborhood(st, v);
-                    moves_guard += 1;
-                    break;
                 }
             }
 
-            // 5. Swap-2-2: swap (u, nu) with (v, nv) (inter-route)
-            if ru != rv && nu != 0 && nv != 0 {
+            // 5. Swap-2-2: swap (u, nu) with (v, nv) (inter-route, top-12 neighbors with early exit)
+            if idx < 12 && ru != rv && nu != 0 && nv != 0 {
                 let d_v2 = dv + inst.demands[nv];
                 if st.r_load[ru] - d_pair + d_v2 <= cap && st.r_load[rv] - d_v2 + d_pair <= cap {
-                    let nnv = st.next[nv];
-                    let delta = (cache.dist(inst, pu, v) + cache.dist(inst, nv, nnu)
-                        - d_pu_u
-                        - st.d_next[nu]
-                        + cache.dist(inst, pv, u)
-                        + cache.dist(inst, nu, nnv)
-                        - d_pv_v
-                        - st.d_next[nv]) as i64;
-                    if delta < 0 {
-                        st.remove_node(inst, cache, u, undo);
-                        st.remove_node(inst, cache, nu, undo);
-                        st.remove_node(inst, cache, v, undo);
-                        st.remove_node(inst, cache, nv, undo);
-                        st.insert_after(inst, cache, v, ru, pu, undo);
-                        st.insert_after(inst, cache, nv, ru, v, undo);
-                        st.insert_after(inst, cache, u, rv, pv, undo);
-                        st.insert_after(inst, cache, nu, rv, u, undo);
-                        frontier.mark_neighborhood(st, u);
-                        frontier.mark_neighborhood(st, nu);
-                        frontier.mark_neighborhood(st, v);
-                        frontier.mark_neighborhood(st, nv);
-                        moves_guard += 1;
-                        break;
+                    let budget = d_pu_u + st.d_next[nu] + d_pv_v + st.d_next[nv];
+                    let d1 = cache.dist(inst, pu, v);
+                    if d1 < budget {
+                        let d12 = d1 + cache.dist(inst, pv, u);
+                        if d12 < budget {
+                            let d123 = d12 + cache.dist(inst, nv, nnu);
+                            if d123 < budget {
+                                let nnv = st.next[nv];
+                                let delta = (d123 + cache.dist(inst, nu, nnv) - budget) as i64;
+                                if delta < 0 {
+                                    st.remove_node(inst, cache, u, undo);
+                                    st.remove_node(inst, cache, nu, undo);
+                                    st.remove_node(inst, cache, v, undo);
+                                    st.remove_node(inst, cache, nv, undo);
+                                    st.insert_after(inst, cache, v, ru, pu, undo);
+                                    st.insert_after(inst, cache, nv, ru, v, undo);
+                                    st.insert_after(inst, cache, u, rv, pv, undo);
+                                    st.insert_after(inst, cache, nu, rv, u, undo);
+                                    frontier.mark_neighborhood(st, u);
+                                    frontier.mark_neighborhood(st, nu);
+                                    frontier.mark_neighborhood(st, v);
+                                    frontier.mark_neighborhood(st, nv);
+                                    moves_guard += 1;
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
             }
 
-            // 6. Intra-route 2-opt (O(1) ordering check via st.pos!)
-            if ru == rv && nu != 0 && nu != v && st.pos[v] > st.pos[u] {
+            // 6. Intra-route 2-opt (exact bound: skip sqrt if duv >= d_u_nu + d_v_nv!)
+            if ru == rv && nu != 0 && nu != v && st.pos[v] > st.pos[u] && duv < d_u_nu + d_v_nv {
                 let delta = (duv + cache.dist(inst, nu, nv) - d_u_nu - d_v_nv) as i64;
                 if delta < 0 {
                     apply_intra_2opt(inst, cache, st, nu, v, delta, undo, frontier);
@@ -1046,27 +1094,32 @@ fn local_search_dirty(
                 }
             }
 
-            // 7. Inter-route 2-opt* (BOTH straight AND reversed orientations in O(1) via cum_load!)
+            // 7. Inter-route 2-opt* (BOTH orientations with exact sqrt-skipping bounds!)
             if ru != rv {
                 let load_u_head = st.cum_load[u];
                 let load_u_tail = st.r_load[ru] - load_u_head;
                 let load_v_head = st.cum_load[v];
                 let load_v_tail = st.r_load[rv] - load_v_head;
+                let edge_budget = d_u_nu + d_v_nv;
 
                 // 7a. Straight cross: [..=u]+[nv..] and [..=v]+[nu..]
                 if load_u_head + load_v_tail <= cap && load_v_head + load_u_tail <= cap {
-                    let delta = (cache.dist(inst, u, nv) + cache.dist(inst, v, nu)
-                        - d_u_nu
-                        - d_v_nv) as i64;
-                    if delta < 0 {
-                        apply_inter_2opt_star_straight(inst, cache, st, u, v, undo, frontier);
-                        moves_guard += 1;
-                        break;
+                    let d1 = cache.dist(inst, u, nv);
+                    if d1 < edge_budget {
+                        let delta = (d1 + cache.dist(inst, v, nu) - edge_budget) as i64;
+                        if delta < 0 {
+                            apply_inter_2opt_star_straight(inst, cache, st, u, v, undo, frontier);
+                            moves_guard += 1;
+                            break;
+                        }
                     }
                 }
                 // 7b. Reversed cross: [..=u]+rev([..=v]) and rev([nu..])+[nv..]
-                if load_u_head + load_v_head <= cap && load_u_tail + load_v_tail <= cap {
-                    let delta = (duv + cache.dist(inst, nu, nv) - d_u_nu - d_v_nv) as i64;
+                if duv < edge_budget
+                    && load_u_head + load_v_head <= cap
+                    && load_u_tail + load_v_tail <= cap
+                {
+                    let delta = (duv + cache.dist(inst, nu, nv) - edge_budget) as i64;
                     if delta < 0 {
                         apply_inter_2opt_star_reversed(inst, cache, st, u, v, undo, frontier);
                         moves_guard += 1;
@@ -1522,6 +1575,16 @@ fn solve_ils_single(inst: &CvrpInstance, cfg: &HgsConfig, seed: u64) -> CvrpSolu
             }
         }
 
+        // Periodic exact bipartite-component recombination: harvest any disjoint spatial region
+        // where `state` improved over `best_state`, even when `state.total_cost > best_cost`!
+        if iterations.is_multiple_of(256)
+            && let Some(recombined) = recombine_bipartite(inst, &cache, &best_state, &state)
+        {
+            best_cost = recombined.total_cost;
+            best_state = recombined;
+            no_improve = 0;
+        }
+
         if iterations.is_multiple_of(512) {
             frontier.clear();
             try_eliminate_small_routes(inst, &cache, &mut state, &mut undo, &mut frontier);
@@ -1548,4 +1611,151 @@ fn solve_ils_single(inst: &CvrpInstance, cfg: &HgsConfig, seed: u64) -> CvrpSolu
         iterations,
         elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
     }
+}
+
+/// Exact Bipartite-Component Route Recombination in O(N * alpha(N)) time:
+/// builds the overlap graph between routes of `a` and `b` (edge whenever a customer belongs to
+/// route `r_a` in `a` and `r_b` in `b`). Each connected component partitions the exact same
+/// customer subset in both `a` and `b`, so choosing `min(cost_a(C), cost_b(C))` independently
+/// per component is 100% feasible and strictly improves `a` whenever `b` is better in any
+/// disjoint region. Returns `Some(new_state)` iff strictly better than `a`.
+fn recombine_bipartite(
+    inst: &CvrpInstance,
+    cache: &SparseCache,
+    a: &IlsState,
+    b: &IlsState,
+) -> Option<IlsState> {
+    let n = inst.num_nodes;
+    // Map active route indices to dense 0..ra and 0..rb
+    let mut a_id = vec![usize::MAX; a.r_head.len()];
+    let mut a_routes = Vec::new();
+    for r in 0..a.r_head.len() {
+        if a.r_len[r] > 0 {
+            a_id[r] = a_routes.len();
+            a_routes.push(r);
+        }
+    }
+    let mut b_id = vec![usize::MAX; b.r_head.len()];
+    let mut b_routes = Vec::new();
+    for r in 0..b.r_head.len() {
+        if b.r_len[r] > 0 {
+            b_id[r] = b_routes.len();
+            b_routes.push(r);
+        }
+    }
+    let ra = a_routes.len();
+    let rb = b_routes.len();
+    let total_v = ra + rb;
+    if total_v == 0 {
+        return None;
+    }
+
+    // Disjoint-set union over 0..ra (routes of a) and ra..ra+rb (routes of b)
+    let mut parent: Vec<usize> = (0..total_v).collect();
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    for u in 1..n {
+        let va = a_id[a.route_of[u]];
+        let vb = ra + b_id[b.route_of[u]];
+        let pa = find(&mut parent, va);
+        let pb = find(&mut parent, vb);
+        if pa != pb {
+            parent[pb] = pa;
+        }
+    }
+
+    // Accumulate route costs per component for a and b
+    let mut cost_a = vec![0i64; total_v];
+    let mut cost_b = vec![0i64; total_v];
+    for (idx, &r) in a_routes.iter().enumerate() {
+        let root = find(&mut parent, idx);
+        cost_a[root] += a.r_cost[r];
+    }
+    for (idx, &r) in b_routes.iter().enumerate() {
+        let root = find(&mut parent, ra + idx);
+        cost_b[root] += b.r_cost[r];
+    }
+
+    // Check if b strictly beats a on at least one component
+    let mut savings: i64 = 0;
+    for root in 0..total_v {
+        if parent[root] == root && cost_b[root] < cost_a[root] {
+            savings += cost_a[root] - cost_b[root];
+        }
+    }
+    if savings <= 0 {
+        return None;
+    }
+
+    // Assemble the strictly better combined IlsState
+    let mut prev = vec![0usize; n];
+    let mut next = vec![0usize; n];
+    let mut d_prev = vec![0i32; n];
+    let mut d_next = vec![0i32; n];
+    let mut route_of = vec![0usize; n];
+    let mut cum_load = vec![0i32; n];
+    let mut pos = vec![0u16; n];
+    let mut r_head = Vec::with_capacity(ra.max(rb));
+    let mut r_tail = Vec::with_capacity(ra.max(rb));
+    let mut r_load = Vec::with_capacity(ra.max(rb));
+    let mut r_len = Vec::with_capacity(ra.max(rb));
+    let mut r_cost = Vec::with_capacity(ra.max(rb));
+    let mut total_cost = 0i64;
+
+    let mut copy_route = |src: &IlsState, src_r: usize| {
+        let new_r = r_head.len();
+        r_head.push(src.r_head[src_r]);
+        r_tail.push(src.r_tail[src_r]);
+        r_load.push(src.r_load[src_r]);
+        r_len.push(src.r_len[src_r]);
+        r_cost.push(src.r_cost[src_r]);
+        total_cost += src.r_cost[src_r];
+        let mut cur = src.r_head[src_r];
+        while cur != 0 {
+            prev[cur] = src.prev[cur];
+            next[cur] = src.next[cur];
+            d_prev[cur] = src.d_prev[cur];
+            d_next[cur] = src.d_next[cur];
+            route_of[cur] = new_r;
+            cum_load[cur] = src.cum_load[cur];
+            pos[cur] = src.pos[cur];
+            cur = src.next[cur];
+        }
+    };
+
+    for (idx, &r) in a_routes.iter().enumerate() {
+        let root = find(&mut parent, idx);
+        if cost_a[root] <= cost_b[root] {
+            copy_route(a, r);
+        }
+    }
+    for (idx, &r) in b_routes.iter().enumerate() {
+        let root = find(&mut parent, ra + idx);
+        if cost_b[root] < cost_a[root] {
+            copy_route(b, r);
+        }
+    }
+    let _ = cache;
+
+    Some(IlsState {
+        prev,
+        next,
+        d_prev,
+        d_next,
+        route_of,
+        cum_load,
+        pos,
+        r_head,
+        r_tail,
+        r_load,
+        r_len,
+        r_cost,
+        free_routes: Vec::new(),
+        total_cost,
+    })
 }
