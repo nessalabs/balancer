@@ -329,6 +329,7 @@ pub struct CompiledModel {
 
     pub constraints: Vec<CompiledConstraint>,
     pub num_quotas: usize,
+    pub has_hard_quotas: bool,
     /// Inverted index: `quotas_by_target[t]` holds indices into `constraints` for every `Quota`
     /// whose `target_mask[t]` is true.
     pub quotas_by_target: Vec<Vec<usize>>,
@@ -808,6 +809,8 @@ impl CompiledModel {
 
         let mut constraints = Vec::with_capacity(problem.constraints.len());
         let mut num_quotas = 0usize;
+        let mut quota_unit_mask_cache: HashMap<String, Vec<bool>> = HashMap::new();
+        let mut quota_target_mask_cache: HashMap<String, Vec<bool>> = HashMap::new();
         let mut depend_table_sizes: Vec<usize> = Vec::new();
         for c in &problem.constraints {
             match c {
@@ -1163,20 +1166,35 @@ impl CompiledModel {
                             detail: format!("max_share must be in 0.0..=1.0, got {s}"),
                         });
                     }
-                    let unit_mask: Vec<bool> = unit_names
-                        .iter()
-                        .map(|u_name| {
-                            let u_spec = &problem.units[u_name];
-                            where_unit.iter().all(|e| e.matches(u_name, u_spec))
-                        })
-                        .collect();
-                    let target_mask: Vec<bool> = target_names
-                        .iter()
-                        .map(|t_name| {
-                            let t_spec = &problem.targets[t_name];
-                            where_target.iter().all(|e| e.matches(&t_spec.labels))
-                        })
-                        .collect();
+                    let unit_mask_key = format!("{where_unit:?}");
+                    let unit_mask: Vec<bool> =
+                        if let Some(cached) = quota_unit_mask_cache.get(&unit_mask_key) {
+                            cached.clone()
+                        } else {
+                            let mask: Vec<bool> = unit_names
+                                .iter()
+                                .zip(unit_specs.iter())
+                                .map(|(u_name, u_spec)| {
+                                    where_unit.iter().all(|e| e.matches(u_name, u_spec))
+                                })
+                                .collect();
+                            quota_unit_mask_cache.insert(unit_mask_key, mask.clone());
+                            mask
+                        };
+                    let target_mask_key = format!("{where_target:?}");
+                    let target_mask: Vec<bool> =
+                        if let Some(cached) = quota_target_mask_cache.get(&target_mask_key) {
+                            cached.clone()
+                        } else {
+                            let mask: Vec<bool> = target_specs
+                                .iter()
+                                .map(|t_spec| {
+                                    where_target.iter().all(|e| e.matches(&t_spec.labels))
+                                })
+                                .collect();
+                            quota_target_mask_cache.insert(target_mask_key, mask.clone());
+                            mask
+                        };
                     let r_idx = if resource == "units" {
                         None
                     } else {
@@ -1480,14 +1498,19 @@ impl CompiledModel {
         let mut non_quota_constraints: Vec<usize> = Vec::new();
         let mut churn_constraints: Vec<usize> = Vec::new();
         let mut total_unit_quota_entries: usize = 0;
+        let mut has_hard_quotas = false;
 
         for (ci, c) in constraints.iter().enumerate() {
             match c {
                 CompiledConstraint::Quota {
                     unit_mask,
                     target_mask,
+                    soft,
                     ..
                 } => {
+                    if !*soft {
+                        has_hard_quotas = true;
+                    }
                     for (t, &hit) in target_mask.iter().enumerate() {
                         if hit {
                             quotas_by_target[t].push(ci);
@@ -1561,6 +1584,7 @@ impl CompiledModel {
             elig_group_requires,
             constraints,
             num_quotas,
+            has_hard_quotas,
             quotas_by_target,
             quotas_by_unit,
             has_quotas_by_unit,
@@ -2220,7 +2244,7 @@ impl AssignmentState {
                 }
             }
         }
-        if model.num_quotas > 0 {
+        if model.has_hard_quotas {
             model.for_each_matching_quota(u, t, |quota_idx, resource_idx, limit, soft| {
                 if !soft {
                     let inc = match resource_idx {
@@ -2431,7 +2455,7 @@ impl AssignmentState {
                         }
                     }
                 }
-                if ok && model.num_quotas > 0 {
+                if ok && model.has_hard_quotas {
                     // Accumulate additions per hard quota touched by any part in `parts`.
                     let mut quota_adds: Vec<(usize, f64, f64)> = Vec::new();
                     for &(t, f) in &parts {
@@ -2784,7 +2808,7 @@ impl AssignmentState {
                 CompiledConstraint::Drain { .. } => {}
             }
         }
-        model.num_quotas == 0
+        !model.has_hard_quotas
             || model.for_each_matching_quota_while(u, t, |quota_idx, resource_idx, limit, soft| {
                 if !soft {
                     let inc = match resource_idx {
