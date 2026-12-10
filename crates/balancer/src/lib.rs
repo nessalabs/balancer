@@ -7,6 +7,7 @@ pub mod roadef;
 pub mod scenarios;
 pub mod session;
 pub mod solver;
+pub mod sscflp;
 pub mod verifier;
 
 pub use builder::{ProblemBuilder, TargetBuilder, UnitBuilder};

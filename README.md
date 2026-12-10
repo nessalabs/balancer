@@ -96,6 +96,8 @@ All results below were measured with `--release` using the generic `balancer` so
 | **Chu–Beasley Hard GAP** (`gapa`–`gapd`, min, up to 20×200) | 24 | 2.0 s (`TightPack`) | **24 / 24** | 6 / 24 | **1.389%** | **6/6 exact (0.00%)** on `gapa`; 18.6 s total across all 24 instances |
 | **Google ROADEF 2012 `A1`/`A2`** (100–1,000 procs) | 10 | ≤ 5.0 s | **10 / 10 VALID** | — | **4.50%** | Verified by Google's C++ `solution_checker` vs. 300 s 48-team world-best (`a1_1`: 0.0004%, `a1_3`: 0.0003%, `a1_5`: 0.000014%) |
 | **Google ROADEF 2012 `dataB` finals** (`b_1`–`b_3`, 5k–20k procs) | 3 | 10.0 s | **3 / 3 VALID** | — | — | Verified by Google's C++ `solution_checker`; cuts initial cost by **48.6%** (`b_1`), **76.1%** (`b_2`), and **94.0%** (`b_3`) |
+| **Yang et al. (2012) TB3 SSCFLP** (`p1`–`p20`, up to 80×400) | 20 | 1.0 s | **20 / 20 VALID** | — | **-1.39%** vs. HiGHS (15 s) | `+2.33%` on `p1`–`p15` (30×200–60×300); **-12.56%** on `p16`–`p20` (80×400, beating 15 s HiGHS on 3/5) |
+| **CVRPLIB Uchoa X-instances** (`X-n101-k25`–`X-n214-k11`, `balancer-cvrp`) | 25 | 1.0 s | **25 / 25 VALID** | — | **+0.252%** vs. C++ HGS-CVRP (1 s) | Same CPU, `seed = 1`; beat C++ HGS-CVRP on **7 / 25** (`-0.357%` best, `+1.623%` max); `740` vs. `745` iters/s on `X-n101-k25` |
 
 ### Scale & Online Streaming Latency (2-core Linux VM)
 
@@ -117,10 +119,12 @@ cargo run --release -p balancer-cli -- bench --large --shards 4
 cargo run --release -p balancer-cli -- stream --targets 500 --events 10000
 cargo run --release -p balancer-cli -- stream --targets 5000 --events 10000
 
-# Public datasets (point --dir / --model to downloaded OR-Library or ROADEF files)
+# Public datasets (point --dir / --model to downloaded OR-Library, ROADEF, SSCFLP, or CVRPLIB files)
 cargo run --release -p balancer-cli -- gap --dir /path/to/gaplib
 cargo run --release -p balancer-cli -- gap --dir /path/to/gaplib --hard --engine tight-pack --timeout-ms 2000
 cargo run --release -p balancer-cli -- binpack --dir /path/to/bpplib --engine tight-pack --timeout-ms 200
 cargo run --release -p balancer-cli -- roadef --model model_b_2.txt --init assignment_b_2.txt --timeout-ms 10000
+cargo run --release -p balancer-cli -- sscflp --dir /path/to/yang_tb3 --timeout-ms 1000
+cargo run --release -p balancer-cvrp -- /path/to/cvrplib/CVRP 1000 25 X-
 ```
 

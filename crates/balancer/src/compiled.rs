@@ -211,6 +211,7 @@ pub enum CompiledGoalKind {
         target_ratio: f64,
     },
     Pack,
+    FixedCost,
     MinimizeMovement,
     DampingMoveCost {
         base_penalty: f64,
@@ -238,6 +239,8 @@ pub struct CompiledModel {
     pub target_cap_inv_sq: Vec<f64>,
     /// Flat `[t * num_resources + r]` initial usage slab for transient migration capacity.
     pub target_transient_base: Vec<f64>,
+    /// Per-target fixed opening/activation cost (`TargetSpec::fixed_cost`).
+    pub target_fixed_cost: Vec<f64>,
     /// Flat `[u * num_resources + r]` demand slab.
     pub unit_demand: Vec<f64>,
     /// Optional flat `[(u * num_targets + t) * num_resources + r]` target-specific demand overrides
@@ -271,6 +274,7 @@ pub struct CompiledModel {
     pub depend_table_sizes: Vec<usize>,
     pub has_non_separable_goals: bool,
     pub has_pack_goal: bool,
+    pub has_fixed_cost_goal: bool,
     pub tier_priorities: Vec<u32>,
     pub goals: Vec<CompiledGoal>,
     pub damping_min_improvement: f64,
@@ -378,9 +382,19 @@ impl CompiledModel {
         let mut target_capacity = vec![0.0; num_targets * num_resources];
         let mut target_soft_capacity = vec![0.0; num_targets * num_resources];
         let mut target_cap_inv_sq = vec![0.0; num_targets * num_resources];
+        let mut target_fixed_cost = Vec::with_capacity(num_targets);
         let mut target_labels = Vec::with_capacity(num_targets);
         let mut target_scopes = Vec::with_capacity(num_targets);
         for (t_idx, spec) in target_specs.iter().enumerate() {
+            if !spec.fixed_cost.is_finite() {
+                return Err(CompileError::InvalidGoal {
+                    detail: format!(
+                        "target '{}' has non-finite fixed_cost: {}",
+                        target_names[t_idx], spec.fixed_cost
+                    ),
+                });
+            }
+            target_fixed_cost.push(spec.fixed_cost);
             for (r_name, &cap) in &spec.capacity {
                 if !cap.is_finite() || cap < 0.0 {
                     return Err(CompileError::InvalidCapacity {
@@ -1242,6 +1256,7 @@ impl CompiledModel {
                     }
                 }
                 GoalKind::Pack => CompiledGoalKind::Pack,
+                GoalKind::FixedCost => CompiledGoalKind::FixedCost,
                 GoalKind::MinimizeMovement => CompiledGoalKind::MinimizeMovement,
             };
             goals.push(CompiledGoal {
@@ -1264,6 +1279,9 @@ impl CompiledModel {
         let has_pack_goal = goals
             .iter()
             .any(|g| matches!(g.kind, CompiledGoalKind::Pack));
+        let has_fixed_cost_goal = goals
+            .iter()
+            .any(|g| matches!(g.kind, CompiledGoalKind::FixedCost));
 
         let mode = problem.mode;
         Ok(Self {
@@ -1279,6 +1297,7 @@ impl CompiledModel {
             target_soft_capacity,
             target_cap_inv_sq,
             target_transient_base,
+            target_fixed_cost,
             unit_demand,
             unit_target_demand,
             unit_sort_demand,
@@ -1301,6 +1320,7 @@ impl CompiledModel {
             depend_table_sizes,
             has_non_separable_goals,
             has_pack_goal,
+            has_fixed_cost_goal,
             tier_priorities,
             goals,
             damping_min_improvement,
@@ -1619,6 +1639,13 @@ impl AssignmentState {
                 CompiledGoalKind::Pack => {
                     if self.target_unit_count[t] == 0 {
                         1.0
+                    } else {
+                        0.0
+                    }
+                }
+                CompiledGoalKind::FixedCost => {
+                    if self.target_unit_count[t] == 0 {
+                        model.target_fixed_cost[t]
                     } else {
                         0.0
                     }

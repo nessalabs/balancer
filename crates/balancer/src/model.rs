@@ -108,6 +108,10 @@ pub struct TargetSpec {
     pub scopes: BTreeMap<String, String>,
     #[serde(default)]
     pub tier: TargetTier,
+    /// Fixed activation/opening cost incurred whenever this target hosts at least one unit
+    /// (used by [`GoalKind::FixedCost`], e.g. warehouse opening or cloud node spin-up cost).
+    #[serde(default)]
+    pub fixed_cost: f64,
 }
 
 /// An object/task/thread to be placed onto a target.
@@ -676,6 +680,8 @@ pub enum GoalKind {
     },
     /// Minimizes the number of active targets hosting at least one unit.
     Pack,
+    /// Minimizes the sum of `fixed_cost` over all active targets hosting at least one unit.
+    FixedCost,
     /// Minimizes weighted movement of already-assigned units (`1.0 + unit.stickiness` per move).
     MinimizeMovement,
 }

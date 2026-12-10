@@ -385,6 +385,13 @@ fn solve_shard_zero_copy(
                             0.0
                         }
                     }
+                    CompiledGoalKind::FixedCost => {
+                        if local_unit_count[lt] == 0 {
+                            model.target_fixed_cost[gt]
+                        } else {
+                            0.0
+                        }
+                    }
                     CompiledGoalKind::MinimizeMovement => {
                         if model.initial_assignment[u].is_some_and(|init_t| init_t != gt) {
                             1.0 + model.stickiness[u]

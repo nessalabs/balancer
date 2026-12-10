@@ -163,6 +163,18 @@ enum Commands {
         #[arg(long, default_value_t = 500)]
         timeout_ms: u64,
     },
+    /// Benchmark against Single-Source Capacitated Facility Location (SSCFLP) instances.
+    Sscflp {
+        /// Directory containing SSCFLP .dat instance files.
+        #[arg(long)]
+        dir: PathBuf,
+        /// Solver engine to use.
+        #[arg(long, value_enum, default_value_t = EngineArg::LocalSearch)]
+        engine: EngineArg,
+        /// Time budget in milliseconds per instance.
+        #[arg(long, default_value_t = 1000)]
+        timeout_ms: u64,
+    },
     /// Benchmark continual online placement latency and utilization balance on a streaming trace.
     Stream {
         /// Number of heterogeneous devices in the fleet.
@@ -704,6 +716,83 @@ fn main() -> ExitCode {
             };
             println!(
                 "\nSUMMARY: {grand_feas}/{grand_total} feasible | {grand_exact}/{grand_total} EXACT OPTIMA | total extra bins = +{grand_extra_bins} ({grand_gap:.3}% gap) | total time = {grand_ms:.1} ms"
+            );
+            ExitCode::SUCCESS
+        }
+        Commands::Sscflp {
+            dir,
+            engine,
+            timeout_ms,
+        } => {
+            let mut files: Vec<PathBuf> = match std::fs::read_dir(&dir) {
+                Ok(entries) => entries
+                    .filter_map(|e| e.ok().map(|x| x.path()))
+                    .filter(|p| p.is_file())
+                    .collect(),
+                Err(e) => {
+                    eprintln!("failed to read {}: {e}", dir.display());
+                    return ExitCode::FAILURE;
+                }
+            };
+            files.sort();
+            println!(
+                "{:<16} {:>4} {:>5} {:>12} {:>6} {:>9} {:>8}",
+                "Instance", "Fac", "Cust", "Cost", "Open", "Time(ms)", "Status"
+            );
+            let mut total = 0usize;
+            let mut feasible = 0usize;
+            let mut total_ms = 0.0_f64;
+            for path in files {
+                let inst = match balancer::sscflp::parse_sscflp_file(&path) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("skipping {}: {e}", path.display());
+                        continue;
+                    }
+                };
+                total += 1;
+                let problem = inst.to_problem();
+                let t0 = Instant::now();
+                let sol = match run_solver(&problem, engine, timeout_ms, false) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("solve error on {}: {e}", inst.name);
+                        continue;
+                    }
+                };
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                total_ms += ms;
+                match inst.verify_and_cost(&sol) {
+                    Ok((cost, open)) => {
+                        feasible += 1;
+                        println!(
+                            "{:<16} {:>4} {:>5} {:>12.2} {:>6} {:>9.1} {:>8}",
+                            inst.name,
+                            inst.num_facilities,
+                            inst.num_customers,
+                            cost,
+                            open,
+                            ms,
+                            "VALID"
+                        );
+                    }
+                    Err(e) => {
+                        println!(
+                            "{:<16} {:>4} {:>5} {:>12} {:>6} {:>9.1} {:>8}",
+                            inst.name,
+                            inst.num_facilities,
+                            inst.num_customers,
+                            "-",
+                            "-",
+                            ms,
+                            "INVALID"
+                        );
+                        eprintln!("  verify failed on {}: {e}", inst.name);
+                    }
+                }
+            }
+            println!(
+                "\nSUMMARY: {feasible}/{total} VALID | total time = {total_ms:.1} ms"
             );
             ExitCode::SUCCESS
         }

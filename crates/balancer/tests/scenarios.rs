@@ -1243,5 +1243,50 @@ fn resource_ratio_eliminates_stranded_headroom_and_matches_exact_score() {
     );
 }
 
+#[test]
+fn fixed_cost_facility_location_closes_redundant_warehouse() {
+    use balancer::{GoalSpec, LocalSearchEngine, SolveMode};
+    let problem = Problem::builder()
+        .mode(SolveMode::Rebalance)
+        .target("hub-a")
+        .capacity([("demand", 40.0)])
+        .fixed_cost(100.0)
+        .done()
+        .target("hub-b")
+        .capacity([("demand", 40.0)])
+        .fixed_cost(20.0)
+        .done()
+        .unit("o1")
+        .demand([("demand", 10.0)])
+        .prefer_target("hub-a", -5.0)
+        .prefer_target("hub-b", -10.0)
+        .done()
+        .unit("o2")
+        .demand([("demand", 10.0)])
+        .prefer_target("hub-a", -5.0)
+        .prefer_target("hub-b", -10.0)
+        .done()
+        .unit("o3")
+        .demand([("demand", 10.0)])
+        .prefer_target("hub-a", -5.0)
+        .prefer_target("hub-b", -10.0)
+        .done()
+        .capacity_limit("demand", 1.0)
+        .goal(GoalSpec::fixed_cost().priority(0))
+        .goal(GoalSpec::affinity().priority(0))
+        .build();
+
+    let exact = ExhaustiveEngine.solve(&problem, Budget::millis(200)).unwrap();
+    assert_eq!(exact.status, SolveStatus::Optimal);
+    assert!((exact.objective.tiers[&0] - 50.0).abs() < 1e-6);
+
+    let ls = LocalSearchEngine.solve(&problem, Budget::millis(200)).unwrap();
+    assert!(ls.violations.is_empty());
+    assert!((ls.objective.tiers[&0] - 50.0).abs() < 1e-6);
+    assert_eq!(ls.assignments["o1"], "hub-b");
+    assert_eq!(ls.assignments["o2"], "hub-b");
+    assert_eq!(ls.assignments["o3"], "hub-b");
+}
+
 
 

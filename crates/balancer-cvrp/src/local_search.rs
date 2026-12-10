@@ -1,0 +1,681 @@
+use crate::instance::CvrpInstance;
+
+const EPS: f64 = 1e-6;
+
+#[inline]
+fn cap_pen(load: i32, cap: i32, pen_cap: f64) -> f64 {
+    let over = load - cap;
+    if over > 0 {
+        (over as f64) * pen_cap
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn prev_node(route: &[usize], pos: usize) -> usize {
+    if pos == 0 { 0 } else { route[pos - 1] }
+}
+
+#[inline]
+fn next_node(route: &[usize], pos: usize) -> usize {
+    if pos + 1 >= route.len() { 0 } else { route[pos + 1] }
+}
+
+/// Top-3 cheapest insertion positions `(cost, insert_idx)` of a customer into a target route.
+#[derive(Clone, Copy, Debug)]
+struct Top3Insert {
+    cost: [i32; 3],
+    idx: [usize; 3],
+}
+
+impl Default for Top3Insert {
+    fn default() -> Self {
+        Self {
+            cost: [i32::MAX / 4; 3],
+            idx: [0; 3],
+        }
+    }
+}
+
+impl Top3Insert {
+    #[inline]
+    fn push(&mut self, c: i32, idx: usize) {
+        if c < self.cost[0] {
+            self.cost[2] = self.cost[1];
+            self.idx[2] = self.idx[1];
+            self.cost[1] = self.cost[0];
+            self.idx[1] = self.idx[0];
+            self.cost[0] = c;
+            self.idx[0] = idx;
+        } else if c < self.cost[1] {
+            self.cost[2] = self.cost[1];
+            self.idx[2] = self.idx[1];
+            self.cost[1] = c;
+            self.idx[1] = idx;
+        } else if c < self.cost[2] {
+            self.cost[2] = c;
+            self.idx[2] = idx;
+        }
+    }
+}
+
+/// Reusable workspace for Granular Local Search + SWAP* (Vidal 2022).
+pub struct LocalSearch {
+    route_of: Vec<usize>,
+    pos_of: Vec<usize>,
+    route_load: Vec<i32>,
+    route_prefix_load: Vec<Vec<i32>>,
+    route_mod: Vec<u64>,
+    node_tested: Vec<u64>,
+    order: Vec<usize>,
+    clock: u64,
+}
+
+impl LocalSearch {
+    pub fn new(num_nodes: usize) -> Self {
+        Self {
+            route_of: vec![0; num_nodes],
+            pos_of: vec![0; num_nodes],
+            route_load: Vec::new(),
+            route_prefix_load: Vec::new(),
+            route_mod: Vec::new(),
+            node_tested: vec![0; num_nodes],
+            order: (1..num_nodes).collect(),
+            clock: 1,
+        }
+    }
+
+    fn sync_route(&mut self, inst: &CvrpInstance, routes: &[Vec<usize>], r: usize) {
+        let mut load = 0i32;
+        self.route_prefix_load[r].clear();
+        self.route_prefix_load[r].reserve(routes[r].len() + 1);
+        self.route_prefix_load[r].push(0);
+        for (pos, &u) in routes[r].iter().enumerate() {
+            self.route_of[u] = r;
+            self.pos_of[u] = pos;
+            load += inst.demands[u];
+            self.route_prefix_load[r].push(load);
+        }
+        self.route_load[r] = load;
+        self.clock += 1;
+        self.route_mod[r] = self.clock;
+    }
+
+    /// Runs Granular Local Search (M1..M9) + SWAP* to a local minimum under `pen_cap`.
+    pub fn run(
+        &mut self,
+        inst: &CvrpInstance,
+        routes: &mut Vec<Vec<usize>>,
+        pen_cap: f64,
+        use_swap_star: bool,
+        rng_state: &mut u64,
+    ) {
+        // Remove empty routes and add 1 empty spare route for opening a fresh vehicle if helpful.
+        routes.retain(|r| !r.is_empty());
+        routes.push(Vec::new());
+
+        let nr = routes.len();
+        self.route_load.resize(nr, 0);
+        self.route_prefix_load.resize_with(nr, Vec::new);
+        self.route_mod.resize(nr, 0);
+        self.node_tested.fill(0);
+        self.clock = 1;
+        for r in 0..nr {
+            self.sync_route(inst, routes, r);
+        }
+
+        // Fisher-Yates shuffle of customer scan order.
+        let m = self.order.len();
+        for i in (1..m).rev() {
+            *rng_state = rng_state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let j = ((*rng_state >> 33) as usize) % (i + 1);
+            self.order.swap(i, j);
+        }
+
+        let mut loop_id = 0usize;
+        let mut last_swap_star_clock: u64 = 0;
+        loop {
+            let mut moved = false;
+            for oi in 0..m {
+                let u = self.order[oi];
+                let last_test = self.node_tested[u];
+                let ru = self.route_of[u];
+                let ru_mod = self.route_mod[ru];
+
+                // Granular neighborhood scan over correlated neighbors `v` of `u`.
+                let mut u_moved = false;
+                let corr_len = inst.correlated[u].len();
+                for ci in 0..corr_len {
+                    let v = inst.correlated[u][ci];
+                    let rv = self.route_of[v];
+                    if loop_id > 0 && ru_mod < last_test && self.route_mod[rv] < last_test {
+                        continue;
+                    }
+                    if self.try_granular_pair(inst, routes, u, v, pen_cap) {
+                        u_moved = true;
+                        moved = true;
+                        break;
+                    }
+                }
+                if !u_moved {
+                    // Also try relocating `u` to the depot start of a neighbor's route or empty route.
+                    if self.try_relocate_to_empty_or_start(inst, routes, u, pen_cap) {
+                        u_moved = true;
+                        moved = true;
+                    }
+                }
+                if !u_moved {
+                    self.clock += 1;
+                    self.node_tested[u] = self.clock;
+                }
+            }
+
+            if !moved && use_swap_star {
+                let prev_ss = last_swap_star_clock;
+                last_swap_star_clock = self.clock;
+                if self.try_swap_star(inst, routes, pen_cap, prev_ss) {
+                    moved = true;
+                }
+            }
+
+            if !moved {
+                break;
+            }
+            loop_id += 1;
+            if loop_id > 64 {
+                break;
+            }
+        }
+
+        routes.retain(|r| !r.is_empty());
+    }
+
+    fn try_relocate_to_empty_or_start(
+        &mut self,
+        inst: &CvrpInstance,
+        routes: &mut Vec<Vec<usize>>,
+        u: usize,
+        pen_cap: f64,
+    ) -> bool {
+        let ru = self.route_of[u];
+        let pu = self.pos_of[u];
+        if routes[ru].len() <= 1 {
+            return false;
+        }
+        let cap = inst.capacity;
+        let du = inst.demands[u];
+        let prev_u = prev_node(&routes[ru], pu);
+        let next_u = next_node(&routes[ru], pu);
+        let rem_cost = inst.d(prev_u, next_u) - inst.d(prev_u, u) - inst.d(u, next_u);
+
+        // Try empty route (useful when `ru` is overloaded).
+        if self.route_load[ru] > cap
+            && let Some(re) = (0..routes.len()).find(|&r| routes[r].is_empty())
+        {
+            let add_cost = inst.d(0, u) + inst.d(u, 0);
+            let delta = (rem_cost + add_cost) as f64
+                + cap_pen(self.route_load[ru] - du, cap, pen_cap)
+                + cap_pen(du, cap, pen_cap)
+                - cap_pen(self.route_load[ru], cap, pen_cap);
+            if delta < -EPS {
+                routes[ru].remove(pu);
+                routes[re].push(u);
+                self.sync_route(inst, routes, ru);
+                self.sync_route(inst, routes, re);
+                // Ensure an empty spare route remains available.
+                routes.push(Vec::new());
+                let nr = routes.len();
+                self.route_load.push(0);
+                self.route_prefix_load.push(vec![0]);
+                self.route_mod.push(self.clock);
+                debug_assert_eq!(nr, self.route_load.len());
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Evaluates moves M1..M9 for customer pair `(u, v)` and applies the first improving move.
+    fn try_granular_pair(
+        &mut self,
+        inst: &CvrpInstance,
+        routes: &mut [Vec<usize>],
+        u: usize,
+        v: usize,
+        pen_cap: f64,
+    ) -> bool {
+        let ru = self.route_of[u];
+        let rv = self.route_of[v];
+        let pu = self.pos_of[u];
+        let pv = self.pos_of[v];
+        let cap = inst.capacity;
+
+        if ru == rv {
+            return self.try_intra_route(inst, routes, ru, pu, pv);
+        }
+
+        let load_u = self.route_load[ru];
+        let load_v = self.route_load[rv];
+        let base_pen = cap_pen(load_u, cap, pen_cap) + cap_pen(load_v, cap, pen_cap);
+
+        let du = inst.demands[u];
+        let dv = inst.demands[v];
+        let pre_u = prev_node(&routes[ru], pu);
+        let nxt_u = next_node(&routes[ru], pu);
+        let pre_v = prev_node(&routes[rv], pv);
+        let nxt_v = next_node(&routes[rv], pv);
+
+        // M1: Relocate u after v (inter-route).
+        {
+            let d_dist = (inst.d(pre_u, nxt_u) - inst.d(pre_u, u) - inst.d(u, nxt_u))
+                + (inst.d(v, u) + inst.d(u, nxt_v) - inst.d(v, nxt_v));
+            let d_pen = cap_pen(load_u - du, cap, pen_cap)
+                + cap_pen(load_v + du, cap, pen_cap)
+                - base_pen;
+            if (d_dist as f64) + d_pen < -EPS {
+                routes[ru].remove(pu);
+                routes[rv].insert(pv + 1, u);
+                self.sync_route(inst, routes, ru);
+                self.sync_route(inst, routes, rv);
+                return true;
+            }
+        }
+
+        // M1b: Relocate u before v (handles depot -> u -> v when pv == 0).
+        if pv == 0 {
+            let d_dist = (inst.d(pre_u, nxt_u) - inst.d(pre_u, u) - inst.d(u, nxt_u))
+                + (inst.d(0, u) + inst.d(u, v) - inst.d(0, v));
+            let d_pen = cap_pen(load_u - du, cap, pen_cap)
+                + cap_pen(load_v + du, cap, pen_cap)
+                - base_pen;
+            if (d_dist as f64) + d_pen < -EPS {
+                routes[ru].remove(pu);
+                routes[rv].insert(0, u);
+                self.sync_route(inst, routes, ru);
+                self.sync_route(inst, routes, rv);
+                return true;
+            }
+        }
+
+        // M2 & M3: Relocate (u, x) or (x, u) after v.
+        if pu + 1 < routes[ru].len() {
+            let x = routes[ru][pu + 1];
+            let dx = inst.demands[x];
+            let nxt_x = next_node(&routes[ru], pu + 1);
+            let rem = inst.d(pre_u, nxt_x) - inst.d(pre_u, u) - inst.d(x, nxt_x);
+            let d_pen = cap_pen(load_u - du - dx, cap, pen_cap)
+                + cap_pen(load_v + du + dx, cap, pen_cap)
+                - base_pen;
+            // M2: (u, x) after v
+            let d2 = rem + inst.d(v, u) + inst.d(x, nxt_v) - inst.d(v, nxt_v);
+            if (d2 as f64) + d_pen < -EPS {
+                routes[ru].drain(pu..=pu + 1);
+                routes[rv].splice((pv + 1)..(pv + 1), [u, x]);
+                self.sync_route(inst, routes, ru);
+                self.sync_route(inst, routes, rv);
+                return true;
+            }
+            // M3: (x, u) after v
+            let d3 = rem + inst.d(v, x) + inst.d(u, nxt_v) - inst.d(v, nxt_v);
+            if (d3 as f64) + d_pen < -EPS {
+                routes[ru].drain(pu..=pu + 1);
+                routes[rv].splice((pv + 1)..(pv + 1), [x, u]);
+                self.sync_route(inst, routes, ru);
+                self.sync_route(inst, routes, rv);
+                return true;
+            }
+        }
+
+        // M4: Swap u and v (1-1 inter-route).
+        {
+            let d_dist = (inst.d(pre_u, v) + inst.d(v, nxt_u) - inst.d(pre_u, u) - inst.d(u, nxt_u))
+                + (inst.d(pre_v, u) + inst.d(u, nxt_v) - inst.d(pre_v, v) - inst.d(v, nxt_v));
+            let d_pen = cap_pen(load_u - du + dv, cap, pen_cap)
+                + cap_pen(load_v - dv + du, cap, pen_cap)
+                - base_pen;
+            if (d_dist as f64) + d_pen < -EPS {
+                routes[ru][pu] = v;
+                routes[rv][pv] = u;
+                self.sync_route(inst, routes, ru);
+                self.sync_route(inst, routes, rv);
+                return true;
+            }
+        }
+
+        // M5: Swap (u, x) and v (2-1 inter-route).
+        if pu + 1 < routes[ru].len() {
+            let x = routes[ru][pu + 1];
+            let dx = inst.demands[x];
+            let nxt_x = next_node(&routes[ru], pu + 1);
+            let d_pen = cap_pen(load_u - du - dx + dv, cap, pen_cap)
+                + cap_pen(load_v - dv + du + dx, cap, pen_cap)
+                - base_pen;
+            let d_dist = (inst.d(pre_u, v) + inst.d(v, nxt_x)
+                - inst.d(pre_u, u)
+                - inst.d(x, nxt_x))
+                + (inst.d(pre_v, u) + inst.d(x, nxt_v) - inst.d(pre_v, v) - inst.d(v, nxt_v));
+            if (d_dist as f64) + d_pen < -EPS {
+                routes[ru].splice(pu..=pu + 1, [v]);
+                routes[rv].splice(pv..=pv, [u, x]);
+                self.sync_route(inst, routes, ru);
+                self.sync_route(inst, routes, rv);
+                return true;
+            }
+        }
+
+        // M6: Swap (u, x) and (v, y) (2-2 inter-route).
+        if pu + 1 < routes[ru].len() && pv + 1 < routes[rv].len() {
+            let x = routes[ru][pu + 1];
+            let y = routes[rv][pv + 1];
+            let dx = inst.demands[x];
+            let dy = inst.demands[y];
+            let nxt_x = next_node(&routes[ru], pu + 1);
+            let nxt_y = next_node(&routes[rv], pv + 1);
+            let d_pen = cap_pen(load_u - du - dx + dv + dy, cap, pen_cap)
+                + cap_pen(load_v - dv - dy + du + dx, cap, pen_cap)
+                - base_pen;
+            let d_dist = (inst.d(pre_u, v) + inst.d(y, nxt_x) - inst.d(pre_u, u) - inst.d(x, nxt_x))
+                + (inst.d(pre_v, u) + inst.d(x, nxt_y) - inst.d(pre_v, v) - inst.d(y, nxt_y));
+            if (d_dist as f64) + d_pen < -EPS {
+                routes[ru][pu] = v;
+                routes[ru][pu + 1] = y;
+                routes[rv][pv] = u;
+                routes[rv][pv + 1] = x;
+                self.sync_route(inst, routes, ru);
+                self.sync_route(inst, routes, rv);
+                return true;
+            }
+        }
+
+        // M8: Inter-route 2-opt* (swap tails after u and after v).
+        {
+            let pref_u = self.route_prefix_load[ru][pu + 1];
+            let pref_v = self.route_prefix_load[rv][pv + 1];
+            let tail_u = load_u - pref_u;
+            let tail_v = load_v - pref_v;
+            let d_dist = inst.d(u, nxt_v) + inst.d(v, nxt_u) - inst.d(u, nxt_u) - inst.d(v, nxt_v);
+            let d_pen = cap_pen(pref_u + tail_v, cap, pen_cap)
+                + cap_pen(pref_v + tail_u, cap, pen_cap)
+                - base_pen;
+            if (d_dist as f64) + d_pen < -EPS {
+                let mut t_u: Vec<usize> = routes[ru].drain((pu + 1)..).collect();
+                let mut t_v: Vec<usize> = routes[rv].drain((pv + 1)..).collect();
+                routes[ru].append(&mut t_v);
+                routes[rv].append(&mut t_u);
+                self.sync_route(inst, routes, ru);
+                self.sync_route(inst, routes, rv);
+                return true;
+            }
+        }
+
+        // M9: Inter-route 2-opt* reversed (prefix_u + rev(prefix_v) and rev(tail_u) + tail_v).
+        {
+            let pref_u = self.route_prefix_load[ru][pu + 1];
+            let pref_v = self.route_prefix_load[rv][pv + 1];
+            let tail_u = load_u - pref_u;
+            let tail_v = load_v - pref_v;
+            let d_dist = inst.d(u, v) + inst.d(nxt_u, nxt_v) - inst.d(u, nxt_u) - inst.d(v, nxt_v);
+            let d_pen = cap_pen(pref_u + pref_v, cap, pen_cap)
+                + cap_pen(tail_u + tail_v, cap, pen_cap)
+                - base_pen;
+            if (d_dist as f64) + d_pen < -EPS {
+                let mut t_u: Vec<usize> = routes[ru].drain((pu + 1)..).collect();
+                let mut p_v: Vec<usize> = routes[rv].drain(..=pv).collect();
+                p_v.reverse();
+                routes[ru].append(&mut p_v);
+                t_u.reverse();
+                let rest_v = std::mem::take(&mut routes[rv]);
+                routes[rv] = t_u;
+                routes[rv].extend(rest_v);
+                self.sync_route(inst, routes, ru);
+                self.sync_route(inst, routes, rv);
+                return true;
+            }
+        }
+
+        false
+    }
+
+    /// Intra-route moves: M7 (2-opt), M1 (relocate u after v), M4 (swap u and v).
+    fn try_intra_route(
+        &mut self,
+        inst: &CvrpInstance,
+        routes: &mut [Vec<usize>],
+        r: usize,
+        pu: usize,
+        pv: usize,
+    ) -> bool {
+        let len = routes[r].len();
+        if len < 2 || pu == pv {
+            return false;
+        }
+        let u = routes[r][pu];
+        let v = routes[r][pv];
+
+        // M7: Intra-route 2-opt (if pu < pv, reverse (pu+1..=pv)).
+        if pu < pv {
+            let nxt_u = routes[r][pu + 1];
+            let nxt_v = next_node(&routes[r], pv);
+            let delta = inst.d(u, v) + inst.d(nxt_u, nxt_v) - inst.d(u, nxt_u) - inst.d(v, nxt_v);
+            if delta < 0 {
+                routes[r][(pu + 1)..=pv].reverse();
+                self.sync_route(inst, routes, r);
+                return true;
+            }
+        }
+
+        // M1: Intra-route relocate u after v (skip if already right after v).
+        if pu != pv + 1 {
+            let pre_u = prev_node(&routes[r], pu);
+            let nxt_u = next_node(&routes[r], pu);
+            let nxt_v = next_node(&routes[r], pv);
+            let delta = (inst.d(pre_u, nxt_u) - inst.d(pre_u, u) - inst.d(u, nxt_u))
+                + (inst.d(v, u) + inst.d(u, nxt_v) - inst.d(v, nxt_v));
+            if delta < 0 {
+                routes[r].remove(pu);
+                let ins = if pu < pv { pv } else { pv + 1 };
+                routes[r].insert(ins, u);
+                self.sync_route(inst, routes, r);
+                return true;
+            }
+        }
+
+        // M4: Intra-route swap u and v (non-adjacent; adjacent is covered by 2-opt/relocate).
+        if pu.abs_diff(pv) > 1 {
+            let pre_u = prev_node(&routes[r], pu);
+            let nxt_u = next_node(&routes[r], pu);
+            let pre_v = prev_node(&routes[r], pv);
+            let nxt_v = next_node(&routes[r], pv);
+            let delta = (inst.d(pre_u, v) + inst.d(v, nxt_u) - inst.d(pre_u, u) - inst.d(u, nxt_u))
+                + (inst.d(pre_v, u) + inst.d(u, nxt_v) - inst.d(pre_v, v) - inst.d(v, nxt_v));
+            if delta < 0 {
+                routes[r].swap(pu, pv);
+                self.sync_route(inst, routes, r);
+                return true;
+            }
+        }
+
+        false
+    }
+
+    /// SWAP* neighborhood (Vidal 2022): for every pair of non-empty routes `(r1, r2)`,
+    /// precomputes top-3 insertion positions of each `u in r1` into `r2` and each `v in r2` into
+    /// `r1`, then evaluates all `(u, v)` best-insertion swaps in O(1) each.
+    fn try_swap_star(
+        &mut self,
+        inst: &CvrpInstance,
+        routes: &mut [Vec<usize>],
+        pen_cap: f64,
+        prev_ss_clock: u64,
+    ) -> bool {
+        let nr = routes.len();
+        let cap = inst.capacity;
+
+        // Precompute polar-angle intervals (min_a, max_a) per non-empty route for fast pruning.
+        let mut active: Vec<usize> = (0..nr).filter(|&r| !routes[r].is_empty()).collect();
+        if active.len() < 2 {
+            return false;
+        }
+        // Only apply sector filter when there are many routes (> 20) to keep small instances exact.
+        let use_sectors = active.len() > 20;
+        let mut sectors = vec![(0.0_f64, 0.0_f64); nr];
+        if use_sectors {
+            for &r in &active {
+                let mut min_a = f64::INFINITY;
+                let mut max_a = f64::NEG_INFINITY;
+                for &u in &routes[r] {
+                    let a = inst.polar_angle[u];
+                    if a < min_a {
+                        min_a = a;
+                    }
+                    if a > max_a {
+                        max_a = a;
+                    }
+                }
+                sectors[r] = (min_a, max_a);
+            }
+        }
+
+        let mut best_u_in_r2: Vec<Top3Insert> = Vec::new();
+        let mut best_v_in_r1: Vec<Top3Insert> = Vec::new();
+        let mut rem_r1: Vec<i32> = Vec::new();
+        let mut rem_r2: Vec<i32> = Vec::new();
+
+        for (i, &r1) in active.iter().enumerate() {
+            let m1 = self.route_mod[r1];
+            for &r2 in active.iter().skip(i + 1) {
+                if prev_ss_clock > 0 && m1 <= prev_ss_clock && self.route_mod[r2] <= prev_ss_clock {
+                    continue;
+                }
+                if use_sectors {
+                    let (a1, b1) = sectors[r1];
+                    let (a2, b2) = sectors[r2];
+                    if b1 < a2 - 0.15 || b2 < a1 - 0.15 {
+                        continue;
+                    }
+                }
+                let len1 = routes[r1].len();
+                let len2 = routes[r2].len();
+                let load1 = self.route_load[r1];
+                let load2 = self.route_load[r2];
+                let base_pen = cap_pen(load1, cap, pen_cap) + cap_pen(load2, cap, pen_cap);
+
+                rem_r1.clear();
+                for p in 0..len1 {
+                    let u = routes[r1][p];
+                    let pre = prev_node(&routes[r1], p);
+                    let nxt = next_node(&routes[r1], p);
+                    rem_r1.push(inst.d(pre, nxt) - inst.d(pre, u) - inst.d(u, nxt));
+                }
+                rem_r2.clear();
+                for p in 0..len2 {
+                    let v = routes[r2][p];
+                    let pre = prev_node(&routes[r2], p);
+                    let nxt = next_node(&routes[r2], p);
+                    rem_r2.push(inst.d(pre, nxt) - inst.d(pre, v) - inst.d(v, nxt));
+                }
+
+                // Top-3 insertion positions of each u in r1 into r2 (slot k means before routes[r2][k], k==len2 means end).
+                best_u_in_r2.clear();
+                best_u_in_r2.resize(len1, Top3Insert::default());
+                for (pu, &u) in routes[r1].iter().enumerate() {
+                    for k in 0..=len2 {
+                        let a = if k == 0 { 0 } else { routes[r2][k - 1] };
+                        let b = if k == len2 { 0 } else { routes[r2][k] };
+                        let c = inst.d(a, u) + inst.d(u, b) - inst.d(a, b);
+                        best_u_in_r2[pu].push(c, k);
+                    }
+                }
+
+                best_v_in_r1.clear();
+                best_v_in_r1.resize(len2, Top3Insert::default());
+                for (pv, &v) in routes[r2].iter().enumerate() {
+                    for k in 0..=len1 {
+                        let a = if k == 0 { 0 } else { routes[r1][k - 1] };
+                        let b = if k == len1 { 0 } else { routes[r1][k] };
+                        let c = inst.d(a, v) + inst.d(v, b) - inst.d(a, b);
+                        best_v_in_r1[pv].push(c, k);
+                    }
+                }
+
+                // Find best improving (pu, pv) SWAP* pair.
+                let mut best_delta = -EPS;
+                let mut best_move: Option<(usize, usize, usize, usize)> = None;
+
+                for pu in 0..len1 {
+                    let u = routes[r1][pu];
+                    let du = inst.demands[u];
+                    let pre_u = prev_node(&routes[r1], pu);
+                    let nxt_u = next_node(&routes[r1], pu);
+                    let t3_u = best_u_in_r2[pu];
+
+                    for pv in 0..len2 {
+                        let v = routes[r2][pv];
+                        let dv = inst.demands[v];
+                        let d_pen = cap_pen(load1 - du + dv, cap, pen_cap)
+                            + cap_pen(load2 - dv + du, cap, pen_cap)
+                            - base_pen;
+
+                        // Best insertion of u into r2 \ {v}: either in-place at v, or best non-adjacent slot in top-3.
+                        let pre_v = prev_node(&routes[r2], pv);
+                        let nxt_v = next_node(&routes[r2], pv);
+                        let mut ins_u_cost = inst.d(pre_v, u) + inst.d(u, nxt_v) - inst.d(pre_v, nxt_v);
+                        let mut ins_u_pos = pv; // sentinel meaning "in place of v"
+                        for s in 0..3 {
+                            let k = t3_u.idx[s];
+                            if k != pv && k != pv + 1 {
+                                if t3_u.cost[s] < ins_u_cost {
+                                    ins_u_cost = t3_u.cost[s];
+                                    ins_u_pos = k;
+                                }
+                                break;
+                            }
+                        }
+
+                        // Best insertion of v into r1 \ {u}.
+                        let t3_v = best_v_in_r1[pv];
+                        let mut ins_v_cost = inst.d(pre_u, v) + inst.d(v, nxt_u) - inst.d(pre_u, nxt_u);
+                        let mut ins_v_pos = pu;
+                        for s in 0..3 {
+                            let k = t3_v.idx[s];
+                            if k != pu && k != pu + 1 {
+                                if t3_v.cost[s] < ins_v_cost {
+                                    ins_v_cost = t3_v.cost[s];
+                                    ins_v_pos = k;
+                                }
+                                break;
+                            }
+                        }
+
+                        let delta = (rem_r1[pu] + rem_r2[pv] + ins_u_cost + ins_v_cost) as f64 + d_pen;
+                        if delta < best_delta {
+                            best_delta = delta;
+                            best_move = Some((pu, pv, ins_u_pos, ins_v_pos));
+                        }
+                    }
+                }
+
+                if let Some((pu, pv, ins_u_pos, ins_v_pos)) = best_move {
+                    let u = routes[r1][pu];
+                    let v = routes[r2][pv];
+                    // Remove u from r1 and insert v into r1.
+                    routes[r1].remove(pu);
+                    let adj_v = if ins_v_pos > pu { ins_v_pos - 1 } else { ins_v_pos };
+                    routes[r1].insert(adj_v, v);
+                    // Remove v from r2 and insert u into r2.
+                    routes[r2].remove(pv);
+                    let adj_u = if ins_u_pos > pv { ins_u_pos - 1 } else { ins_u_pos };
+                    routes[r2].insert(adj_u, u);
+                    self.sync_route(inst, routes, r1);
+                    self.sync_route(inst, routes, r2);
+                    return true;
+                }
+            }
+        }
+        active.clear();
+        false
+    }
+}

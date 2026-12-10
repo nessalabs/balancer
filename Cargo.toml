@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/balancer",
     "crates/balancer-cli",
+    "crates/balancer-cvrp",
 ]
 
 [workspace.package]

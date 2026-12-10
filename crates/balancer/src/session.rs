@@ -227,6 +227,11 @@ impl Session {
                     crate::compiled::CompiledGoalKind::Pack if state.target_unit_count[t] == 0 => {
                         1.0
                     }
+                    crate::compiled::CompiledGoalKind::FixedCost
+                        if state.target_unit_count[t] == 0 =>
+                    {
+                        model.target_fixed_cost[t]
+                    }
                     _ => 0.0,
                 };
                 cand_score[g.tier_idx] += delta * g.weight;

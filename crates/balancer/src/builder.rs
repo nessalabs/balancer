@@ -103,6 +103,15 @@ impl GoalSpec {
         }
     }
 
+    /// Minimizes the sum of `fixed_cost` over all active targets hosting at least one unit.
+    pub fn fixed_cost() -> Self {
+        Self {
+            priority: 0,
+            weight: 1.0,
+            kind: GoalKind::FixedCost,
+        }
+    }
+
     /// Minimizes weighted movement of already-assigned units (`1.0 + unit.stickiness` per move).
     pub fn minimize_movement() -> Self {
         Self {
@@ -313,6 +322,11 @@ impl TargetBuilder {
 
     pub fn secondary(self) -> Self {
         self.tier(TargetTier::Secondary)
+    }
+
+    pub fn fixed_cost(mut self, cost: f64) -> Self {
+        self.spec.fixed_cost = cost;
+        self
     }
 
     pub fn done(mut self) -> ProblemBuilder {
