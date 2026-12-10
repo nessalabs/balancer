@@ -9,6 +9,9 @@ use thiserror::Error;
 
 pub const EPSILON: f64 = 1e-9;
 
+/// Candidate split placement `(parts, tier_deltas)` returned by `AssignmentState::find_best_split`.
+pub type SplitCandidate = (Vec<(usize, f64)>, Vec<f64>);
+
 #[derive(Debug, Error)]
 pub enum CompileError {
     #[error("unsupported problem version {0}; expected 1")]
@@ -2052,14 +2055,9 @@ impl AssignmentState {
         max_f.clamp(0.0, 1.0)
     }
 
-    /// Attempts to place splittable unit `u` across `2..=max_parts` targets using balanced
-    /// water-filling, respecting `min_fraction`, `min_amount`, `same_label`, hard capacities,
-    /// hard quotas, and churn limits. Returns `Some(parts)` if placed.
-    pub fn try_place_splittable(
-        &mut self,
-        model: &CompiledModel,
-        u: usize,
-    ) -> Option<Vec<(usize, f64)>> {
+    /// Finds the best feasible split of splittable unit `u` across `2..=max_parts` targets
+    /// using balanced water-filling without mutating state. Returns `Some((parts, tier_deltas))`.
+    pub fn find_best_split(&self, model: &CompiledModel, u: usize) -> Option<SplitCandidate> {
         if !model.splittable[u] {
             return None;
         }
@@ -2299,12 +2297,20 @@ impl AssignmentState {
             }
         }
 
-        if let Some(parts) = best_parts {
-            self.place_split(model, u, parts.clone());
-            Some(parts)
-        } else {
-            None
-        }
+        best_parts.zip(best_score)
+    }
+
+    /// Attempts to place splittable unit `u` across `2..=max_parts` targets using balanced
+    /// water-filling, respecting `min_fraction`, `min_amount`, `same_label`, hard capacities,
+    /// hard quotas, and churn limits. Returns `Some(parts)` if placed.
+    pub fn try_place_splittable(
+        &mut self,
+        model: &CompiledModel,
+        u: usize,
+    ) -> Option<Vec<(usize, f64)>> {
+        let (parts, _) = self.find_best_split(model, u)?;
+        self.place_split(model, u, parts.clone());
+        Some(parts)
     }
 
     pub fn unplace(&mut self, model: &CompiledModel, u: usize) -> Option<usize> {

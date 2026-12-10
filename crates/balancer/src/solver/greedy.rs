@@ -112,21 +112,40 @@ impl GreedyEngine {
                     (None, None) => a.target.cmp(&b.target),
                 });
 
-                let chosen = match best_target {
-                    Some(t) => {
+                let chosen = if model.splittable[u] {
+                    let split_opt = state.find_best_split(model, u);
+                    let pick_split = match (best_target, &split_opt) {
+                        (None, Some(_)) => true,
+                        (Some(_), Some((_, split_delta))) => {
+                            let split_score: Vec<f64> = state
+                                .separable_scores
+                                .iter()
+                                .zip(split_delta.iter())
+                                .map(|(&s, &d)| s + d)
+                                .collect();
+                            cmp_dense_lex(&split_score, &best_score) == Ordering::Less
+                        }
+                        _ => false,
+                    };
+                    if pick_split && let Some((parts, _)) = split_opt {
+                        let label = parts
+                            .iter()
+                            .map(|&(t, f)| format!("{}({:.2})", model.target_names[t], f))
+                            .collect::<Vec<_>>()
+                            .join("+");
+                        state.place_split(model, u, parts);
+                        Some(label)
+                    } else if let Some(t) = best_target {
                         state.place(model, u, t);
                         Some(model.target_names[t].clone())
+                    } else {
+                        None
                     }
-                    None if model.splittable[u] => state
-                        .try_place_splittable(model, u)
-                        .map(|parts| {
-                            parts
-                                .iter()
-                                .map(|&(t, f)| format!("{}({:.2})", model.target_names[t], f))
-                                .collect::<Vec<_>>()
-                                .join("+")
-                        }),
-                    None => None,
+                } else {
+                    best_target.map(|t| {
+                        state.place(model, u, t);
+                        model.target_names[t].clone()
+                    })
                 };
                 decisions.push(UnitDecision {
                     unit: model.unit_names[u].clone(),
@@ -216,10 +235,25 @@ impl GreedyEngine {
                     }
                 }
 
-                if let Some(t) = best_target {
+                if model.splittable[u] {
+                    let split_opt = state.find_best_split(model, u);
+                    let pick_split = match (best_target, &split_opt) {
+                        (None, Some(_)) => true,
+                        (Some(_), Some((_, split_delta))) => {
+                            for k in 0..num_tiers {
+                                cur_score[k] = state.separable_scores[k] + split_delta[k];
+                            }
+                            cmp_dense_lex(&cur_score, &best_score) == Ordering::Less
+                        }
+                        _ => false,
+                    };
+                    if pick_split && let Some((parts, _)) = split_opt {
+                        state.place_split(model, u, parts);
+                    } else if let Some(t) = best_target {
+                        state.place(model, u, t);
+                    }
+                } else if let Some(t) = best_target {
                     state.place(model, u, t);
-                } else if model.splittable[u] {
-                    state.try_place_splittable(model, u);
                 }
             }
         }

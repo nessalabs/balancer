@@ -160,15 +160,43 @@ impl LocalSearchEngine {
             None
         };
 
-        // Phase A: Tier `-1` violation repair (1-move + 2-swap + LAHC on violation_score).
+        // Phase A: Tier `-1` violation repair (splittable repair + objective-aware 1-move/2-swap).
         let mut cur_viol = state.violation_score(model);
         if cur_viol > EPSILON && !movable.is_empty() {
+            // A1: First try splitting movable splittable units that contribute to violations.
+            if model.has_splittable_units {
+                for &u in &movable {
+                    if cur_viol <= EPSILON || time_exceeded(evaluations) {
+                        break;
+                    }
+                    if !model.splittable[u] {
+                        continue;
+                    }
+                    let Some(from_t) = state.unit_to_target[u] else {
+                        continue;
+                    };
+                    state.unplace(model, u);
+                    let v_without = state.violation_score(model);
+                    if v_without + EPSILON < cur_viol
+                        && let Some((parts, _)) = state.find_best_split(model, u)
+                    {
+                        state.place_split(model, u, parts);
+                        cur_viol = state.violation_score(model);
+                        state.evaluate_dense(model, &mut cur_score);
+                    } else {
+                        state.place(model, u, from_t);
+                    }
+                }
+            }
+
             let mut best_viol = cur_viol;
+            let mut best_viol_score = cur_score.clone();
             let mut best_viol_state = state.clone();
             let v_hist_len = 64usize;
             let mut v_hist = vec![cur_viol; v_hist_len];
             let mut v_step = 0usize;
-            let max_repair_passes = if fallback_partial.is_some() { 120 } else { 16 };
+            let allow_neutral_lahc = fallback_partial.is_some();
+            let max_repair_passes = if allow_neutral_lahc { 120 } else { 16 };
 
             for pass in 0..max_repair_passes {
                 if cur_viol <= EPSILON || time_exceeded(evaluations) {
@@ -176,7 +204,8 @@ impl LocalSearchEngine {
                 }
                 let mut improved = false;
 
-                // 1-Move violation descent (with LAHC after initial greedy passes).
+                // 1-Move violation descent with objective-aware tie-breaking (never floods
+                // last-resort targets on equal violation).
                 for &u in &movable {
                     if cur_viol <= EPSILON || time_exceeded(evaluations) {
                         break;
@@ -191,6 +220,7 @@ impl LocalSearchEngine {
                     state.unplace(model, u);
                     let mut best_t: Option<usize> = None;
                     let mut best_v = f64::INFINITY;
+                    let mut best_cand_score = vec![f64::INFINITY; num_tiers];
 
                     let sample_k = elig.len().min(64);
                     for s_i in 0..sample_k {
@@ -205,25 +235,42 @@ impl LocalSearchEngine {
                         evaluations += 1;
                         state.place(model, u, t);
                         let v = state.violation_score(model);
-                        state.unplace(model, u);
-                        if v < best_v {
+                        if v < best_v - EPSILON {
+                            state.evaluate_dense(model, &mut best_cand_score);
                             best_v = v;
                             best_t = Some(t);
+                        } else if (v - best_v).abs() <= EPSILON {
+                            state.evaluate_dense(model, &mut cand_score);
+                            if cmp_dense_lex(&cand_score, &best_cand_score) == Ordering::Less {
+                                best_cand_score.copy_from_slice(&cand_score);
+                                best_v = v;
+                                best_t = Some(t);
+                            }
                         }
+                        state.unplace(model, u);
                     }
 
                     let h_idx = v_step % v_hist_len;
                     let accept = best_t.is_some()
                         && (best_v + EPSILON < cur_viol
-                            || (pass >= 2 && best_v <= v_hist[h_idx] + EPSILON));
+                            || ((best_v - cur_viol).abs() <= EPSILON
+                                && cmp_dense_lex(&best_cand_score, &cur_score) == Ordering::Less)
+                            || (allow_neutral_lahc
+                                && pass >= 2
+                                && best_v <= v_hist[h_idx] + EPSILON));
                     if accept && let Some(t) = best_t {
                         state.place(model, u, t);
                         if best_v + EPSILON < cur_viol {
                             improved = true;
                         }
                         cur_viol = best_v;
-                        if cur_viol + EPSILON < best_viol {
+                        cur_score.copy_from_slice(&best_cand_score);
+                        if cur_viol + EPSILON < best_viol
+                            || ((cur_viol - best_viol).abs() <= EPSILON
+                                && cmp_dense_lex(&cur_score, &best_viol_score) == Ordering::Less)
+                        {
                             best_viol = cur_viol;
+                            best_viol_score.copy_from_slice(&cur_score);
                             best_viol_state = state.clone();
                         }
                     } else {
@@ -265,13 +312,30 @@ impl LocalSearchEngine {
                         state.place(model, u2, t1);
                         let v = state.violation_score(model);
                         let h_idx = v_step % v_hist_len;
-                        if v + EPSILON < cur_viol || (pass >= 2 && v <= v_hist[h_idx] + EPSILON) {
-                            if v + EPSILON < cur_viol {
+                        let better_viol = v + EPSILON < cur_viol;
+                        let accept = if better_viol
+                            || (allow_neutral_lahc && pass >= 2 && v <= v_hist[h_idx] + EPSILON)
+                        {
+                            true
+                        } else if (v - cur_viol).abs() <= EPSILON {
+                            state.evaluate_dense(model, &mut cand_score);
+                            cmp_dense_lex(&cand_score, &cur_score) == Ordering::Less
+                        } else {
+                            false
+                        };
+                        if accept {
+                            if better_viol {
                                 improved = true;
                             }
                             cur_viol = v;
-                            if cur_viol + EPSILON < best_viol {
+                            state.evaluate_dense(model, &mut cur_score);
+                            if cur_viol + EPSILON < best_viol
+                                || ((cur_viol - best_viol).abs() <= EPSILON
+                                    && cmp_dense_lex(&cur_score, &best_viol_score)
+                                        == Ordering::Less)
+                            {
                                 best_viol = cur_viol;
+                                best_viol_score.copy_from_slice(&cur_score);
                                 best_viol_state = state.clone();
                             }
                         } else {
@@ -292,20 +356,79 @@ impl LocalSearchEngine {
                 }
             }
 
-            if cur_viol > best_viol + EPSILON {
+            if cur_viol > best_viol + EPSILON
+                || ((cur_viol - best_viol).abs() <= EPSILON
+                    && cmp_dense_lex(&cur_score, &best_viol_score) == Ordering::Greater)
+            {
                 state = best_viol_state;
                 cur_viol = best_viol;
             }
 
             // If Phase A0 force-placed unassigned units and we still have violations, restore
             // the valid partial placement.
-            if cur_viol > EPSILON
-                && let Some(snapshot) = fallback_partial
-            {
-                state = snapshot;
-                cur_viol = state.violation_score(model);
+            if cur_viol > EPSILON {
+                if let Some(snapshot) = fallback_partial {
+                    state = snapshot;
+                    cur_viol = state.violation_score(model);
+                } else {
+                    // Infeasible Rebalance start could not be repaired atomically (e.g. an atomic
+                    // unit exceeds every target's hard cap): fall back to a clean Greedy valid
+                    // partial so we never return overloaded targets or last-resort flooding.
+                    let mut greedy_state = model.initial_state_for_solving();
+                    let (g_evals, _) =
+                        GreedyEngine::seed_state(model, &mut greedy_state, movable.clone(), false);
+                    evaluations += g_evals;
+                    if greedy_state.violation_score(model) <= EPSILON {
+                        state = greedy_state;
+                        cur_viol = 0.0;
+                    }
+                }
             }
             state.evaluate_dense(model, &mut cur_score);
+        }
+
+        // Phase A2: Objective-aware splitting pass — evaluate splitting splittable units that are
+        // currently placed atomically whenever splitting strictly improves the tiered objective
+        // (e.g. eliminating soft_capacity or quota_overage penalties).
+        if cur_viol <= EPSILON && model.has_splittable_units && !movable.is_empty() {
+            for &u in &movable {
+                if time_exceeded(evaluations) {
+                    break;
+                }
+                if !model.splittable[u] {
+                    continue;
+                }
+                let Some(from_t) = state.unit_to_target[u] else {
+                    continue;
+                };
+                state.unplace(model, u);
+                let mut committed = false;
+                if let Some((parts, split_delta)) = state.find_best_split(model, u) {
+                    evaluations += 1;
+                    if !model.has_non_separable_goals {
+                        for k in 0..num_tiers {
+                            cand_score[k] = state.separable_scores[k] + split_delta[k];
+                        }
+                        if cmp_dense_lex(&cand_score, &cur_score) == Ordering::Less {
+                            state.place_split(model, u, parts);
+                            cur_score.copy_from_slice(&cand_score);
+                            committed = true;
+                        }
+                    } else {
+                        let mut probe = state.clone();
+                        probe.place_split(model, u, parts.clone());
+                        probe.evaluate_dense(model, &mut cand_score);
+                        if cmp_dense_lex(&cand_score, &cur_score) == Ordering::Less {
+                            state = probe;
+                            cur_score.copy_from_slice(&cand_score);
+                            committed = true;
+                        }
+                    }
+                }
+                if !committed {
+                    state.place(model, u, from_t);
+                }
+            }
         }
 
         // Phase B: Best-improvement 1-move passes under small MaxChurn (picks highest-value moves).

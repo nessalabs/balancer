@@ -1482,5 +1482,155 @@ fn weighted_churn_budget_caps_moved_resource_and_goal_minimizes_it() {
         .any(|v| v.kind == "max_churn" && v.detail.contains("gbps")));
 }
 
+#[test]
+fn local_search_infeasible_rebalance_splits_and_does_not_flood_last_resort() {
+    use balancer::{GoalSpec, LocalSearchEngine, SolveMode};
+
+    // 8 primary + 2 last_resort targets (100 G each, hard cap 0.82 = 82 G).
+    // One 90 G splittable unit pre-assigned to p0 (infeasible by 8 G) + 40 x 5 G units on primaries.
+    let mut b = Problem::builder().mode(SolveMode::Rebalance);
+    for i in 0..8 {
+        b = b.target(format!("p{i}")).capacity([("gbps", 100.0)]).done();
+    }
+    for i in 0..2 {
+        b = b
+            .target(format!("lr{i}"))
+            .capacity([("gbps", 100.0)])
+            .last_resort()
+            .done();
+    }
+    b = b
+        .unit("big")
+        .demand([("gbps", 90.0)])
+        .assigned("p0")
+        .splittable(true)
+        .done();
+    for i in 0..40 {
+        b = b
+            .unit(format!("u{i}"))
+            .demand([("gbps", 5.0)])
+            .assigned(format!("p{}", i % 8))
+            .done();
+    }
+    let problem = b
+        .capacity_limit("gbps", 0.82)
+        .goal(GoalSpec::last_resort().priority(0))
+        .goal(GoalSpec::balance("gbps", BalanceFormula::Squares).priority(1))
+        .build();
+
+    let sol = LocalSearchEngine.solve(&problem, Budget::millis(300)).unwrap();
+    assert_eq!(sol.status, SolveStatus::Feasible);
+    assert!(sol.violations.is_empty(), "violations: {:?}", sol.violations);
+    assert!(sol.unassigned.is_empty());
+    assert!(sol.split_assignments.contains_key("big"));
+    let lr_count = sol
+        .assignments
+        .values()
+        .filter(|t| t.starts_with("lr"))
+        .count()
+        + sol
+            .split_assignments
+            .values()
+            .flatten()
+            .filter(|p| p.target.starts_with("lr"))
+            .count();
+    assert_eq!(lr_count, 0, "must not spill onto last_resort targets");
+}
+
+#[test]
+fn local_search_infeasible_atomic_rebalance_does_not_flood_last_resort() {
+    use balancer::{GoalSpec, LocalSearchEngine, SolveMode};
+
+    // Same setup, but `big` (90 G) is NOT splittable — cannot fit on any 82 G target.
+    let mut b = Problem::builder().mode(SolveMode::Rebalance);
+    for i in 0..8 {
+        b = b.target(format!("p{i}")).capacity([("gbps", 100.0)]).done();
+    }
+    for i in 0..2 {
+        b = b
+            .target(format!("lr{i}"))
+            .capacity([("gbps", 100.0)])
+            .last_resort()
+            .done();
+    }
+    b = b
+        .unit("big")
+        .demand([("gbps", 90.0)])
+        .assigned("p0")
+        .done();
+    for i in 0..40 {
+        b = b
+            .unit(format!("u{i}"))
+            .demand([("gbps", 5.0)])
+            .assigned(format!("p{}", i % 8))
+            .done();
+    }
+    let problem = b
+        .capacity_limit("gbps", 0.82)
+        .goal(GoalSpec::last_resort().priority(0))
+        .goal(GoalSpec::balance("gbps", BalanceFormula::Squares).priority(1))
+        .build();
+
+    let sol = LocalSearchEngine.solve(&problem, Budget::millis(300)).unwrap();
+    assert_eq!(sol.status, SolveStatus::Partial);
+    assert!(sol.violations.is_empty(), "violations: {:?}", sol.violations);
+    assert_eq!(sol.unassigned, vec!["big".to_string()]);
+    let lr_count = sol
+        .assignments
+        .values()
+        .filter(|t| t.starts_with("lr"))
+        .count();
+    assert_eq!(lr_count, 0, "must not flood last_resort targets on infeasible start");
+}
+
+#[test]
+fn splittable_unit_splits_to_eliminate_soft_capacity_overage() {
+    use balancer::{GoalKind, GoalSpec, LocalSearchEngine, SolveMode};
+
+    // Two 100 G targets with soft_capacity = 82 G, hard cap = 100 G.
+    // A 90 G splittable unit fits atomically on t0 (with 8 G soft overage),
+    // but splitting to t0+t1 eliminates the 8 G soft overage completely (tier 0 = 0.0).
+    let mut problem = Problem::builder()
+        .mode(SolveMode::Rebalance)
+        .target("t0")
+        .capacity([("gbps", 100.0)])
+        .done()
+        .target("t1")
+        .capacity([("gbps", 100.0)])
+        .done()
+        .unit("big")
+        .demand([("gbps", 90.0)])
+        .assigned("t0")
+        .splittable(true)
+        .done()
+        .capacity_limit("gbps", 1.0)
+        .goal(GoalSpec {
+            priority: 0,
+            weight: 1.0,
+            kind: GoalKind::SoftCapacity {
+                resource: "gbps".to_string(),
+            },
+        })
+        .goal(GoalSpec::balance("gbps", BalanceFormula::Squares).priority(1))
+        .build();
+    for t in problem.targets.values_mut() {
+        t.soft_capacity.insert("gbps".to_string(), 82.0);
+    }
+
+    for sol in [
+        GreedyEngine.solve(&problem, Budget::millis(200)).unwrap(),
+        LocalSearchEngine.solve(&problem, Budget::millis(200)).unwrap(),
+    ] {
+        assert_eq!(sol.status, SolveStatus::Feasible);
+        assert!(sol.violations.is_empty());
+        assert!(sol.split_assignments.contains_key("big"));
+        assert!(
+            sol.objective.tiers[&0].abs() < 1e-6,
+            "expected 0 soft_capacity overage after split, got {}",
+            sol.objective.tiers[&0]
+        );
+    }
+}
+
 
 
