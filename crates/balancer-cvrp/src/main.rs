@@ -144,7 +144,7 @@ fn main() {
     let mut valid = 0usize;
     let total = files.len();
     for f in files.drain(..) {
-        let inst = match CvrpInstance::from_vrp_file(&f, 20) {
+        let inst = match CvrpInstance::from_vrp_file(&f, 40) {
             Ok(i) => i,
             Err(e) => {
                 eprintln!("parse error on {}: {e}", f.display());

@@ -907,6 +907,9 @@ fn solve_island(
 /// Solves a CVRP instance using Hybrid Genetic Search + SISRs Ruin-and-Recreate
 /// (single-core when `cfg.threads <= 1`, or cooperative parallel islands when `cfg.threads > 1`).
 pub fn solve_cvrp(inst: &CvrpInstance, cfg: &HgsConfig) -> CvrpSolution {
+    if inst.num_customers() >= 300 {
+        return crate::ils::solve_cvrp_ils(inst, cfg);
+    }
     let threads = cfg.threads.max(1);
     if threads == 1 {
         return solve_island(inst, cfg, cfg.seed, None);
