@@ -638,6 +638,11 @@ pub enum BalanceFormula {
     /// gradient when paired under [`GoalKind::Pack`]).
     Concentrate,
     /// Peak utilization across all targets.
+    ///
+    /// Note: `Max` is non-separable (requiring $O(M)$ re-evaluation per candidate move, ~3x–9x
+    /// slower than `Squares`) and provides no gradient to greedy placement below the current peak.
+    /// To cap or minimize peak utilization in practice, prefer [`GoalKind::SoftCapacity`] (or a
+    /// binary search over `soft_capacity` thresholds) paired with `Squares`.
     Max,
 }
 
