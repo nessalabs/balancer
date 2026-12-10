@@ -1,12 +1,92 @@
-use balancer_cvrp::{solve_cvrp, CvrpInstance, HgsConfig};
+use balancer_cvrp::{solve_cvrp, solve_vrptw, CvrpInstance, HgsConfig, VrptwConfig, VrptwInstance};
 use std::path::PathBuf;
 use std::time::Duration;
+
+fn run_vrptw_cli(args: &[String]) {
+    let path = PathBuf::from(&args[0]);
+    let timeout_ms: u64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(2000);
+    let limit: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(10);
+
+    let mut files: Vec<PathBuf> = if path.is_file() {
+        vec![path]
+    } else {
+        let mut v: Vec<PathBuf> = std::fs::read_dir(&path)
+            .expect("read dir")
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .filter(|p| {
+                p.extension().and_then(|s| s.to_str()) == Some("txt")
+                    && p.file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|n| n.starts_with("ORTEC-VRPTW"))
+            })
+            .collect();
+        v.sort();
+        v.truncate(limit);
+        v
+    };
+
+    println!(
+        "{:<42} {:>4} {:>4} {:>10} {:>6} {:>7} {:>7}",
+        "Instance", "Cust", "Rts", "Cost", "Iters", "Time", "Status"
+    );
+    let mut valid = 0usize;
+    let total = files.len();
+    for f in files.drain(..) {
+        let inst = match VrptwInstance::from_ortec_file(&f, 25) {
+            Ok(i) => i,
+            Err(e) => {
+                eprintln!("parse error on {}: {e}", f.display());
+                continue;
+            }
+        };
+        let cfg = VrptwConfig {
+            time_limit: Duration::from_millis(timeout_ms),
+            seed: 1,
+            ..VrptwConfig::default()
+        };
+        let sol = solve_vrptw(&inst, &cfg);
+        match inst.verify_routes(&sol.routes) {
+            Ok(vc) => {
+                assert_eq!(vc, sol.cost, "VRPTW cost mismatch on {}", inst.name);
+                valid += 1;
+                println!(
+                    "{:<42} {:>4} {:>4} {:>10} {:>6} {:>6.0}ms {:>7}",
+                    inst.name,
+                    inst.num_customers(),
+                    sol.routes.len(),
+                    vc,
+                    sol.iterations,
+                    sol.elapsed_ms,
+                    "VALID"
+                );
+            }
+            Err(e) => {
+                println!(
+                    "{:<42} {:>4} {:>4} {:>10} {:>6} {:>6.0}ms {:>7}",
+                    inst.name,
+                    inst.num_customers(),
+                    sol.routes.len(),
+                    sol.cost,
+                    sol.iterations,
+                    sol.elapsed_ms,
+                    "INVALID"
+                );
+                eprintln!("  verify failed: {e}");
+            }
+        }
+    }
+    println!("\nSUMMARY: {valid}/{total} VALID");
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
-        eprintln!("Usage: balancer-cvrp <file-or-dir> [timeout_ms=1000] [limit=25] [prefix=X-] [threads=1]");
+        eprintln!("Usage: balancer-cvrp [--vrptw] <file-or-dir> [timeout_ms=1000] [limit=25] [prefix=X-] [threads=1]");
         std::process::exit(1);
+    }
+    if args[1] == "--vrptw" {
+        run_vrptw_cli(&args[2..]);
+        return;
     }
     let path = PathBuf::from(&args[1]);
     let timeout_ms: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(1000);

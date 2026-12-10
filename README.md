@@ -99,15 +99,17 @@ All results below were measured with `--release` using the generic `balancer` so
 | **Yang et al. (2012) TB3 SSCFLP** (`p1`–`p20`, up to 80×400) | 20 | 1.0 s | **20 / 20 VALID** | — | **-1.39%** vs. HiGHS (15 s) | `+2.33%` on `p1`–`p15` (30×200–60×300); **-12.56%** on `p16`–`p20` (80×400, beating 15 s HiGHS on 3/5) |
 | **CVRPLIB Uchoa X-instances (Medium)** (`X-n101-k25`–`X-n214-k11`, `balancer-cvrp`) | 25 | 1.0 s | **25 / 25 VALID** | — | **-0.065%** (1T) · **-0.303%** (2T) vs. C++ HGS-CVRP (1 s) | Same CPU, `seed = 1`; HGS + SWAP* + SISRs; **14/25** (1T) and **21/25** (2T) `<=` C++ HGS-CVRP; exact BKS `27,591` on `X-n101-k25` |
 | **CVRPLIB Uchoa X-instances (Large)** (`X-n303-k21`–`X-n1001-k43`, `balancer-cvrp`) | 5 | 3.0 s | **5 / 5 VALID** | — | **-0.715%** (1T) · **-0.777%** (2T) vs. C++ HGS-CVRP (3 s) | `X-n701-k44`: **-1.887%**; `X-n1001-k43`: **-1.347%**; `X-n303-k21`: **-0.447%** (1T) / **-0.565%** (2T) |
+| **EURO-NeurIPS 2022 ORTEC Asymmetric VRPTW** (213–470 custs, `balancer-cvrp --vrptw`) | 10 | 2.0 s | **10 / 10 VALID** | — | **+0.925%** vs. official C++ HGS-VRPTW (2 s) | Real asymmetric road matrices + time windows; beat C++ HGS-VRPTW on **3 / 10** (`n258`: `-1.263%`, `n458`: `-0.010%`, `n470`: `-1.733%`) |
 
-### Head-to-Head vs. Meta Rebalancer 1.0.4 (2D Heterogeneous `Squares` Balancing, 2 s Budget)
+### Head-to-Head vs. Meta Rebalancer 1.0.4 (C++ PyPI Wheel)
 
-Both solvers optimize the exact same objective $\sum_h (u_{\text{cpu}}(h)/C_{\text{cpu}}(h))^2 + (u_{\text{ram}}(h)/C_{\text{ram}}(h))^2$ from the same feasible skewed initial assignment, evaluated against the exact continuous Cauchy–Schwarz lower bound $\mathrm{LB} = D_{\text{cpu}}^2 / \sum C_{\text{cpu},h}^2 + D_{\text{ram}}^2 / \sum C_{\text{ram},h}^2$.
+All comparisons use the exact same problem instances, objective functions, and independent verifiers on the same CPU:
 
-| Fleet Size | Continuous LB | Meta Rebalancer 1.0.4 (`SingleGreedy`) | Rust `balancer` (`LocalSearch`) | Rust `balancer` (`PopEngine`) |
+| Workload | Exact Mathematical Bound | Meta Rebalancer 1.0.4 | Rust `balancer` (`LocalSearch` / `TightPack`) | Rust `balancer` (`PopEngine`) |
 |---|---:|---:|---:|---:|
-| **500 hosts × 5,000 tasks** | `301.41` | `378.15` (+25.46%, `2,058 ms`) | **`301.71`** (**+0.10%**, `2,002 ms`) | **`304.13`** (**+0.90%**, **`9.8 ms`**) |
-| **2,000 hosts × 25,000 tasks** | `1,204.42` | `1,984.86` (+64.80%, `2,242 ms`) | **`1,209.64`** (**+0.43%**, **`154.8 ms`**) | **`1,212.69`** (**+0.69%**, **`119.9 ms`**) |
+| **500 hosts × 5,000 tasks** (2D `Squares`, 2 s) | `301.41` (Cauchy–Schwarz LB) | `378.15` (+25.46%, `2,058 ms`) | **`301.71`** (**+0.10%**, `2,002 ms`) | **`304.13`** (**+0.90%**, **`9.8 ms`**) |
+| **2,000 hosts × 25,000 tasks** (2D `Squares`, 2 s) | `1,204.42` (Cauchy–Schwarz LB) | `1,984.86` (+64.80%, `2,242 ms`) | **`1,209.64`** (**+0.43%**, **`154.8 ms`**) | **`1,212.69`** (**+0.69%**, **`119.9 ms`**) |
+| **1D Bin Packing** (`5 × 120` items, `cap=150`, 1 s) | `246` total bins (exact LB) | `250` bins (`+4` extra, `+1.63%`, `1/5` exact) | **`246` bins** (**`+0` extra, `+0.00%`, `5/5` exact**) | — |
 
 ### Scale & Online Streaming Latency (2-core Linux VM)
 

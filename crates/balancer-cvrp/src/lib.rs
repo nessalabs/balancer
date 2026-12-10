@@ -2,9 +2,11 @@ pub mod hgs;
 pub mod instance;
 pub mod local_search;
 pub mod split;
+pub mod vrptw;
 
 pub use hgs::{solve_cvrp, CvrpSolution, HgsConfig};
 pub use instance::CvrpInstance;
+pub use vrptw::{solve_vrptw, TimeWarpSeq, VrptwConfig, VrptwInstance, VrptwSolution};
 
 #[cfg(test)]
 mod tests {
@@ -64,6 +66,43 @@ mod tests {
         assert_eq!(verified, 48);
         assert_eq!(sol.cost, 48);
         assert_eq!(sol.routes.len(), 2);
+    }
+
+    #[test]
+    fn small_asymmetric_vrptw_solves_and_passes_strict_verifier() {
+        // Depot 0 (tw 0..100), Customer 1 (tw 10..20, svc 5), Customer 2 (tw 30..45, svc 5).
+        // Asymmetric travel: 0->1=10, 1->2=10, 2->0=10 (total 30), while reverse 0->2=10, 2->1=10 violates tw!
+        let n = 3;
+        let travel = vec![
+            0, 10, 15, // from 0
+            12, 0, 10, // from 1
+            10, 25, 0, // from 2
+        ];
+        let inst = VrptwInstance {
+            name: "tiny-asym-vrptw".to_string(),
+            num_nodes: n,
+            capacity: 20,
+            travel,
+            coords: vec![(0.0, 0.0), (10.0, 0.0), (20.0, 0.0)],
+            demands: vec![0, 5, 5],
+            service_time: vec![0, 5, 5],
+            ready_time: vec![0, 10, 30],
+            due_time: vec![100, 20, 45],
+            correlated: vec![vec![], vec![2], vec![1]],
+            polar_angle: vec![0.0, 0.0, 0.0],
+            total_demand: 10,
+        };
+        let sol = solve_vrptw(
+            &inst,
+            &VrptwConfig {
+                time_limit: Duration::from_millis(50),
+                ..VrptwConfig::default()
+            },
+        );
+        let verified = inst.verify_routes(&sol.routes).expect("valid VRPTW routes");
+        assert_eq!(verified, 30);
+        assert_eq!(sol.cost, 30);
+        assert_eq!(sol.routes, vec![vec![1, 2]]);
     }
 }
 
