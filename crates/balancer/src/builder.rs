@@ -490,6 +490,15 @@ impl UnitBuilder {
         self
     }
 
+    pub fn split_quantum_denominator(mut self, denom: u32) -> Self {
+        self.spec.splittable = true;
+        self.spec
+            .split
+            .get_or_insert_with(SplitSpec::default)
+            .quantum_denominator = Some(denom);
+        self
+    }
+
     pub fn require(mut self, expr: LabelExpr) -> Self {
         self.spec.require.push(expr);
         self

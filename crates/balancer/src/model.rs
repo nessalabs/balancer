@@ -131,6 +131,10 @@ pub struct SplitSpec {
     /// value for this label (e.g. `"peer"`).
     #[serde(default)]
     pub same_label: Option<String>,
+    /// Optional discrete denominator `Q >= 2`: every split part's fraction must be an exact
+    /// multiple `k / Q` with integer `1 <= k < Q` (e.g. `64` or `100` for hardware weight tables).
+    #[serde(default)]
+    pub quantum_denominator: Option<u32>,
 }
 
 /// An object/task/thread to be placed onto a target.

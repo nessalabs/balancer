@@ -161,7 +161,7 @@ impl Solver for ExhaustiveEngine {
                     final_state.place(model, u, t);
                 }
                 candidates.sort_by(|a, b| match (&a.score, &b.score) {
-                    (Some(sa), Some(sb)) => sa.cmp_lex(sb).then_with(|| a.target.cmp(&b.target)),
+                    (Some(sa), Some(sb)) => sa.cmp_lex_total(sb).then_with(|| a.target.cmp(&b.target)),
                     (Some(_), None) => Ordering::Less,
                     (None, Some(_)) => Ordering::Greater,
                     (None, None) => a.target.cmp(&b.target),

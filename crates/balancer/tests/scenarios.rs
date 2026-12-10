@@ -1632,5 +1632,152 @@ fn splittable_unit_splits_to_eliminate_soft_capacity_overage() {
     }
 }
 
+#[test]
+fn transitive_sort_comparator_does_not_abort_on_near_equal_scores() {
+    use balancer::{GoalSpec, SolveMode};
+
+    // 50 targets with capacities stepping by tiny amounts so candidate tier scores form a
+    // chain separated by ~0.4e-9 (< EPSILON between adjacent pairs, > EPSILON end-to-end).
+    // With a non-transitive epsilon comparator inside `sort_by`, Rust's drift-sort panics.
+    let mut b = Problem::builder().mode(SolveMode::PlacePending);
+    for i in 0..50 {
+        let cap = 100.0 + (i as f64) * 1e-8;
+        b = b
+            .target(format!("t{i:02}"))
+            .capacity([("gbps", cap)])
+            .done();
+    }
+    let problem = b
+        .unit("big")
+        .demand([("gbps", 150.0)])
+        .splittable(true)
+        .done()
+        .capacity_limit("gbps", 1.0)
+        .goal(GoalSpec::balance("gbps", BalanceFormula::Squares).priority(0))
+        .build();
+
+    let sol = GreedyEngine
+        .solve(&problem, Budget::millis(200).with_explanations(true))
+        .expect("explain + split sort must not panic on near-equal scores");
+    assert_eq!(sol.status, SolveStatus::Feasible);
+    assert!(sol.violations.is_empty());
+    assert!(sol.split_assignments.contains_key("big"));
+}
+
+#[test]
+fn churn_aware_split_floor_finds_feasible_split_within_moved_resource_budget() {
+    use balancer::{ConstraintSpec, GoalSpec, LocalSearchEngine, ResourceChurnLimit, SolveMode};
+
+    // 90 G splittable unit pre-assigned to t0 (100 G, hard cap 82 G -> must move >= 8 G).
+    // max_moved_resource = 15 G: naive 50/50 water-filling moves 45 G (> 15 G) and fails,
+    // whereas churn-aware floors keep >= 75 G (<= 82 G) on t0 and move <= 15 G to t1.
+    let problem = Problem::builder()
+        .mode(SolveMode::Rebalance)
+        .target("t0")
+        .capacity([("gbps", 100.0)])
+        .done()
+        .target("t1")
+        .capacity([("gbps", 100.0)])
+        .done()
+        .unit("big")
+        .demand([("gbps", 90.0)])
+        .assigned("t0")
+        .splittable(true)
+        .done()
+        .capacity_limit("gbps", 0.82)
+        .constraint(ConstraintSpec::MaxChurn {
+            max_total_moves: None,
+            max_moves_per_target: None,
+            max_moved_resource: Some(ResourceChurnLimit {
+                resource: "gbps".to_string(),
+                max_absolute: 15.0,
+            }),
+        })
+        .goal(GoalSpec::balance("gbps", BalanceFormula::Squares).priority(0))
+        .build();
+
+    for sol in [
+        GreedyEngine.solve(&problem, Budget::millis(200)).unwrap(),
+        LocalSearchEngine.solve(&problem, Budget::millis(200)).unwrap(),
+    ] {
+        assert_eq!(sol.status, SolveStatus::Feasible);
+        assert!(sol.violations.is_empty(), "violations: {:?}", sol.violations);
+        let parts = sol
+            .split_assignments
+            .get("big")
+            .expect("expected feasible churn-respecting split");
+        assert_eq!(parts.len(), 2);
+        let moved_gbps: f64 = parts
+            .iter()
+            .filter(|p| p.target != "t0")
+            .map(|p| p.fraction * 90.0)
+            .sum();
+        assert!(
+            moved_gbps <= 15.0 + 1e-6,
+            "moved {moved_gbps} G exceeds 15 G budget"
+        );
+    }
+}
+
+#[test]
+fn split_quantum_denominator_enforces_exact_rational_weights_and_capacity() {
+    use balancer::{CompiledModel, GoalSpec, LocalSearchEngine, SolveMode};
+
+    // 90 G splittable unit with quantum_denominator = 16 across two 100 G targets with
+    // 60 G hard cap (max 10/16 = 56.25 G per target; 10/16 + 10/16 >= 16/16).
+    let problem = Problem::builder()
+        .mode(SolveMode::PlacePending)
+        .target("t0")
+        .capacity([("gbps", 100.0)])
+        .done()
+        .target("t1")
+        .capacity([("gbps", 100.0)])
+        .done()
+        .unit("big")
+        .demand([("gbps", 90.0)])
+        .split_quantum_denominator(16)
+        .done()
+        .capacity_limit("gbps", 0.60)
+        .goal(GoalSpec::balance("gbps", BalanceFormula::Squares).priority(0))
+        .build();
+
+    for sol in [
+        GreedyEngine.solve(&problem, Budget::millis(200)).unwrap(),
+        LocalSearchEngine.solve(&problem, Budget::millis(200)).unwrap(),
+    ] {
+        assert_eq!(sol.status, SolveStatus::Feasible);
+        assert!(sol.violations.is_empty(), "violations: {:?}", sol.violations);
+        let parts = sol
+            .split_assignments
+            .get("big")
+            .expect("expected quantized split");
+        let mut tick_sum = 0i64;
+        for p in parts {
+            let scaled = p.fraction * 16.0;
+            let rounded = scaled.round();
+            assert!(
+                (scaled - rounded).abs() <= 1e-9 && rounded >= 1.0,
+                "fraction {} is not an exact multiple of 1/16",
+                p.fraction
+            );
+            tick_sum += rounded as i64;
+        }
+        assert_eq!(tick_sum, 16);
+    }
+
+    // quantum_denominator < 2 must be rejected at compile time.
+    let bad = Problem::builder()
+        .mode(SolveMode::PlacePending)
+        .target("t0")
+        .capacity([("gbps", 100.0)])
+        .done()
+        .unit("u")
+        .demand([("gbps", 10.0)])
+        .split_quantum_denominator(1)
+        .done()
+        .build();
+    assert!(CompiledModel::compile(bad).is_err());
+}
+
 
 

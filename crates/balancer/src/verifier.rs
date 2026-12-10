@@ -421,6 +421,19 @@ pub fn verify_independent_full(
                         ),
                     });
                 }
+                if let Some(q) = sp.and_then(|s| s.quantum_denominator) {
+                    let scaled = part.fraction * (q as f64);
+                    let rounded = scaled.round();
+                    if rounded < 1.0 || (scaled - rounded).abs() > 1e-6 {
+                        violations.push(ConstraintViolation {
+                            kind: "split".to_string(),
+                            detail: format!(
+                                "unit '{u_name}' part on '{}' has fraction {:.6} which is not an exact multiple of 1/{q}",
+                                part.target, part.fraction
+                            ),
+                        });
+                    }
+                }
                 if let Some(min_amts) = sp.and_then(|s| s.min_amount.as_ref()) {
                     for (r_name, &min_a) in min_amts {
                         let dem = u_spec

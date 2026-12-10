@@ -76,6 +76,28 @@ impl TieredScore {
         Ordering::Equal
     }
 
+    /// Strictly transitive total-order lexicographical comparison (safe for `slice::sort_by`).
+    pub fn cmp_lex_total(&self, other: &Self) -> Ordering {
+        let mut keys: Vec<u32> = self
+            .tiers
+            .keys()
+            .chain(other.tiers.keys())
+            .copied()
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+
+        for k in keys {
+            let a = self.tiers.get(&k).copied().unwrap_or(0.0);
+            let b = other.tiers.get(&k).copied().unwrap_or(0.0);
+            let ord = a.total_cmp(&b);
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        Ordering::Equal
+    }
+
     /// Returns `(leading_tier, baseline_score - self_score)` for the highest-priority tier where
     /// `self` differs from `baseline`. Positive delta means `self` improved over `baseline`.
     pub fn improvement_over(&self, baseline: &Self) -> Option<(u32, f64)> {
@@ -99,12 +121,26 @@ impl TieredScore {
     }
 }
 
-/// Compare two dense tier-score slices lexicographically (zero allocation).
+/// Compare two dense tier-score slices lexicographically with `EPSILON` tolerance
+/// (for pairwise improvement checks only; not transitive for `sort_by`).
 #[inline]
 pub fn cmp_dense_lex(a: &[f64], b: &[f64]) -> Ordering {
     for (&x, &y) in a.iter().zip(b.iter()) {
         if (x - y).abs() > EPSILON {
             return x.partial_cmp(&y).unwrap_or(Ordering::Equal);
+        }
+    }
+    Ordering::Equal
+}
+
+/// Strictly transitive total-order lexicographical comparison of dense tier-score slices
+/// (safe for `slice::sort_by`).
+#[inline]
+pub fn cmp_dense_lex_total(a: &[f64], b: &[f64]) -> Ordering {
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let ord = x.total_cmp(&y);
+        if ord != Ordering::Equal {
+            return ord;
         }
     }
     Ordering::Equal
@@ -181,6 +217,7 @@ pub struct CompiledSplitSpec {
     /// Effective minimum fraction per part (`max(min_fraction, max_r min_amount[r] / demand[r])`).
     pub min_fraction: f64,
     pub same_label: Option<String>,
+    pub quantum_denominator: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -590,10 +627,22 @@ impl CompiledModel {
                         }
                     }
                 }
+                let quantum_denominator = sp.and_then(|s| s.quantum_denominator);
+                if let Some(q) = quantum_denominator
+                    && q < 2
+                {
+                    return Err(CompileError::InvalidConstraint {
+                        kind: "split",
+                        detail: format!(
+                            "unit '{u_name}' split.quantum_denominator must be >= 2, got {q}"
+                        ),
+                    });
+                }
                 unit_split[u_idx] = Some(CompiledSplitSpec {
                     max_parts,
                     min_fraction: min_eff_frac,
                     same_label: sp.and_then(|s| s.same_label.clone()),
+                    quantum_denominator,
                 });
             }
             unit_priority[u_idx] = spec.priority;
@@ -2056,7 +2105,10 @@ impl AssignmentState {
     }
 
     /// Finds the best feasible split of splittable unit `u` across `2..=max_parts` targets
-    /// using balanced water-filling without mutating state. Returns `Some((parts, tier_deltas))`.
+    /// using balanced water-filling (or integer-tick water-filling when `quantum_denominator`
+    /// is set) without mutating state. Respects `max_moved_resource` churn floors upfront by
+    /// pinning the unit's initial target with `min_stay_frac` when needed.
+    /// Returns `Some((parts, tier_deltas))`.
     pub fn find_best_split(&self, model: &CompiledModel, u: usize) -> Option<SplitCandidate> {
         if !model.splittable[u] {
             return None;
@@ -2064,17 +2116,23 @@ impl AssignmentState {
         let sp = model.unit_split[u].as_ref();
         let min_f = sp.map_or(0.0, |s| s.min_fraction);
         let max_parts = sp.and_then(|s| s.max_parts).unwrap_or(usize::MAX);
+        let quantum_denom = sp.and_then(|s| s.quantum_denominator);
         if max_parts < 2 {
             return None;
         }
         let same_label = sp.and_then(|s| s.same_label.as_deref());
 
-        // Check if moving `u` at all is blocked by `max_total_moves`.
-        if let Some(init_t) = model.initial_assignment[u] {
+        // Check move-count limits and compute the minimum fraction that must remain on `init_t`
+        // to satisfy every `max_moved_resource` churn budget.
+        let init_target = model.initial_assignment[u];
+        let mut min_stay_frac = 0.0_f64;
+        if let Some(init_t) = init_target {
+            let mut max_moved_frac = 1.0_f64;
             for c in &model.constraints {
                 if let CompiledConstraint::MaxChurn {
                     max_total_moves,
                     max_moves_per_target,
+                    max_moved_resource,
                     ..
                 } = c
                 {
@@ -2088,9 +2146,22 @@ impl AssignmentState {
                     {
                         return None;
                     }
+                    if let Some((ri, _, max_abs)) = max_moved_resource {
+                        let dem = model.demand_on(u, init_t, *ri);
+                        if dem > EPSILON {
+                            let rem = (*max_abs - self.moved_resource[*ri]).max(0.0);
+                            max_moved_frac = max_moved_frac.min((rem / dem).clamp(0.0, 1.0));
+                        }
+                    }
                 }
             }
+            min_stay_frac = (1.0 - max_moved_frac).max(0.0);
+            if min_stay_frac >= 1.0 - EPSILON {
+                return None;
+            }
         }
+        let pin_init = init_target.is_some() && min_stay_frac > EPSILON;
+        let init_floor = min_f.max(min_stay_frac);
 
         // Partition eligible targets by `same_label` value (or a single cohort if `None`).
         let mut cohorts: BTreeMap<String, Vec<usize>> = BTreeMap::new();
@@ -2110,16 +2181,19 @@ impl AssignmentState {
         let mut best_score: Option<Vec<f64>> = None;
 
         for targets in cohorts.values() {
-            // Compute max feasible fraction per target and filter by `min_f`.
+            // Compute max feasible fraction per target and filter by `min_f` (and quantum floor).
+            let min_cand_cap = match quantum_denom {
+                Some(q) => min_f.max(1.0 / (q as f64)),
+                None => min_f.max(1e-9),
+            };
             let mut cands: Vec<(usize, f64, Vec<f64>)> = Vec::new();
             for &t in targets {
                 let mf = self.max_feasible_fraction(model, u, t);
-                if mf + EPSILON < min_f.max(1e-9) {
+                if mf + EPSILON < min_cand_cap {
                     continue;
                 }
                 let mut d = vec![0.0; nt];
                 self.delta_place_part_separable(model, u, t, mf.min(0.5), &mut d);
-                // Normalize score per unit fraction for ranking targets within the cohort.
                 let scale = mf.clamp(1e-9, 0.5);
                 for v in &mut d {
                     *v /= scale;
@@ -2129,97 +2203,76 @@ impl AssignmentState {
             if cands.len() < 2 {
                 continue;
             }
-            // Sort by best per-fraction tier score, breaking ties by larger max feasible fraction.
-            cands.sort_by(|a, b| {
-                cmp_dense_lex(&a.2, &b.2)
-                    .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal))
-            });
+
+            // If churn requires keeping `min_stay_frac` on `init_t`, pin `init_t` at index 0.
+            if pin_init {
+                let init_t = init_target.unwrap();
+                let Some(pos) = cands.iter().position(|c| c.0 == init_t) else {
+                    continue;
+                };
+                if cands[pos].1 + EPSILON < init_floor {
+                    continue;
+                }
+                cands.swap(0, pos);
+                cands[1..].sort_by(|a, b| {
+                    cmp_dense_lex_total(&a.2, &b.2)
+                        .then_with(|| b.1.total_cmp(&a.1))
+                        .then_with(|| a.0.cmp(&b.0))
+                });
+            } else {
+                // Strictly transitive sort: best per-fraction tier score, then larger capacity, then id.
+                cands.sort_by(|a, b| {
+                    cmp_dense_lex_total(&a.2, &b.2)
+                        .then_with(|| b.1.total_cmp(&a.1))
+                        .then_with(|| a.0.cmp(&b.0))
+                });
+            }
 
             let max_k = cands.len().min(max_parts);
             let max_k_by_min = if min_f > EPSILON {
-                ((1.0 + EPSILON) / min_f).floor() as usize
+                if pin_init {
+                    1 + ((1.0 - init_floor + EPSILON).max(0.0) / min_f).floor() as usize
+                } else {
+                    ((1.0 + EPSILON) / min_f).floor() as usize
+                }
             } else {
                 max_k
             };
-            let upper_k = max_k.min(max_k_by_min);
+            let max_k_by_quantum = quantum_denom.map_or(usize::MAX, |q| q as usize);
+            let upper_k = max_k.min(max_k_by_min).min(max_k_by_quantum);
             if upper_k < 2 {
                 continue;
             }
 
-            // Find smallest `k >= 2` whose top-k (or largest-capacity k) targets sum to >= 1.0.
-            let mut chosen: Option<Vec<(usize, f64)>> = None;
-            for k in 2..=upper_k {
-                let sum_mf: f64 = cands[..k].iter().map(|c| c.1).sum();
-                if sum_mf + EPSILON >= 1.0 {
-                    // Water-filling allocation: start at `min_f`, distribute `rem = 1.0 - k*min_f`
-                    // proportionally to headroom `(mf - min_f)` so every part satisfies
-                    // `min_f <= frac <= mf` and `sum(frac) == 1.0`.
-                    let mut fracs = vec![min_f; k];
-                    let mut rem = (1.0 - (k as f64) * min_f).max(0.0);
-                    let mut active: Vec<usize> = (0..k).collect();
-                    while rem > 1e-12 && !active.is_empty() {
-                        let total_slack: f64 = active
-                            .iter()
-                            .map(|&i| (cands[i].1 - fracs[i]).max(0.0))
-                            .sum();
-                        if total_slack <= 1e-12 {
-                            break;
-                        }
-                        let mut next_active = Vec::with_capacity(active.len());
-                        let mut distributed = 0.0;
-                        for &i in &active {
-                            let slack = (cands[i].1 - fracs[i]).max(0.0);
-                            let add = (rem * (slack / total_slack)).min(slack);
-                            fracs[i] += add;
-                            distributed += add;
-                            if cands[i].1 - fracs[i] > 1e-12 {
-                                next_active.push(i);
-                            }
-                        }
-                        rem -= distributed;
-                        active = next_active;
-                        if distributed <= 1e-15 {
-                            break;
-                        }
-                    }
-                    let sum_f: f64 = fracs.iter().sum();
-                    if (sum_f - 1.0).abs() <= 1e-6 {
-                        let parts: Vec<(usize, f64)> = (0..k)
-                            .map(|i| (cands[i].0, fracs[i] / sum_f))
-                            .collect();
-                        chosen = Some(parts);
-                        break;
-                    }
-                }
-            }
-
-            // Fallback: if score-sorted top-k didn't have enough capacity, sort by descending `mf`.
-            if chosen.is_none() {
-                cands.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal));
-                let sum_mf: f64 = cands[..upper_k].iter().map(|c| c.1).sum();
-                if sum_mf + EPSILON >= 1.0 {
+            let try_allocate =
+                |cands: &[(usize, f64, Vec<f64>)], upper_k: usize| -> Option<Vec<(usize, f64)>> {
                     for k in 2..=upper_k {
-                        let sm: f64 = cands[..k].iter().map(|c| c.1).sum();
-                        if sm + EPSILON >= 1.0 {
-                            let mut fracs = vec![min_f; k];
-                            let mut rem = (1.0 - (k as f64) * min_f).max(0.0);
-                            for i in 0..k {
-                                let add = rem.min((cands[i].1 - fracs[i]).max(0.0));
-                                fracs[i] += add;
-                                rem -= add;
-                            }
-                            let sum_f: f64 = fracs.iter().sum();
-                            if (sum_f - 1.0).abs() <= 1e-6 {
-                                chosen = Some(
-                                    (0..k)
-                                        .map(|i| (cands[i].0, fracs[i] / sum_f))
-                                        .collect(),
-                                );
-                                break;
-                            }
+                        let caps: Vec<f64> = cands[..k].iter().map(|c| c.1).collect();
+                        let mut floors = vec![min_f; k];
+                        if pin_init {
+                            floors[0] = init_floor;
+                        }
+                        if let Some(fracs) = allocate_split_fractions(&caps, &floors, quantum_denom)
+                        {
+                            return Some(
+                                (0..k).map(|i| (cands[i].0, fracs[i])).collect(),
+                            );
                         }
                     }
+                    None
+                };
+
+            let mut chosen = try_allocate(&cands, upper_k);
+
+            // Fallback: if score-sorted top-k didn't have enough capacity, sort by descending `mf`
+            // (keeping `init_t` pinned at index 0 when required by churn).
+            if chosen.is_none() {
+                if pin_init {
+                    cands[1..].sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                } else {
+                    cands.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                 }
+                chosen = try_allocate(&cands, upper_k);
             }
 
             if let Some(parts) = chosen {
@@ -3159,3 +3212,131 @@ pub(crate) fn hrw_hash(key: &str, target_name: &str) -> u64 {
     h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     h ^ (h >> 31)
 }
+
+/// Allocates split fractions summing to `1.0` across `k` targets subject to per-target
+/// `floors[i] <= frac[i] <= caps[i]`. When `quantum_denominator == Some(q)`, performs exact
+/// integer-tick water-filling so every part is an exact multiple `ticks[i] / q` with
+/// `sum(ticks) == q` and `1 <= ticks[i] <= floor(caps[i] * q)`.
+fn allocate_split_fractions(
+    caps: &[f64],
+    floors: &[f64],
+    quantum_denominator: Option<u32>,
+) -> Option<Vec<f64>> {
+    let k = caps.len();
+    if k < 2 || floors.len() != k {
+        return None;
+    }
+
+    if let Some(q) = quantum_denominator {
+        if q < 2 {
+            return None;
+        }
+        let qf = q as f64;
+        let q_u64 = q as u64;
+        let mut lo = vec![0u64; k];
+        let mut hi = vec![0u64; k];
+        for i in 0..k {
+            lo[i] = (floors[i] * qf - EPSILON).ceil().max(1.0) as u64;
+            hi[i] = (caps[i] * qf + EPSILON).floor().max(0.0) as u64;
+            if lo[i] > hi[i] {
+                return None;
+            }
+        }
+        let sum_lo: u64 = lo.iter().sum();
+        let sum_hi: u64 = hi.iter().sum();
+        if sum_lo > q_u64 || sum_hi < q_u64 {
+            return None;
+        }
+
+        let mut ticks = lo;
+        let mut rem = q_u64 - sum_lo;
+        while rem > 0 {
+            let total_slack: u64 = (0..k).map(|i| hi[i] - ticks[i]).sum();
+            if total_slack == 0 {
+                return None;
+            }
+            let mut remainders: Vec<(f64, usize)> = Vec::with_capacity(k);
+            let mut added_total = 0u64;
+            for i in 0..k {
+                let slack = hi[i] - ticks[i];
+                if slack == 0 {
+                    continue;
+                }
+                let exact = (rem as f64) * (slack as f64 / total_slack as f64);
+                let add = (exact.floor() as u64).min(slack);
+                ticks[i] += add;
+                added_total += add;
+                if ticks[i] < hi[i] {
+                    remainders.push((exact - (add as f64), i));
+                }
+            }
+            rem -= added_total;
+            if rem > 0 && added_total == 0 {
+                // Largest-remainder (Hamilton) distribution of the remaining ticks.
+                remainders.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                for &(_, i) in &remainders {
+                    if rem == 0 {
+                        break;
+                    }
+                    if ticks[i] < hi[i] {
+                        ticks[i] += 1;
+                        rem -= 1;
+                    }
+                }
+            }
+        }
+        return Some(ticks.into_iter().map(|t| (t as f64) / qf).collect());
+    }
+
+    // Continuous water-filling path.
+    let mut sum_floor = 0.0;
+    let mut sum_cap = 0.0;
+    for i in 0..k {
+        if floors[i] > caps[i] + EPSILON {
+            return None;
+        }
+        sum_floor += floors[i];
+        sum_cap += caps[i];
+    }
+    if sum_floor > 1.0 + EPSILON || sum_cap + EPSILON < 1.0 {
+        return None;
+    }
+
+    let mut fracs = floors.to_vec();
+    let mut rem = (1.0 - sum_floor).max(0.0);
+    let mut active: Vec<usize> = (0..k).collect();
+    while rem > 1e-12 && !active.is_empty() {
+        let total_slack: f64 = active.iter().map(|&i| (caps[i] - fracs[i]).max(0.0)).sum();
+        if total_slack <= 1e-12 {
+            break;
+        }
+        let mut next_active = Vec::with_capacity(active.len());
+        let mut distributed = 0.0;
+        for &i in &active {
+            let slack = (caps[i] - fracs[i]).max(0.0);
+            let add = (rem * (slack / total_slack)).min(slack);
+            fracs[i] += add;
+            distributed += add;
+            if caps[i] - fracs[i] > 1e-12 {
+                next_active.push(i);
+            }
+        }
+        rem -= distributed;
+        active = next_active;
+        if distributed <= 1e-15 {
+            break;
+        }
+    }
+
+    let sum_f: f64 = fracs.iter().sum();
+    if (sum_f - 1.0).abs() > 1e-6 || fracs.iter().any(|&f| f <= EPSILON) {
+        return None;
+    }
+    if (sum_f - 1.0).abs() > 1e-15 {
+        for f in &mut fracs {
+            *f /= sum_f;
+        }
+    }
+    Some(fracs)
+}
+
