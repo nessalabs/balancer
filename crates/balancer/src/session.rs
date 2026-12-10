@@ -138,13 +138,13 @@ impl Session {
                 return;
             }
             // Check per-target capacity limits directly against live `state.target_used`.
-            for c in &model.constraints {
+            for &ci in &model.non_quota_constraints {
                 if let crate::compiled::CompiledConstraint::Capacity {
                     resource_idx,
                     scope_key,
                     target_limits,
                     ..
-                } = c
+                } = &model.constraints[ci]
                     && scope_key.is_none()
                 {
                     let dem = demands[*resource_idx];

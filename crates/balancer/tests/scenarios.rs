@@ -1779,5 +1779,77 @@ fn split_quantum_denominator_enforces_exact_rational_weights_and_capacity() {
     assert!(CompiledModel::compile(bad).is_err());
 }
 
+#[test]
+fn inverted_quota_index_handles_per_target_and_global_target_quotas() {
+    use balancer::{
+        CompiledModel, ConstraintSpec, GoalKind, GoalSpec, LabelExpr, LabelValue, SolveMode,
+        UnitExpr,
+    };
+
+    // 1. Per-target soft quotas (many targets, ~10 quotas per target) + global-target per-tenant
+    // quotas (every target matched, 1 quota per unit) — exercises both sides of O(min(|Q_u|, |Q_t|)).
+    let mut b = Problem::builder().mode(SolveMode::PlacePending);
+    for t in 0..40 {
+        b = b
+            .target(format!("t{t:02}"))
+            .capacity([("gbps", 100.0)])
+            .label("peer", format!("p{t:02}"))
+            .done();
+    }
+    for u in 0..400 {
+        b = b
+            .unit(format!("u{u:03}"))
+            .demand([("gbps", 5.0)])
+            .label("tenant", format!("ten{:02}", u % 20))
+            .done();
+    }
+    b = b.capacity_limit("gbps", 1.0);
+    // 40 * 10 = 400 per-target soft quotas
+    for t in 0..40 {
+        for g in 0..10 {
+            b = b.constraint(ConstraintSpec::Quota {
+                where_unit: vec![UnitExpr::label_eq("tenant", format!("ten{g:02}"))],
+                where_target: vec![LabelExpr::eq(
+                    "peer",
+                    LabelValue::String(format!("p{t:02}")),
+                )],
+                resource: "gbps".to_string(),
+                max_share: None,
+                max_absolute: Some(15.0),
+                soft: true,
+            });
+        }
+    }
+    // 20 global-target hard quotas (each covers all 40 targets, only 20 units)
+    for g in 0..20 {
+        b = b.constraint(ConstraintSpec::Quota {
+            where_unit: vec![UnitExpr::label_eq("tenant", format!("ten{g:02}"))],
+            where_target: vec![],
+            resource: "gbps".to_string(),
+            max_share: None,
+            max_absolute: Some(100.0),
+            soft: false,
+        });
+    }
+    let problem = b
+        .goal(GoalSpec {
+            priority: 0,
+            weight: 1.0,
+            kind: GoalKind::QuotaOverage,
+        })
+        .goal(GoalSpec::balance("gbps", BalanceFormula::Squares).priority(1))
+        .build();
+
+    let compiled = CompiledModel::compile(problem.clone()).unwrap();
+    assert!(compiled.has_quotas_by_unit);
+    assert_eq!(compiled.num_quotas, 420);
+    assert_eq!(compiled.non_quota_constraints.len(), 1);
+
+    let sol = GreedyEngine.solve(&problem, Budget::millis(2000)).unwrap();
+    assert_eq!(sol.status, SolveStatus::Feasible);
+    assert!(sol.violations.is_empty(), "violations: {:?}", sol.violations);
+    assert_eq!(sol.assignments.len(), 400);
+}
+
 
 

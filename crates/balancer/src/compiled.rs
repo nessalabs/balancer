@@ -329,6 +329,18 @@ pub struct CompiledModel {
 
     pub constraints: Vec<CompiledConstraint>,
     pub num_quotas: usize,
+    /// Inverted index: `quotas_by_target[t]` holds indices into `constraints` for every `Quota`
+    /// whose `target_mask[t]` is true.
+    pub quotas_by_target: Vec<Vec<usize>>,
+    /// Inverted index: `quotas_by_unit[u]` holds indices into `constraints` for every `Quota`
+    /// whose `unit_mask[u]` is true (populated when total entries <= 8M for bounded memory).
+    pub quotas_by_unit: Vec<Vec<usize>>,
+    pub has_quotas_by_unit: bool,
+    /// Indices into `constraints` of all non-`Quota` constraints (avoids scanning thousands of
+    /// quotas when checking Capacity/Spread/Colocate/MaxChurn/Depend).
+    pub non_quota_constraints: Vec<usize>,
+    /// Indices into `constraints` of all `MaxChurn` constraints.
+    pub churn_constraints: Vec<usize>,
     /// Table lengths `num_groups * num_scopes` for each compiled `Depend` constraint.
     pub depend_table_sizes: Vec<usize>,
     pub has_non_separable_goals: bool,
@@ -1459,6 +1471,60 @@ impl CompiledModel {
             .any(|g| matches!(g.kind, CompiledGoalKind::FixedCost));
 
         let mode = problem.mode;
+        // Build inverted indices for O(min(|Q_u|, |Q_t|)) quota lookup and O(1) non-quota scans.
+        let mut quotas_by_target: Vec<Vec<usize>> = if num_quotas > 0 {
+            vec![Vec::new(); num_targets]
+        } else {
+            Vec::new()
+        };
+        let mut non_quota_constraints: Vec<usize> = Vec::new();
+        let mut churn_constraints: Vec<usize> = Vec::new();
+        let mut total_unit_quota_entries: usize = 0;
+
+        for (ci, c) in constraints.iter().enumerate() {
+            match c {
+                CompiledConstraint::Quota {
+                    unit_mask,
+                    target_mask,
+                    ..
+                } => {
+                    for (t, &hit) in target_mask.iter().enumerate() {
+                        if hit {
+                            quotas_by_target[t].push(ci);
+                        }
+                    }
+                    total_unit_quota_entries += unit_mask.iter().filter(|&&b| b).count();
+                }
+                CompiledConstraint::MaxChurn { .. } => {
+                    non_quota_constraints.push(ci);
+                    churn_constraints.push(ci);
+                }
+                _ => {
+                    non_quota_constraints.push(ci);
+                }
+            }
+        }
+
+        const MAX_UNIT_QUOTA_INDEX_ENTRIES: usize = 8_000_000;
+        let has_quotas_by_unit =
+            num_quotas > 0 && total_unit_quota_entries <= MAX_UNIT_QUOTA_INDEX_ENTRIES;
+        let mut quotas_by_unit: Vec<Vec<usize>> = if has_quotas_by_unit {
+            vec![Vec::new(); num_units]
+        } else {
+            Vec::new()
+        };
+        if has_quotas_by_unit {
+            for (ci, c) in constraints.iter().enumerate() {
+                if let CompiledConstraint::Quota { unit_mask, .. } = c {
+                    for (u, &hit) in unit_mask.iter().enumerate() {
+                        if hit {
+                            quotas_by_unit[u].push(ci);
+                        }
+                    }
+                }
+            }
+        }
+
         Ok(Self {
             problem,
             mode,
@@ -1495,6 +1561,11 @@ impl CompiledModel {
             elig_group_requires,
             constraints,
             num_quotas,
+            quotas_by_target,
+            quotas_by_unit,
+            has_quotas_by_unit,
+            non_quota_constraints,
+            churn_constraints,
             depend_table_sizes,
             has_non_separable_goals,
             has_pack_goal,
@@ -1503,6 +1574,102 @@ impl CompiledModel {
             goals,
             damping_min_improvement,
         })
+    }
+
+    /// Visits every `Quota` constraint containing both unit `u` and target `t` in
+    /// `O(min(|Q_u|, |Q_t|))` time (or `O(|Q_t|)` if the unit index exceeded the 8M cap).
+    /// Passes `(quota_idx, resource_idx, limit, soft)`.
+    #[inline]
+    pub fn for_each_matching_quota(
+        &self,
+        u: usize,
+        t: usize,
+        mut f: impl FnMut(usize, Option<usize>, f64, bool),
+    ) {
+        if self.num_quotas == 0 {
+            return;
+        }
+        if self.has_quotas_by_unit && self.quotas_by_unit[u].len() <= self.quotas_by_target[t].len()
+        {
+            for &ci in &self.quotas_by_unit[u] {
+                if let CompiledConstraint::Quota {
+                    quota_idx,
+                    target_mask,
+                    resource_idx,
+                    limit,
+                    soft,
+                    ..
+                } = &self.constraints[ci]
+                    && target_mask[t]
+                {
+                    f(*quota_idx, *resource_idx, *limit, *soft);
+                }
+            }
+        } else {
+            for &ci in &self.quotas_by_target[t] {
+                if let CompiledConstraint::Quota {
+                    quota_idx,
+                    unit_mask,
+                    resource_idx,
+                    limit,
+                    soft,
+                    ..
+                } = &self.constraints[ci]
+                    && unit_mask[u]
+                {
+                    f(*quota_idx, *resource_idx, *limit, *soft);
+                }
+            }
+        }
+    }
+
+    /// Short-circuiting variant of [`Self::for_each_matching_quota`]: stops and returns `false`
+    /// as soon as `f` returns `false`.
+    #[inline]
+    pub fn for_each_matching_quota_while(
+        &self,
+        u: usize,
+        t: usize,
+        mut f: impl FnMut(usize, Option<usize>, f64, bool) -> bool,
+    ) -> bool {
+        if self.num_quotas == 0 {
+            return true;
+        }
+        if self.has_quotas_by_unit && self.quotas_by_unit[u].len() <= self.quotas_by_target[t].len()
+        {
+            for &ci in &self.quotas_by_unit[u] {
+                if let CompiledConstraint::Quota {
+                    quota_idx,
+                    target_mask,
+                    resource_idx,
+                    limit,
+                    soft,
+                    ..
+                } = &self.constraints[ci]
+                    && target_mask[t]
+                    && !f(*quota_idx, *resource_idx, *limit, *soft)
+                {
+                    return false;
+                }
+            }
+        } else {
+            for &ci in &self.quotas_by_target[t] {
+                if let CompiledConstraint::Quota {
+                    quota_idx,
+                    unit_mask,
+                    resource_idx,
+                    limit,
+                    soft,
+                    ..
+                } = &self.constraints[ci]
+                    && unit_mask[u]
+                    && !f(*quota_idx, *resource_idx, *limit, *soft)
+                {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     #[inline]
@@ -1806,27 +1973,16 @@ impl AssignmentState {
                 }
                 CompiledGoalKind::QuotaOverage => {
                     let mut ov_delta = 0.0;
-                    for c in &model.constraints {
-                        if let CompiledConstraint::Quota {
-                            quota_idx,
-                            unit_mask,
-                            target_mask,
-                            resource_idx,
-                            limit,
-                            soft: true,
-                            ..
-                        } = c
-                            && unit_mask[u]
-                            && target_mask[t]
-                        {
+                    model.for_each_matching_quota(u, t, |quota_idx, resource_idx, limit, soft| {
+                        if soft {
                             let inc = match resource_idx {
-                                Some(ri) => model.demand_on(u, t, *ri) * frac,
+                                Some(ri) => model.demand_on(u, t, ri) * frac,
                                 None => frac,
                             };
-                            let cur = self.quota_used[*quota_idx];
-                            ov_delta += (cur + inc - *limit).max(0.0) - (cur - *limit).max(0.0);
+                            let cur = self.quota_used[quota_idx];
+                            ov_delta += (cur + inc - limit).max(0.0) - (cur - limit).max(0.0);
                         }
-                    }
+                    });
                     ov_delta
                 }
                 CompiledGoalKind::ResourceRatio {
@@ -1957,34 +2113,27 @@ impl AssignmentState {
             }
         }
 
-        if model.num_quotas > 0 || !model.depend_table_sizes.is_empty() {
-            for c in &model.constraints {
-                match c {
-                    CompiledConstraint::Quota {
-                        quota_idx,
-                        unit_mask,
-                        target_mask,
-                        resource_idx,
-                        ..
-                    } if unit_mask[u] && target_mask[t] => {
-                        let inc = match resource_idx {
-                            Some(ri) => model.demand_on(u, t, *ri),
-                            None => 1.0,
-                        };
-                        self.quota_used[*quota_idx] += inc;
-                    }
-                    CompiledConstraint::Depend {
-                        depend_idx,
-                        unit_group_id,
-                        target_scope_id,
-                        num_scopes,
-                        ..
-                    } => {
-                        if let (Some(g), Some(s)) = (unit_group_id[u], target_scope_id[t]) {
-                            self.depend_counts[*depend_idx][g * *num_scopes + s] += 1;
-                        }
-                    }
-                    _ => {}
+        if model.num_quotas > 0 {
+            model.for_each_matching_quota(u, t, |quota_idx, resource_idx, _, _| {
+                let inc = match resource_idx {
+                    Some(ri) => model.demand_on(u, t, ri),
+                    None => 1.0,
+                };
+                self.quota_used[quota_idx] += inc;
+            });
+        }
+        if !model.depend_table_sizes.is_empty() {
+            for &ci in &model.non_quota_constraints {
+                if let CompiledConstraint::Depend {
+                    depend_idx,
+                    unit_group_id,
+                    target_scope_id,
+                    num_scopes,
+                    ..
+                } = &model.constraints[ci]
+                    && let (Some(g), Some(s)) = (unit_group_id[u], target_scope_id[t])
+                {
+                    self.depend_counts[*depend_idx][g * *num_scopes + s] += 1;
                 }
             }
         }
@@ -2012,24 +2161,13 @@ impl AssignmentState {
                 }
             }
             if model.num_quotas > 0 {
-                for c in &model.constraints {
-                    if let CompiledConstraint::Quota {
-                        quota_idx,
-                        unit_mask,
-                        target_mask,
-                        resource_idx,
-                        ..
-                    } = c
-                        && unit_mask[u]
-                        && target_mask[t]
-                    {
-                        let inc = match resource_idx {
-                            Some(ri) => model.demand_on(u, t, *ri) * frac,
-                            None => frac,
-                        };
-                        self.quota_used[*quota_idx] += inc;
-                    }
-                }
+                model.for_each_matching_quota(u, t, |quota_idx, resource_idx, _, _| {
+                    let inc = match resource_idx {
+                        Some(ri) => model.demand_on(u, t, ri) * frac,
+                        None => frac,
+                    };
+                    self.quota_used[quota_idx] += inc;
+                });
             }
         }
 
@@ -2056,50 +2194,45 @@ impl AssignmentState {
     pub fn max_feasible_fraction(&self, model: &CompiledModel, u: usize, t: usize) -> f64 {
         let nr = model.num_resources();
         let mut max_f = 1.0_f64;
-        for c in &model.constraints {
-            match c {
-                CompiledConstraint::Capacity {
-                    resource_idx,
-                    scope_key,
-                    transient,
-                    target_limits,
-                    ..
-                } if scope_key.is_none() => {
-                    let dem = model.demand_on(u, t, *resource_idx);
-                    if dem <= 0.0 {
-                        continue;
-                    }
-                    let slot = t * nr + *resource_idx;
-                    let rem = (target_limits[t] - self.target_used[slot]).max(0.0);
-                    max_f = max_f.min(rem / dem);
-                    if *transient && model.initial_assignment[u] != Some(t) {
-                        let tr_rem = (target_limits[t]
-                            - model.target_transient_base[slot]
-                            - self.target_transient_incoming[slot])
-                            .max(0.0);
-                        max_f = max_f.min(tr_rem / dem);
-                    }
+        for &ci in &model.non_quota_constraints {
+            if let CompiledConstraint::Capacity {
+                resource_idx,
+                scope_key,
+                transient,
+                target_limits,
+                ..
+            } = &model.constraints[ci]
+                && scope_key.is_none()
+            {
+                let dem = model.demand_on(u, t, *resource_idx);
+                if dem <= 0.0 {
+                    continue;
                 }
-                CompiledConstraint::Quota {
-                    quota_idx,
-                    unit_mask,
-                    target_mask,
-                    resource_idx,
-                    limit,
-                    soft: false,
-                    ..
-                } if unit_mask[u] && target_mask[t] => {
+                let slot = t * nr + *resource_idx;
+                let rem = (target_limits[t] - self.target_used[slot]).max(0.0);
+                max_f = max_f.min(rem / dem);
+                if *transient && model.initial_assignment[u] != Some(t) {
+                    let tr_rem = (target_limits[t]
+                        - model.target_transient_base[slot]
+                        - self.target_transient_incoming[slot])
+                        .max(0.0);
+                    max_f = max_f.min(tr_rem / dem);
+                }
+            }
+        }
+        if model.num_quotas > 0 {
+            model.for_each_matching_quota(u, t, |quota_idx, resource_idx, limit, soft| {
+                if !soft {
                     let inc = match resource_idx {
-                        Some(ri) => model.demand_on(u, t, *ri),
+                        Some(ri) => model.demand_on(u, t, ri),
                         None => 1.0,
                     };
                     if inc > 0.0 {
-                        let rem = (*limit - self.quota_used[*quota_idx]).max(0.0);
+                        let rem = (limit - self.quota_used[quota_idx]).max(0.0);
                         max_f = max_f.min(rem / inc);
                     }
                 }
-                _ => {}
-            }
+            });
         }
         max_f.clamp(0.0, 1.0)
     }
@@ -2128,13 +2261,13 @@ impl AssignmentState {
         let mut min_stay_frac = 0.0_f64;
         if let Some(init_t) = init_target {
             let mut max_moved_frac = 1.0_f64;
-            for c in &model.constraints {
+            for &ci in &model.churn_constraints {
                 if let CompiledConstraint::MaxChurn {
                     max_total_moves,
                     max_moves_per_target,
                     max_moved_resource,
                     ..
-                } = c
+                } = &model.constraints[ci]
                 {
                     if let Some(mt) = max_total_moves
                         && self.total_moves + 1 > *mt
@@ -2284,11 +2417,11 @@ impl AssignmentState {
                         .filter(|&&(t, _)| t != init_t)
                         .map(|&(_, f)| f)
                         .sum();
-                    for c in &model.constraints {
+                    for &ci in &model.churn_constraints {
                         if let CompiledConstraint::MaxChurn {
                             max_moved_resource: Some((ri, _, max_abs)),
                             ..
-                        } = c
+                        } = &model.constraints[ci]
                             && self.moved_resource[*ri]
                                 + model.demand_on(u, init_t, *ri) * moved_frac
                                 > *max_abs + EPSILON
@@ -2298,31 +2431,30 @@ impl AssignmentState {
                         }
                     }
                 }
-                if ok {
-                    for c in &model.constraints {
-                        if let CompiledConstraint::Quota {
-                            quota_idx,
-                            unit_mask,
-                            target_mask,
-                            resource_idx,
-                            limit,
-                            soft: false,
-                            ..
-                        } = c
-                            && unit_mask[u]
-                        {
-                            let add: f64 = parts
-                                .iter()
-                                .filter(|&&(t, _)| target_mask[t])
-                                .map(|&(t, f)| match resource_idx {
-                                    Some(ri) => model.demand_on(u, t, *ri) * f,
+                if ok && model.num_quotas > 0 {
+                    // Accumulate additions per hard quota touched by any part in `parts`.
+                    let mut quota_adds: Vec<(usize, f64, f64)> = Vec::new();
+                    for &(t, f) in &parts {
+                        model.for_each_matching_quota(u, t, |quota_idx, resource_idx, limit, soft| {
+                            if !soft {
+                                let inc = match resource_idx {
+                                    Some(ri) => model.demand_on(u, t, ri) * f,
                                     None => f,
-                                })
-                                .sum();
-                            if self.quota_used[*quota_idx] + add > *limit + EPSILON {
-                                ok = false;
-                                break;
+                                };
+                                if let Some(entry) =
+                                    quota_adds.iter_mut().find(|e| e.0 == quota_idx)
+                                {
+                                    entry.1 += inc;
+                                } else {
+                                    quota_adds.push((quota_idx, inc, limit));
+                                }
                             }
+                        });
+                    }
+                    for (quota_idx, add, limit) in quota_adds {
+                        if self.quota_used[quota_idx] + add > limit + EPSILON {
+                            ok = false;
+                            break;
                         }
                     }
                 }
@@ -2390,34 +2522,27 @@ impl AssignmentState {
             }
         }
 
-        if model.num_quotas > 0 || !model.depend_table_sizes.is_empty() {
-            for c in &model.constraints {
-                match c {
-                    CompiledConstraint::Quota {
-                        quota_idx,
-                        unit_mask,
-                        target_mask,
-                        resource_idx,
-                        ..
-                    } if unit_mask[u] && target_mask[t] => {
-                        let dec = match resource_idx {
-                            Some(ri) => model.demand_on(u, t, *ri),
-                            None => 1.0,
-                        };
-                        self.quota_used[*quota_idx] -= dec;
-                    }
-                    CompiledConstraint::Depend {
-                        depend_idx,
-                        unit_group_id,
-                        target_scope_id,
-                        num_scopes,
-                        ..
-                    } => {
-                        if let (Some(g), Some(s)) = (unit_group_id[u], target_scope_id[t]) {
-                            self.depend_counts[*depend_idx][g * *num_scopes + s] -= 1;
-                        }
-                    }
-                    _ => {}
+        if model.num_quotas > 0 {
+            model.for_each_matching_quota(u, t, |quota_idx, resource_idx, _, _| {
+                let dec = match resource_idx {
+                    Some(ri) => model.demand_on(u, t, ri),
+                    None => 1.0,
+                };
+                self.quota_used[quota_idx] -= dec;
+            });
+        }
+        if !model.depend_table_sizes.is_empty() {
+            for &ci in &model.non_quota_constraints {
+                if let CompiledConstraint::Depend {
+                    depend_idx,
+                    unit_group_id,
+                    target_scope_id,
+                    num_scopes,
+                    ..
+                } = &model.constraints[ci]
+                    && let (Some(g), Some(s)) = (unit_group_id[u], target_scope_id[t])
+                {
+                    self.depend_counts[*depend_idx][g * *num_scopes + s] -= 1;
                 }
             }
         }
@@ -2447,8 +2572,8 @@ impl AssignmentState {
         check_depend: bool,
     ) -> bool {
         let nr = model.num_resources();
-        for c in &model.constraints {
-            match c {
+        for &ci in &model.non_quota_constraints {
+            match &model.constraints[ci] {
                 CompiledConstraint::Capacity {
                     resource_idx,
                     max_utilization,
@@ -2499,25 +2624,7 @@ impl AssignmentState {
                         }
                     }
                 }
-                CompiledConstraint::Quota {
-                    quota_idx,
-                    unit_mask,
-                    target_mask,
-                    resource_idx,
-                    limit,
-                    soft,
-                    ..
-                } => {
-                    if !*soft && unit_mask[u] && target_mask[t] {
-                        let inc = match resource_idx {
-                            Some(ri) => model.demand_on(u, t, *ri),
-                            None => 1.0,
-                        };
-                        if self.quota_used[*quota_idx] + inc > *limit + EPSILON {
-                            return false;
-                        }
-                    }
-                }
+                CompiledConstraint::Quota { .. } => {}
                 CompiledConstraint::MaxChurn {
                     max_total_moves,
                     max_moves_per_target,
@@ -2677,7 +2784,19 @@ impl AssignmentState {
                 CompiledConstraint::Drain { .. } => {}
             }
         }
-        true
+        model.num_quotas == 0
+            || model.for_each_matching_quota_while(u, t, |quota_idx, resource_idx, limit, soft| {
+                if !soft {
+                    let inc = match resource_idx {
+                        Some(ri) => model.demand_on(u, t, ri),
+                        None => 1.0,
+                    };
+                    if self.quota_used[quota_idx] + inc > limit + EPSILON {
+                        return false;
+                    }
+                }
+                true
+            })
     }
 
     /// Checks whether moving already-unplaced `u` out of `from_t` to `to_t` would leave any
@@ -2689,7 +2808,7 @@ impl AssignmentState {
         from_t: usize,
         to_t: usize,
     ) -> bool {
-        for c in &model.constraints {
+        for &ci in &model.non_quota_constraints {
             if let CompiledConstraint::Depend {
                 depend_idx,
                 unit_group_id,
@@ -2697,7 +2816,7 @@ impl AssignmentState {
                 num_scopes,
                 rev_deps_of,
                 ..
-            } = c
+            } = &model.constraints[ci]
                 && let Some(g) = unit_group_id[u]
                 && !rev_deps_of[g].is_empty()
                 && let Some(from_s) = target_scope_id[from_t]
@@ -2718,13 +2837,13 @@ impl AssignmentState {
 
     /// Returns true if all `Depend` constraints are currently satisfied across all scopes.
     pub fn depend_all_ok(&self, model: &CompiledModel) -> bool {
-        for c in &model.constraints {
+        for &ci in &model.non_quota_constraints {
             if let CompiledConstraint::Depend {
                 depend_idx,
                 num_scopes,
                 deps_of,
                 ..
-            } = c
+            } = &model.constraints[ci]
             {
                 let counts = &self.depend_counts[*depend_idx];
                 for (g, deps) in deps_of.iter().enumerate() {
@@ -2751,8 +2870,8 @@ impl AssignmentState {
         let mut reasons = model.static_rejection_reasons(u, t);
         let nr = model.num_resources();
 
-        for c in &model.constraints {
-            match c {
+        for &ci in &model.non_quota_constraints {
+            match &model.constraints[ci] {
                 CompiledConstraint::Capacity {
                     resource_idx,
                     resource_name,
@@ -2825,26 +2944,7 @@ impl AssignmentState {
                         }
                     }
                 }
-                CompiledConstraint::Quota {
-                    quota_idx,
-                    label,
-                    unit_mask,
-                    target_mask,
-                    resource_idx,
-                    limit,
-                    soft,
-                } => {
-                    if !*soft && unit_mask[u] && target_mask[t] {
-                        let inc = match resource_idx {
-                            Some(ri) => model.demand_on(u, t, *ri),
-                            None => 1.0,
-                        };
-                        let new_q = self.quota_used[*quota_idx] + inc;
-                        if new_q > *limit + EPSILON {
-                            reasons.push(format!("{label} exceeded: {new_q:.2} > {limit:.2}"));
-                        }
-                    }
-                }
+                CompiledConstraint::Quota { .. } => {}
                 CompiledConstraint::Spread {
                     label,
                     unit_bucket,
@@ -3044,6 +3144,39 @@ impl AssignmentState {
                                 ));
                             }
                         }
+                    }
+                }
+            }
+        }
+
+        if model.num_quotas > 0 {
+            let candidates = if model.has_quotas_by_unit
+                && model.quotas_by_unit[u].len() <= model.quotas_by_target[t].len()
+            {
+                &model.quotas_by_unit[u]
+            } else {
+                &model.quotas_by_target[t]
+            };
+            for &ci in candidates {
+                if let CompiledConstraint::Quota {
+                    quota_idx,
+                    label,
+                    unit_mask,
+                    target_mask,
+                    resource_idx,
+                    limit,
+                    soft: false,
+                } = &model.constraints[ci]
+                    && unit_mask[u]
+                    && target_mask[t]
+                {
+                    let inc = match resource_idx {
+                        Some(ri) => model.demand_on(u, t, *ri),
+                        None => 1.0,
+                    };
+                    let new_q = self.quota_used[*quota_idx] + inc;
+                    if new_q > *limit + EPSILON {
+                        reasons.push(format!("{label} exceeded: {new_q:.2} > {limit:.2}"));
                     }
                 }
             }
