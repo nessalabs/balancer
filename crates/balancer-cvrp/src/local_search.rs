@@ -60,6 +60,22 @@ impl Top3Insert {
     }
 }
 
+/// Minimum circular arc `(start, span)` in `[0, 2π)` covering a route's customers around the depot.
+#[derive(Clone, Copy, Debug, Default)]
+struct CircularSector {
+    start: f64,
+    span: f64,
+}
+
+impl CircularSector {
+    #[inline]
+    fn overlaps(self, other: Self, tol: f64) -> bool {
+        let tau = std::f64::consts::TAU;
+        (other.start - self.start).rem_euclid(tau) <= self.span + tol
+            || (self.start - other.start).rem_euclid(tau) <= other.span + tol
+    }
+}
+
 /// Reusable workspace for Granular Local Search + SWAP* (Vidal 2022).
 pub struct LocalSearch {
     route_of: Vec<usize>,
@@ -70,6 +86,14 @@ pub struct LocalSearch {
     node_tested: Vec<u64>,
     order: Vec<usize>,
     clock: u64,
+    // Reusable SWAP* scratch buffers (zero heap allocation per call).
+    ss_active: Vec<usize>,
+    ss_sectors: Vec<CircularSector>,
+    ss_angles: Vec<f64>,
+    ss_best_u_in_r2: Vec<Top3Insert>,
+    ss_best_v_in_r1: Vec<Top3Insert>,
+    ss_rem_r1: Vec<i32>,
+    ss_rem_r2: Vec<i32>,
 }
 
 impl LocalSearch {
@@ -83,6 +107,13 @@ impl LocalSearch {
             node_tested: vec![0; num_nodes],
             order: (1..num_nodes).collect(),
             clock: 1,
+            ss_active: Vec::new(),
+            ss_sectors: Vec::new(),
+            ss_angles: Vec::new(),
+            ss_best_u_in_r2: Vec::new(),
+            ss_best_v_in_r1: Vec::new(),
+            ss_rem_r1: Vec::new(),
+            ss_rem_r2: Vec::new(),
         }
     }
 
@@ -111,18 +142,73 @@ impl LocalSearch {
         use_swap_star: bool,
         rng_state: &mut u64,
     ) {
-        // Remove empty routes and add 1 empty spare route for opening a fresh vehicle if helpful.
-        routes.retain(|r| !r.is_empty());
-        routes.push(Vec::new());
+        self.run_selective(inst, routes, pen_cap, use_swap_star, None, rng_state);
+    }
+
+    /// Runs Granular Local Search + SWAP*, optionally restricting the initial pass to routes
+    /// marked `true` in `touched_routes` (and their correlated neighbors). Any route modified
+    /// during search is automatically woken up for subsequent passes.
+    pub fn run_selective(
+        &mut self,
+        inst: &CvrpInstance,
+        routes: &mut Vec<Vec<usize>>,
+        pen_cap: f64,
+        use_swap_star: bool,
+        touched_routes: Option<&[bool]>,
+        rng_state: &mut u64,
+    ) {
+        // Filter empty routes while preserving alignment with `touched_routes` if provided.
+        let mut kept_touched: Vec<bool> = Vec::new();
+        if let Some(tr) = touched_routes {
+            kept_touched.reserve(routes.len() + 1);
+            let mut write = 0usize;
+            for read in 0..routes.len() {
+                if !routes[read].is_empty() {
+                    if write != read {
+                        routes.swap(write, read);
+                    }
+                    kept_touched.push(tr.get(read).copied().unwrap_or(true));
+                    write += 1;
+                }
+            }
+            routes.truncate(write);
+            routes.push(Vec::new());
+            kept_touched.push(true);
+        } else {
+            routes.retain(|r| !r.is_empty());
+            routes.push(Vec::new());
+        }
 
         let nr = routes.len();
         self.route_load.resize(nr, 0);
         self.route_prefix_load.resize_with(nr, Vec::new);
         self.route_mod.resize(nr, 0);
         self.node_tested.fill(0);
-        self.clock = 1;
+        self.clock = 3;
         for r in 0..nr {
             self.sync_route(inst, routes, r);
+        }
+
+        let mut last_swap_star_clock: u64 = 0;
+        if !kept_touched.is_empty() {
+            // Untouched routes get `route_mod = 1`, touched routes get `route_mod = 3`;
+            // customers on untouched routes start with `node_tested = 2` so untouched-vs-untouched
+            // pairs are skipped on pass 0, while touched routes wake up all neighbors.
+            for r in 0..nr {
+                if kept_touched[r] {
+                    self.route_mod[r] = 3;
+                    for &u in &routes[r] {
+                        self.node_tested[u] = 0;
+                    }
+                } else {
+                    self.route_mod[r] = 1;
+                    for &u in &routes[r] {
+                        self.node_tested[u] = 2;
+                    }
+                }
+            }
+            self.clock = 4;
+            last_swap_star_clock = 2;
         }
 
         // Fisher-Yates shuffle of customer scan order.
@@ -136,7 +222,6 @@ impl LocalSearch {
         }
 
         let mut loop_id = 0usize;
-        let mut last_swap_star_clock: u64 = 0;
         loop {
             let mut moved = false;
             for oi in 0..m {
@@ -151,7 +236,7 @@ impl LocalSearch {
                 for ci in 0..corr_len {
                     let v = inst.correlated[u][ci];
                     let rv = self.route_of[v];
-                    if loop_id > 0 && ru_mod < last_test && self.route_mod[rv] < last_test {
+                    if ru_mod < last_test && self.route_mod[rv] < last_test {
                         continue;
                     }
                     if self.try_granular_pair(inst, routes, u, v, pen_cap) {
@@ -160,8 +245,8 @@ impl LocalSearch {
                         break;
                     }
                 }
-                if !u_moved {
-                    // Also try relocating `u` to the depot start of a neighbor's route or empty route.
+                if !u_moved && ru_mod >= last_test {
+                    // Also try relocating `u` to an empty route when `ru` is overloaded.
                     if self.try_relocate_to_empty_or_start(inst, routes, u, pen_cap) {
                         u_moved = true;
                         moved = true;
@@ -538,49 +623,66 @@ impl LocalSearch {
     ) -> bool {
         let nr = routes.len();
         let cap = inst.capacity;
+        let tau = std::f64::consts::TAU;
 
-        // Precompute polar-angle intervals (min_a, max_a) per non-empty route for fast pruning.
-        let mut active: Vec<usize> = (0..nr).filter(|&r| !routes[r].is_empty()).collect();
-        if active.len() < 2 {
+        self.ss_active.clear();
+        for (r, route) in routes.iter().enumerate() {
+            if !route.is_empty() {
+                self.ss_active.push(r);
+            }
+        }
+        let n_active = self.ss_active.len();
+        if n_active < 2 {
             return false;
         }
-        // Only apply sector filter when there are many routes (> 20) to keep small instances exact.
-        let use_sectors = active.len() > 20;
-        let mut sectors = vec![(0.0_f64, 0.0_f64); nr];
+
+        // Exact minimum circular arc per route (handles ±π wrap-around cleanly).
+        let use_sectors = n_active > 12;
         if use_sectors {
-            for &r in &active {
-                let mut min_a = f64::INFINITY;
-                let mut max_a = f64::NEG_INFINITY;
+            self.ss_sectors.resize(nr, CircularSector::default());
+            for idx in 0..n_active {
+                let r = self.ss_active[idx];
+                self.ss_angles.clear();
                 for &u in &routes[r] {
                     let a = inst.polar_angle[u];
-                    if a < min_a {
-                        min_a = a;
-                    }
-                    if a > max_a {
-                        max_a = a;
-                    }
+                    self.ss_angles.push(if a < 0.0 { a + tau } else { a });
                 }
-                sectors[r] = (min_a, max_a);
+                self.ss_angles
+                    .sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                let k = self.ss_angles.len();
+                if k == 1 {
+                    self.ss_sectors[r] = CircularSector {
+                        start: self.ss_angles[0],
+                        span: 0.0,
+                    };
+                } else {
+                    let mut max_gap = (self.ss_angles[0] + tau) - self.ss_angles[k - 1];
+                    let mut start = self.ss_angles[0];
+                    for j in 0..k - 1 {
+                        let gap = self.ss_angles[j + 1] - self.ss_angles[j];
+                        if gap > max_gap {
+                            max_gap = gap;
+                            start = self.ss_angles[j + 1];
+                        }
+                    }
+                    self.ss_sectors[r] = CircularSector {
+                        start,
+                        span: (tau - max_gap).max(0.0),
+                    };
+                }
             }
         }
 
-        let mut best_u_in_r2: Vec<Top3Insert> = Vec::new();
-        let mut best_v_in_r1: Vec<Top3Insert> = Vec::new();
-        let mut rem_r1: Vec<i32> = Vec::new();
-        let mut rem_r2: Vec<i32> = Vec::new();
-
-        for (i, &r1) in active.iter().enumerate() {
+        for i in 0..n_active {
+            let r1 = self.ss_active[i];
             let m1 = self.route_mod[r1];
-            for &r2 in active.iter().skip(i + 1) {
+            for j in (i + 1)..n_active {
+                let r2 = self.ss_active[j];
                 if prev_ss_clock > 0 && m1 <= prev_ss_clock && self.route_mod[r2] <= prev_ss_clock {
                     continue;
                 }
-                if use_sectors {
-                    let (a1, b1) = sectors[r1];
-                    let (a2, b2) = sectors[r2];
-                    if b1 < a2 - 0.15 || b2 < a1 - 0.15 {
-                        continue;
-                    }
+                if use_sectors && !self.ss_sectors[r1].overlaps(self.ss_sectors[r2], 0.15) {
+                    continue;
                 }
                 let len1 = routes[r1].len();
                 let len2 = routes[r2].len();
@@ -588,41 +690,43 @@ impl LocalSearch {
                 let load2 = self.route_load[r2];
                 let base_pen = cap_pen(load1, cap, pen_cap) + cap_pen(load2, cap, pen_cap);
 
-                rem_r1.clear();
+                self.ss_rem_r1.clear();
                 for p in 0..len1 {
                     let u = routes[r1][p];
                     let pre = prev_node(&routes[r1], p);
                     let nxt = next_node(&routes[r1], p);
-                    rem_r1.push(inst.d(pre, nxt) - inst.d(pre, u) - inst.d(u, nxt));
+                    self.ss_rem_r1
+                        .push(inst.d(pre, nxt) - inst.d(pre, u) - inst.d(u, nxt));
                 }
-                rem_r2.clear();
+                self.ss_rem_r2.clear();
                 for p in 0..len2 {
                     let v = routes[r2][p];
                     let pre = prev_node(&routes[r2], p);
                     let nxt = next_node(&routes[r2], p);
-                    rem_r2.push(inst.d(pre, nxt) - inst.d(pre, v) - inst.d(v, nxt));
+                    self.ss_rem_r2
+                        .push(inst.d(pre, nxt) - inst.d(pre, v) - inst.d(v, nxt));
                 }
 
-                // Top-3 insertion positions of each u in r1 into r2 (slot k means before routes[r2][k], k==len2 means end).
-                best_u_in_r2.clear();
-                best_u_in_r2.resize(len1, Top3Insert::default());
+                // Top-3 insertion positions of each u in r1 into r2.
+                self.ss_best_u_in_r2.clear();
+                self.ss_best_u_in_r2.resize(len1, Top3Insert::default());
                 for (pu, &u) in routes[r1].iter().enumerate() {
                     for k in 0..=len2 {
                         let a = if k == 0 { 0 } else { routes[r2][k - 1] };
                         let b = if k == len2 { 0 } else { routes[r2][k] };
                         let c = inst.d(a, u) + inst.d(u, b) - inst.d(a, b);
-                        best_u_in_r2[pu].push(c, k);
+                        self.ss_best_u_in_r2[pu].push(c, k);
                     }
                 }
 
-                best_v_in_r1.clear();
-                best_v_in_r1.resize(len2, Top3Insert::default());
+                self.ss_best_v_in_r1.clear();
+                self.ss_best_v_in_r1.resize(len2, Top3Insert::default());
                 for (pv, &v) in routes[r2].iter().enumerate() {
                     for k in 0..=len1 {
                         let a = if k == 0 { 0 } else { routes[r1][k - 1] };
                         let b = if k == len1 { 0 } else { routes[r1][k] };
                         let c = inst.d(a, v) + inst.d(v, b) - inst.d(a, b);
-                        best_v_in_r1[pv].push(c, k);
+                        self.ss_best_v_in_r1[pv].push(c, k);
                     }
                 }
 
@@ -635,7 +739,8 @@ impl LocalSearch {
                     let du = inst.demands[u];
                     let pre_u = prev_node(&routes[r1], pu);
                     let nxt_u = next_node(&routes[r1], pu);
-                    let t3_u = best_u_in_r2[pu];
+                    let t3_u = self.ss_best_u_in_r2[pu];
+                    let rem_u = self.ss_rem_r1[pu];
 
                     for pv in 0..len2 {
                         let v = routes[r2][pv];
@@ -644,11 +749,12 @@ impl LocalSearch {
                             + cap_pen(load2 - dv + du, cap, pen_cap)
                             - base_pen;
 
-                        // Best insertion of u into r2 \ {v}: either in-place at v, or best non-adjacent slot in top-3.
+                        // Best insertion of u into r2 \ {v}.
                         let pre_v = prev_node(&routes[r2], pv);
                         let nxt_v = next_node(&routes[r2], pv);
-                        let mut ins_u_cost = inst.d(pre_v, u) + inst.d(u, nxt_v) - inst.d(pre_v, nxt_v);
-                        let mut ins_u_pos = pv; // sentinel meaning "in place of v"
+                        let mut ins_u_cost =
+                            inst.d(pre_v, u) + inst.d(u, nxt_v) - inst.d(pre_v, nxt_v);
+                        let mut ins_u_pos = pv;
                         for s in 0..3 {
                             let k = t3_u.idx[s];
                             if k != pv && k != pv + 1 {
@@ -661,8 +767,9 @@ impl LocalSearch {
                         }
 
                         // Best insertion of v into r1 \ {u}.
-                        let t3_v = best_v_in_r1[pv];
-                        let mut ins_v_cost = inst.d(pre_u, v) + inst.d(v, nxt_u) - inst.d(pre_u, nxt_u);
+                        let t3_v = self.ss_best_v_in_r1[pv];
+                        let mut ins_v_cost =
+                            inst.d(pre_u, v) + inst.d(v, nxt_u) - inst.d(pre_u, nxt_u);
                         let mut ins_v_pos = pu;
                         for s in 0..3 {
                             let k = t3_v.idx[s];
@@ -675,7 +782,8 @@ impl LocalSearch {
                             }
                         }
 
-                        let delta = (rem_r1[pu] + rem_r2[pv] + ins_u_cost + ins_v_cost) as f64 + d_pen;
+                        let delta =
+                            (rem_u + self.ss_rem_r2[pv] + ins_u_cost + ins_v_cost) as f64 + d_pen;
                         if delta < best_delta {
                             best_delta = delta;
                             best_move = Some((pu, pv, ins_u_pos, ins_v_pos));
@@ -686,13 +794,19 @@ impl LocalSearch {
                 if let Some((pu, pv, ins_u_pos, ins_v_pos)) = best_move {
                     let u = routes[r1][pu];
                     let v = routes[r2][pv];
-                    // Remove u from r1 and insert v into r1.
                     routes[r1].remove(pu);
-                    let adj_v = if ins_v_pos > pu { ins_v_pos - 1 } else { ins_v_pos };
+                    let adj_v = if ins_v_pos > pu {
+                        ins_v_pos - 1
+                    } else {
+                        ins_v_pos
+                    };
                     routes[r1].insert(adj_v, v);
-                    // Remove v from r2 and insert u into r2.
                     routes[r2].remove(pv);
-                    let adj_u = if ins_u_pos > pv { ins_u_pos - 1 } else { ins_u_pos };
+                    let adj_u = if ins_u_pos > pv {
+                        ins_u_pos - 1
+                    } else {
+                        ins_u_pos
+                    };
                     routes[r2].insert(adj_u, u);
                     self.sync_route(inst, routes, r1);
                     self.sync_route(inst, routes, r2);
@@ -700,7 +814,6 @@ impl LocalSearch {
                 }
             }
         }
-        active.clear();
         false
     }
 }

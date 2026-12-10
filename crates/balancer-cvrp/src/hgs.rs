@@ -185,217 +185,414 @@ fn crossover_ox(p1: &[usize], p2: &[usize], rng: &mut u64, out: &mut Vec<usize>,
     }
 }
 
-/// SISRs Ruin-and-Recreate (Christiaens & Vanden Berghe 2020):
-/// Removes 2–4 spatially adjacent strings of customers around a random seed customer across
-/// distinct routes, then reinserts them via blink greedy insertion (`beta = 0.01`).
-fn sisrs_ruin_and_recreate(
-    inst: &CvrpInstance,
-    base_routes: &[Vec<usize>],
-    pen_cap: f64,
-    rng: &mut u64,
-) -> Vec<Vec<usize>> {
-    let mut routes: Vec<Vec<usize>> = base_routes.to_vec();
-    let nr = routes.len();
-    if nr == 0 {
-        return routes;
-    }
-    let n = inst.num_nodes;
-    let mut route_of = vec![usize::MAX; n];
-    let mut pos_of = vec![0usize; n];
-    for (r_idx, r) in routes.iter().enumerate() {
-        for (p, &u) in r.iter().enumerate() {
-            route_of[u] = r_idx;
-            pos_of[u] = p;
+/// Reusable workspace for SISRs Ruin-and-Recreate (Christiaens & Vanden Berghe 2020).
+struct SisrsWorkspace {
+    route_of: Vec<usize>,
+    pos_of: Vec<usize>,
+    ruined_routes: Vec<bool>,
+    removed: Vec<usize>,
+    cands: Vec<usize>,
+    loads: Vec<i32>,
+    touched_routes: Vec<bool>,
+}
+
+impl SisrsWorkspace {
+    fn new(num_nodes: usize) -> Self {
+        Self {
+            route_of: vec![usize::MAX; num_nodes],
+            pos_of: vec![0; num_nodes],
+            ruined_routes: Vec::new(),
+            removed: Vec::new(),
+            cands: Vec::new(),
+            loads: Vec::new(),
+            touched_routes: Vec::new(),
         }
     }
 
-    let seed_c = 1 + rand_usize(rng, n - 1);
-    let max_strings = (2 + rand_usize(rng, 3)).min(nr);
-    let mut ruined_routes = vec![false; nr];
-    let mut removed: Vec<usize> = Vec::new();
-
-    // Candidate seed customers: seed_c followed by its nearest correlated neighbors.
-    let mut cands = Vec::with_capacity(1 + inst.correlated[seed_c].len());
-    cands.push(seed_c);
-    cands.extend_from_slice(&inst.correlated[seed_c]);
-
-    let mut strings_done = 0usize;
-    for &c in &cands {
-        if strings_done >= max_strings {
-            break;
+    /// Removes spatially adjacent strings of customers around a random seed across distinct
+    /// routes, reinserts them via blink greedy insertion (`beta = 0.01`), and records which
+    /// output routes were modified in `self.touched_routes`.
+    fn ruin_and_recreate(
+        &mut self,
+        inst: &CvrpInstance,
+        base_routes: &[Vec<usize>],
+        pen_cap: f64,
+        rng: &mut u64,
+        out_routes: &mut Vec<Vec<usize>>,
+    ) {
+        out_routes.clear();
+        out_routes.extend(base_routes.iter().cloned());
+        let nr = out_routes.len();
+        self.touched_routes.clear();
+        if nr == 0 {
+            return;
         }
-        let r = route_of[c];
-        if r >= nr || ruined_routes[r] || routes[r].is_empty() {
-            continue;
-        }
-        ruined_routes[r] = true;
-        strings_done += 1;
-
-        let len = routes[r].len();
-        let str_len = (1 + rand_usize(rng, 6)).min(len);
-        let p = pos_of[c];
-        let start = if p + str_len <= len {
-            p.saturating_sub(rand_usize(rng, str_len.min(p + 1)))
-        } else {
-            len.saturating_sub(str_len)
-        };
-        let end = (start + str_len).min(len);
-        removed.extend(routes[r].drain(start..end));
-    }
-    routes.retain(|r| !r.is_empty());
-
-    // Order removed customers: random (0), farthest-from-depot (1), or largest-demand (2).
-    match rand_usize(rng, 3) {
-        0 => {
-            for i in (1..removed.len()).rev() {
-                let j = rand_usize(rng, i + 1);
-                removed.swap(i, j);
+        let n = inst.num_nodes;
+        self.route_of.fill(usize::MAX);
+        for (r_idx, r) in out_routes.iter().enumerate() {
+            for (p, &u) in r.iter().enumerate() {
+                self.route_of[u] = r_idx;
+                self.pos_of[u] = p;
             }
         }
-        1 => {
-            removed.sort_by_key(|&u| std::cmp::Reverse(inst.d(0, u)));
-        }
-        _ => {
-            removed.sort_by_key(|&u| std::cmp::Reverse(inst.demands[u]));
-        }
-    }
 
-    let mut loads: Vec<i32> = routes
-        .iter()
-        .map(|r| r.iter().map(|&u| inst.demands[u]).sum())
-        .collect();
-    let cap = inst.capacity;
+        let seed_c = 1 + rand_usize(rng, n - 1);
+        // Scale string count & length gently with instance size so 500–1,000 customer instances
+        // can restructure larger regional neighborhoods while small instances stay compact.
+        let extra_strings = (nr / 10).min(3);
+        let max_strings = (2 + rand_usize(rng, 3 + extra_strings)).min(nr);
+        let avg_len = ((n - 1) / nr.max(1)).max(1);
+        let max_str_len = (6 + (avg_len / 5).min(4)).max(2);
 
-    for &u in &removed {
-        let du = inst.demands[u];
-        let mut best_cost = (inst.d(0, u) + inst.d(u, 0)) as f64;
-        let mut best_pos: Option<(usize, usize)> = None; // None => open new route
+        self.ruined_routes.clear();
+        self.ruined_routes.resize(nr, false);
+        self.removed.clear();
 
-        for (r_idx, r) in routes.iter().enumerate() {
-            let new_load = loads[r_idx] + du;
-            if new_load > cap * 2 {
+        self.cands.clear();
+        self.cands.push(seed_c);
+        self.cands.extend_from_slice(&inst.correlated[seed_c]);
+
+        let mut strings_done = 0usize;
+        for &c in &self.cands {
+            if strings_done >= max_strings {
+                break;
+            }
+            let r = self.route_of[c];
+            if r >= nr || self.ruined_routes[r] || out_routes[r].is_empty() {
                 continue;
             }
-            let pen_delta = if new_load > cap {
-                let old_over = (loads[r_idx] - cap).max(0);
-                ((new_load - cap - old_over) as f64) * pen_cap
+            self.ruined_routes[r] = true;
+            strings_done += 1;
+
+            let len = out_routes[r].len();
+            let str_len = (1 + rand_usize(rng, max_str_len)).min(len);
+            let p = self.pos_of[c];
+            let start = if p + str_len <= len {
+                p.saturating_sub(rand_usize(rng, str_len.min(p + 1)))
             } else {
-                0.0
+                len.saturating_sub(str_len)
             };
-            for k in 0..=r.len() {
-                // Blink probability 1% for diversification.
-                if rand_usize(rng, 100) == 0 {
+            let end = (start + str_len).min(len);
+            self.removed.extend(out_routes[r].drain(start..end));
+        }
+
+        // Compact out emptied routes while keeping `touched_routes` aligned.
+        let mut write = 0usize;
+        for read in 0..out_routes.len() {
+            if !out_routes[read].is_empty() {
+                if write != read {
+                    out_routes.swap(write, read);
+                }
+                self.touched_routes.push(self.ruined_routes[read]);
+                write += 1;
+            }
+        }
+        out_routes.truncate(write);
+
+        // Order removed customers: random (0), farthest-from-depot (1), or largest-demand (2).
+        match rand_usize(rng, 3) {
+            0 => {
+                for i in (1..self.removed.len()).rev() {
+                    let j = rand_usize(rng, i + 1);
+                    self.removed.swap(i, j);
+                }
+            }
+            1 => {
+                self.removed
+                    .sort_by_key(|&u| std::cmp::Reverse(inst.d(0, u)));
+            }
+            _ => {
+                self.removed
+                    .sort_by_key(|&u| std::cmp::Reverse(inst.demands[u]));
+            }
+        }
+
+        self.loads.clear();
+        for r in out_routes.iter() {
+            self.loads.push(r.iter().map(|&u| inst.demands[u]).sum());
+        }
+        let cap = inst.capacity;
+
+        for idx in 0..self.removed.len() {
+            let u = self.removed[idx];
+            let du = inst.demands[u];
+            let mut best_cost = (inst.d(0, u) + inst.d(u, 0)) as f64;
+            let mut best_pos: Option<(usize, usize)> = None;
+
+            for (r_idx, r) in out_routes.iter().enumerate() {
+                let new_load = self.loads[r_idx] + du;
+                if new_load > cap * 2 {
                     continue;
                 }
-                let a = if k == 0 { 0 } else { r[k - 1] };
-                let b = if k == r.len() { 0 } else { r[k] };
-                let delta = (inst.d(a, u) + inst.d(u, b) - inst.d(a, b)) as f64 + pen_delta;
-                if delta < best_cost {
-                    best_cost = delta;
-                    best_pos = Some((r_idx, k));
+                let pen_delta = if new_load > cap {
+                    let old_over = (self.loads[r_idx] - cap).max(0);
+                    ((new_load - cap - old_over) as f64) * pen_cap
+                } else {
+                    0.0
+                };
+                for k in 0..=r.len() {
+                    if rand_usize(rng, 100) == 0 {
+                        continue;
+                    }
+                    let a = if k == 0 { 0 } else { r[k - 1] };
+                    let b = if k == r.len() { 0 } else { r[k] };
+                    let delta = (inst.d(a, u) + inst.d(u, b) - inst.d(a, b)) as f64 + pen_delta;
+                    if delta < best_cost {
+                        best_cost = delta;
+                        best_pos = Some((r_idx, k));
+                    }
+                }
+            }
+
+            if let Some((r_idx, k)) = best_pos {
+                out_routes[r_idx].insert(k, u);
+                self.loads[r_idx] += du;
+                self.touched_routes[r_idx] = true;
+            } else {
+                out_routes.push(vec![u]);
+                self.loads.push(du);
+                self.touched_routes.push(true);
+            }
+        }
+    }
+}
+
+/// Sub-population with an incremental symmetric broken-pairs proximity matrix.
+/// Adding an individual computes `broken_pairs` in O(k·n) instead of recomputing all O(k²·n) pairs.
+struct SubPopulation {
+    inds: Vec<Individual>,
+    /// Flat `cap × cap` symmetric matrix of broken-pairs distances.
+    cap: usize,
+    dist_mat: Vec<f64>,
+    // Reusable scratch for biased fitness computation.
+    avg_div: Vec<f64>,
+    dists_buf: Vec<f64>,
+    order_buf: Vec<usize>,
+    div_rank_buf: Vec<usize>,
+    is_clone_buf: Vec<bool>,
+}
+
+impl SubPopulation {
+    fn new(max_size: usize) -> Self {
+        let cap = max_size.max(8);
+        Self {
+            inds: Vec::with_capacity(cap),
+            cap,
+            dist_mat: vec![0.0; cap * cap],
+            avg_div: Vec::with_capacity(cap),
+            dists_buf: Vec::with_capacity(cap),
+            order_buf: Vec::with_capacity(cap),
+            div_rank_buf: Vec::with_capacity(cap),
+            is_clone_buf: Vec::with_capacity(cap),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.inds.len()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.inds.is_empty()
+    }
+
+    fn ensure_cap(&mut self, needed: usize) {
+        if needed <= self.cap {
+            return;
+        }
+        let new_cap = (needed * 2).max(16);
+        let mut new_mat = vec![0.0; new_cap * new_cap];
+        let k = self.inds.len();
+        for i in 0..k {
+            for j in 0..k {
+                new_mat[i * new_cap + j] = self.dist_mat[i * self.cap + j];
+            }
+        }
+        self.cap = new_cap;
+        self.dist_mat = new_mat;
+    }
+
+    fn push(&mut self, ind: Individual) {
+        let idx = self.inds.len();
+        self.ensure_cap(idx + 1);
+        let cap = self.cap;
+        for j in 0..idx {
+            let d = ind.broken_pairs(&self.inds[j]);
+            self.dist_mat[idx * cap + j] = d;
+            self.dist_mat[j * cap + idx] = d;
+        }
+        self.dist_mat[idx * cap + idx] = 0.0;
+        self.inds.push(ind);
+    }
+
+    /// Recomputes `biased_fitness` in O(k² log k) float ops using the cached proximity matrix.
+    fn update_biased_fitness(&mut self, nb_elite: usize, nb_close: usize) {
+        let k = self.inds.len();
+        if k == 0 {
+            return;
+        }
+        let cap = self.cap;
+
+        // Cost rank order (ascending `penalized_cost`).
+        self.order_buf.clear();
+        self.order_buf.extend(0..k);
+        self.order_buf.sort_by(|&a, &b| {
+            self.inds[a]
+                .penalized_cost
+                .partial_cmp(&self.inds[b].penalized_cost)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        self.avg_div.clear();
+        self.avg_div.resize(k, 1.0);
+        for i in 0..k {
+            self.dists_buf.clear();
+            let row = i * cap;
+            for j in 0..k {
+                if i != j {
+                    self.dists_buf.push(self.dist_mat[row + j]);
+                }
+            }
+            self.dists_buf
+                .sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let take = nb_close.min(self.dists_buf.len());
+            self.avg_div[i] = if take > 0 {
+                self.dists_buf[..take].iter().sum::<f64>() / (take as f64)
+            } else {
+                1.0
+            };
+        }
+
+        // Diversity rank order (descending `avg_div`).
+        let mut div_order: Vec<usize> = (0..k).collect();
+        div_order.sort_by(|&a, &b| {
+            self.avg_div[b]
+                .partial_cmp(&self.avg_div[a])
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        self.div_rank_buf.clear();
+        self.div_rank_buf.resize(k, 0);
+        for (rank, &idx) in div_order.iter().enumerate() {
+            self.div_rank_buf[idx] = rank;
+        }
+
+        let div_weight = 1.0 - (nb_elite as f64) / (k.max(1) as f64);
+        for (cost_rank, &idx) in self.order_buf.iter().enumerate() {
+            self.inds[idx].biased_fitness =
+                (cost_rank as f64) + div_weight * (self.div_rank_buf[idx] as f64);
+        }
+    }
+
+    /// Reorders `self.inds` and `self.dist_mat` to keep only `keep_order` indices.
+    fn compact_by_indices(&mut self, keep_order: &[usize]) {
+        let new_k = keep_order.len();
+        let cap = self.cap;
+        let mut new_mat = vec![0.0; cap * cap];
+        for (ni, &oi) in keep_order.iter().enumerate() {
+            for (nj, &oj) in keep_order.iter().enumerate() {
+                new_mat[ni * cap + nj] = self.dist_mat[oi * cap + oj];
+            }
+        }
+        let mut old_inds: Vec<Option<Individual>> = self.inds.drain(..).map(Some).collect();
+        for &oi in keep_order {
+            if let Some(ind) = old_inds[oi].take() {
+                self.inds.push(ind);
+            }
+        }
+        debug_assert_eq!(self.inds.len(), new_k);
+        self.dist_mat = new_mat;
+    }
+
+    /// Selects the top `mu` survivors using cached broken-pairs distances (penalizing clones),
+    /// compacts the population in cost-sorted order, and refreshes `biased_fitness`.
+    fn select_survivors(&mut self, mu: usize, nb_elite: usize, nb_close: usize) {
+        if self.inds.len() <= mu {
+            self.update_biased_fitness(nb_elite, nb_close);
+            return;
+        }
+        self.update_biased_fitness(nb_elite, nb_close);
+        let k = self.inds.len();
+        let cap = self.cap;
+
+        // `self.order_buf` holds indices sorted by ascending `penalized_cost`.
+        self.is_clone_buf.clear();
+        self.is_clone_buf.resize(k, false);
+        for pos in 1..k {
+            let i = self.order_buf[pos];
+            for prev in (0..pos).rev() {
+                let j = self.order_buf[prev];
+                if (self.inds[i].penalized_cost - self.inds[j].penalized_cost).abs() > 1e-6 {
+                    break;
+                }
+                if self.dist_mat[i * cap + j] < 1e-6 {
+                    self.is_clone_buf[i] = true;
+                    break;
                 }
             }
         }
-
-        if let Some((r_idx, k)) = best_pos {
-            routes[r_idx].insert(k, u);
-            loads[r_idx] += du;
-        } else {
-            routes.push(vec![u]);
-            loads.push(du);
-        }
-    }
-    routes
-}
-
-fn update_biased_fitness(pop: &mut [Individual], nb_elite: usize, nb_close: usize) {
-    let k = pop.len();
-    if k == 0 {
-        return;
-    }
-    pop.sort_by(|a, b| {
-        a.penalized_cost
-            .partial_cmp(&b.penalized_cost)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-
-    let mut avg_div = vec![0.0_f64; k];
-    let mut dists = Vec::with_capacity(k);
-    for i in 0..k {
-        dists.clear();
-        for j in 0..k {
-            if i != j {
-                dists.push(pop[i].broken_pairs(&pop[j]));
+        for i in 0..k {
+            if self.is_clone_buf[i] {
+                self.inds[i].biased_fitness += 1e6;
             }
         }
-        dists.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let take = nb_close.min(dists.len());
-        avg_div[i] = if take > 0 {
-            dists[..take].iter().sum::<f64>() / (take as f64)
-        } else {
-            1.0
-        };
+
+        let mut surv: Vec<usize> = (0..k).collect();
+        surv.sort_by(|&a, &b| {
+            self.inds[a]
+                .biased_fitness
+                .partial_cmp(&self.inds[b].biased_fitness)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        surv.truncate(mu);
+        // Keep elites at front (sorted by ascending penalized_cost) so `feas_pop.inds[..nb_elite]`
+        // are always the best individuals.
+        surv.sort_by(|&a, &b| {
+            self.inds[a]
+                .penalized_cost
+                .partial_cmp(&self.inds[b].penalized_cost)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        self.compact_by_indices(&surv);
+        self.update_biased_fitness(nb_elite, nb_close);
     }
 
-    let mut div_order: Vec<usize> = (0..k).collect();
-    div_order.sort_by(|&a, &b| {
-        avg_div[b]
-            .partial_cmp(&avg_div[a])
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    let mut div_rank = vec![0usize; k];
-    for (rank, &idx) in div_order.iter().enumerate() {
-        div_rank[idx] = rank;
-    }
-
-    let div_weight = 1.0 - (nb_elite as f64) / (k.max(1) as f64);
-    for i in 0..k {
-        pop[i].biased_fitness = (i as f64) + div_weight * (div_rank[i] as f64);
-    }
-}
-
-fn select_survivors(pop: &mut Vec<Individual>, mu: usize, nb_elite: usize, nb_close: usize) {
-    if pop.len() <= mu {
-        return;
-    }
-    update_biased_fitness(pop, nb_elite, nb_close);
-    let k = pop.len();
-    let mut is_clone = vec![false; k];
-    for i in 1..k {
-        for j in (0..i).rev() {
-            if (pop[i].penalized_cost - pop[j].penalized_cost).abs() > 1e-6 {
-                break;
-            }
-            if pop[i].broken_pairs(&pop[j]) < 1e-6 {
-                is_clone[i] = true;
-                break;
-            }
+    /// Keeps only the best `keep` individuals by `penalized_cost` (for diversification restart).
+    fn keep_best(&mut self, keep: usize, nb_elite: usize, nb_close: usize) {
+        if self.inds.len() <= keep {
+            return;
         }
+        let mut order: Vec<usize> = (0..self.inds.len()).collect();
+        order.sort_by(|&a, &b| {
+            self.inds[a]
+                .penalized_cost
+                .partial_cmp(&self.inds[b].penalized_cost)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        order.truncate(keep);
+        self.compact_by_indices(&order);
+        self.update_biased_fitness(nb_elite, nb_close);
     }
-    for (i, ind) in pop.iter_mut().enumerate() {
-        if is_clone[i] {
-            ind.biased_fitness += 1e6;
+
+    fn update_penalties(&mut self, pen_cap: f64, nb_elite: usize, nb_close: usize) {
+        for ind in &mut self.inds {
+            ind.penalized_cost = (ind.distance as f64) + pen_cap * (ind.excess as f64);
         }
+        self.update_biased_fitness(nb_elite, nb_close);
     }
-    pop.sort_by(|a, b| {
-        a.biased_fitness
-            .partial_cmp(&b.biased_fitness)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    pop.truncate(mu);
 }
 
 fn select_parent<'a>(
-    feas: &'a [Individual],
-    infeas: &'a [Individual],
+    feas: &'a SubPopulation,
+    infeas: &'a SubPopulation,
     rng: &mut u64,
 ) -> &'a Individual {
     let total = feas.len() + infeas.len();
     let pick = |idx: usize| -> &'a Individual {
         if idx < feas.len() {
-            &feas[idx]
+            &feas.inds[idx]
         } else {
-            &infeas[idx - feas.len()]
+            &infeas.inds[idx - feas.len()]
         }
     };
     let a = pick(rand_usize(rng, total));
@@ -408,6 +605,85 @@ fn select_parent<'a>(
 }
 
 type SharedBest = Arc<Mutex<(i64, Vec<Vec<usize>>)>>;
+
+#[allow(clippy::too_many_arguments)]
+fn generate_initial_individuals(
+    inst: &CvrpInstance,
+    cfg: &HgsConfig,
+    count: usize,
+    pen_cap: f64,
+    start: Instant,
+    split_ws: &mut SplitWorkspace,
+    routes_buf: &mut Vec<Vec<usize>>,
+    ls: &mut LocalSearch,
+    feas_pop: &mut SubPopulation,
+    infeas_pop: &mut SubPopulation,
+    best_cost: &mut i64,
+    best_routes: &mut Vec<Vec<usize>>,
+    shared_best: Option<&SharedBest>,
+    rng: &mut u64,
+) {
+    let n = inst.num_nodes;
+    let m = inst.num_customers();
+    let mut base_tour: Vec<usize> = (1..n).collect();
+    let angle_offset = ((next_u64(rng) >> 11) as f64) * (std::f64::consts::TAU / ((1u64 << 53) as f64));
+
+    for k in 0..count {
+        if start.elapsed() >= cfg.time_limit && !best_routes.is_empty() {
+            break;
+        }
+        if k == 0 {
+            base_tour.sort_by(|&a, &b| {
+                let aa = (inst.polar_angle[a] + angle_offset).rem_euclid(std::f64::consts::TAU);
+                let bb = (inst.polar_angle[b] + angle_offset).rem_euclid(std::f64::consts::TAU);
+                aa.partial_cmp(&bb).unwrap_or(std::cmp::Ordering::Equal)
+            });
+        } else {
+            for i in (1..m).rev() {
+                let j = rand_usize(rng, i + 1);
+                base_tour.swap(i, j);
+            }
+        }
+        split_ws.split_into(inst, &base_tour, pen_cap, true, routes_buf);
+        ls.run(inst, routes_buf, pen_cap, cfg.use_swap_star, rng);
+        let ind = Individual::from_routes(inst, std::mem::take(routes_buf), pen_cap);
+        if ind.is_feasible {
+            if ind.distance < *best_cost {
+                *best_cost = ind.distance;
+                *best_routes = ind.routes.clone();
+                if let Some(sh) = shared_best
+                    && let Ok(mut guard) = sh.lock()
+                    && *best_cost < guard.0
+                {
+                    guard.0 = *best_cost;
+                    guard.1 = best_routes.clone();
+                }
+            }
+            feas_pop.push(ind);
+        } else {
+            let mut rep_routes = ind.routes.clone();
+            infeas_pop.push(ind);
+            if k % 2 == 0 {
+                ls.run(inst, &mut rep_routes, pen_cap * 10.0, cfg.use_swap_star, rng);
+                let rep = Individual::from_routes(inst, rep_routes, pen_cap);
+                if rep.is_feasible {
+                    if rep.distance < *best_cost {
+                        *best_cost = rep.distance;
+                        *best_routes = rep.routes.clone();
+                        if let Some(sh) = shared_best
+                            && let Ok(mut guard) = sh.lock()
+                            && *best_cost < guard.0
+                        {
+                            guard.0 = *best_cost;
+                            guard.1 = best_routes.clone();
+                        }
+                    }
+                    feas_pop.push(rep);
+                }
+            }
+        }
+    }
+}
 
 fn solve_island(
     inst: &CvrpInstance,
@@ -429,61 +705,37 @@ fn solve_island(
     let mut pen_cap = (avg_edge / avg_dem).clamp(1.0, 200.0);
 
     let mut split_ws = SplitWorkspace::new(m);
+    let mut sisrs_ws = SisrsWorkspace::new(n);
     let mut routes_buf: Vec<Vec<usize>> = Vec::new();
     let mut ls = LocalSearch::new(n);
-    let mut feas_pop: Vec<Individual> = Vec::with_capacity(cfg.mu + cfg.lambda + 2);
-    let mut infeas_pop: Vec<Individual> = Vec::with_capacity(cfg.mu + cfg.lambda + 2);
+    let max_pop = cfg.mu + cfg.lambda + 4;
+    let mut feas_pop = SubPopulation::new(max_pop);
+    let mut infeas_pop = SubPopulation::new(max_pop);
 
     let mut best_cost = i64::MAX;
     let mut best_routes: Vec<Vec<usize>> = Vec::new();
 
     // 1. Initial population (polar sweep + random permutations -> Split -> LS).
     let init_count = (cfg.mu * 2).max(20);
-    let mut base_tour: Vec<usize> = (1..n).collect();
-
-    for k in 0..init_count {
-        if start.elapsed() >= cfg.time_limit && !best_routes.is_empty() {
-            break;
-        }
-        if k == 0 {
-            base_tour.sort_by(|&a, &b| {
-                inst.polar_angle[a]
-                    .partial_cmp(&inst.polar_angle[b])
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-        } else {
-            for i in (1..m).rev() {
-                let j = rand_usize(&mut rng, i + 1);
-                base_tour.swap(i, j);
-            }
-        }
-        split_ws.split_into(inst, &base_tour, pen_cap, true, &mut routes_buf);
-        ls.run(inst, &mut routes_buf, pen_cap, cfg.use_swap_star, &mut rng);
-        let ind = Individual::from_routes(inst, std::mem::take(&mut routes_buf), pen_cap);
-        if ind.is_feasible {
-            if ind.distance < best_cost {
-                best_cost = ind.distance;
-                best_routes = ind.routes.clone();
-            }
-            feas_pop.push(ind);
-        } else {
-            let mut rep_routes = ind.routes.clone();
-            infeas_pop.push(ind);
-            if k % 2 == 0 {
-                ls.run(inst, &mut rep_routes, pen_cap * 10.0, cfg.use_swap_star, &mut rng);
-                let rep = Individual::from_routes(inst, rep_routes, pen_cap);
-                if rep.is_feasible {
-                    if rep.distance < best_cost {
-                        best_cost = rep.distance;
-                        best_routes = rep.routes.clone();
-                    }
-                    feas_pop.push(rep);
-                }
-            }
-        }
-    }
+    generate_initial_individuals(
+        inst,
+        cfg,
+        init_count,
+        pen_cap,
+        start,
+        &mut split_ws,
+        &mut routes_buf,
+        &mut ls,
+        &mut feas_pop,
+        &mut infeas_pop,
+        &mut best_cost,
+        &mut best_routes,
+        shared_best,
+        &mut rng,
+    );
 
     if best_routes.is_empty() {
+        let base_tour: Vec<usize> = (1..n).collect();
         split_ws.split_into(inst, &base_tour, pen_cap * 100.0, false, &mut routes_buf);
         ls.run(inst, &mut routes_buf, pen_cap * 100.0, cfg.use_swap_star, &mut rng);
         let ind = Individual::from_routes(inst, std::mem::take(&mut routes_buf), pen_cap);
@@ -494,38 +746,47 @@ fn solve_island(
         }
     }
 
-    select_survivors(&mut feas_pop, cfg.mu, cfg.nb_elite, cfg.nb_close);
-    select_survivors(&mut infeas_pop, cfg.mu, cfg.nb_elite, cfg.nb_close);
-    update_biased_fitness(&mut feas_pop, cfg.nb_elite, cfg.nb_close);
-    update_biased_fitness(&mut infeas_pop, cfg.nb_elite, cfg.nb_close);
+    feas_pop.select_survivors(cfg.mu, cfg.nb_elite, cfg.nb_close);
+    infeas_pop.select_survivors(cfg.mu, cfg.nb_elite, cfg.nb_close);
 
-    // 2. Main HGS + SISRs evolutionary loop.
+    // 2. Main HGS + SISRs evolutionary loop with incremental proximity & diversification restart.
     let mut child_tour = Vec::with_capacity(m);
     let mut seen_buf = vec![false; n];
     let mut iterations = 0usize;
+    let mut iters_since_best = 0usize;
     let mut recent_feas = 0usize;
     let mut recent_total = 0usize;
+    let diversify_limit = 800usize;
 
     while start.elapsed() < cfg.time_limit {
         iterations += 1;
+        iters_since_best += 1;
         if feas_pop.is_empty() && infeas_pop.is_empty() {
             break;
         }
 
-        // 25% of iterations use SISRs 2D spatial ruin-and-recreate on a feasible elite parent;
-        // 75% use Order Crossover (OX) + Bellman Split.
+        // 25% of iterations use SISRs 2D spatial ruin-and-recreate + selective-route LS;
+        // 75% use Order Crossover (OX) + Bellman Split + full LS.
         if iterations.is_multiple_of(4) && !feas_pop.is_empty() {
             let elite_span = feas_pop.len().min(cfg.nb_elite.max(2));
-            let parent = &feas_pop[rand_usize(&mut rng, elite_span)];
-            routes_buf = sisrs_ruin_and_recreate(inst, &parent.routes, pen_cap, &mut rng);
+            let parent = &feas_pop.inds[rand_usize(&mut rng, elite_span)];
+            sisrs_ws.ruin_and_recreate(inst, &parent.routes, pen_cap, &mut rng, &mut routes_buf);
+            ls.run_selective(
+                inst,
+                &mut routes_buf,
+                pen_cap,
+                cfg.use_swap_star,
+                Some(&sisrs_ws.touched_routes),
+                &mut rng,
+            );
         } else {
             let p1 = select_parent(&feas_pop, &infeas_pop, &mut rng);
             let p2 = select_parent(&feas_pop, &infeas_pop, &mut rng);
             crossover_ox(&p1.tour, &p2.tour, &mut rng, &mut child_tour, &mut seen_buf);
             split_ws.split_into(inst, &child_tour, pen_cap, true, &mut routes_buf);
+            ls.run(inst, &mut routes_buf, pen_cap, cfg.use_swap_star, &mut rng);
         }
 
-        ls.run(inst, &mut routes_buf, pen_cap, cfg.use_swap_star, &mut rng);
         let ind = Individual::from_routes(inst, std::mem::take(&mut routes_buf), pen_cap);
 
         recent_total += 1;
@@ -534,6 +795,7 @@ fn solve_island(
             if ind.distance < best_cost {
                 best_cost = ind.distance;
                 best_routes = ind.routes.clone();
+                iters_since_best = 0;
                 if let Some(sh) = shared_best
                     && let Ok(mut guard) = sh.lock()
                     && best_cost < guard.0
@@ -544,19 +806,17 @@ fn solve_island(
             }
             feas_pop.push(ind);
             if feas_pop.len() >= cfg.mu + cfg.lambda {
-                select_survivors(&mut feas_pop, cfg.mu, cfg.nb_elite, cfg.nb_close);
-                update_biased_fitness(&mut feas_pop, cfg.nb_elite, cfg.nb_close);
+                feas_pop.select_survivors(cfg.mu, cfg.nb_elite, cfg.nb_close);
             } else if iterations.is_multiple_of(5) {
-                update_biased_fitness(&mut feas_pop, cfg.nb_elite, cfg.nb_close);
+                feas_pop.update_biased_fitness(cfg.nb_elite, cfg.nb_close);
             }
         } else {
             let mut rep_routes = ind.routes.clone();
             infeas_pop.push(ind);
             if infeas_pop.len() >= cfg.mu + cfg.lambda {
-                select_survivors(&mut infeas_pop, cfg.mu, cfg.nb_elite, cfg.nb_close);
-                update_biased_fitness(&mut infeas_pop, cfg.nb_elite, cfg.nb_close);
+                infeas_pop.select_survivors(cfg.mu, cfg.nb_elite, cfg.nb_close);
             } else if iterations.is_multiple_of(5) {
-                update_biased_fitness(&mut infeas_pop, cfg.nb_elite, cfg.nb_close);
+                infeas_pop.update_biased_fitness(cfg.nb_elite, cfg.nb_close);
             }
 
             if rand_usize(&mut rng, 2) == 0 {
@@ -566,6 +826,7 @@ fn solve_island(
                     if rep.distance < best_cost {
                         best_cost = rep.distance;
                         best_routes = rep.routes.clone();
+                        iters_since_best = 0;
                         if let Some(sh) = shared_best
                             && let Ok(mut guard) = sh.lock()
                             && best_cost < guard.0
@@ -576,8 +837,7 @@ fn solve_island(
                     }
                     feas_pop.push(rep);
                     if feas_pop.len() >= cfg.mu + cfg.lambda {
-                        select_survivors(&mut feas_pop, cfg.mu, cfg.nb_elite, cfg.nb_close);
-                        update_biased_fitness(&mut feas_pop, cfg.nb_elite, cfg.nb_close);
+                        feas_pop.select_survivors(cfg.mu, cfg.nb_elite, cfg.nb_close);
                     }
                 }
             }
@@ -592,6 +852,7 @@ fn solve_island(
         {
             best_cost = guard.0;
             best_routes = guard.1.clone();
+            iters_since_best = 0;
             let migrant = Individual::from_routes(inst, best_routes.clone(), pen_cap);
             feas_pop.push(migrant);
         }
@@ -603,12 +864,35 @@ fn solve_island(
             } else if frac > cfg.target_feasible + 0.05 {
                 pen_cap = (pen_cap * 0.85).max(0.1);
             }
-            for ind in &mut infeas_pop {
-                ind.penalized_cost = (ind.distance as f64) + pen_cap * (ind.excess as f64);
-            }
-            update_biased_fitness(&mut infeas_pop, cfg.nb_elite, cfg.nb_close);
+            infeas_pop.update_penalties(pen_cap, cfg.nb_elite, cfg.nb_close);
             recent_feas = 0;
             recent_total = 0;
+        }
+
+        // Population diversification restart on stagnation (Vidal 2022).
+        if iters_since_best >= diversify_limit && start.elapsed() < cfg.time_limit {
+            let keep = (cfg.mu / 3).max(4);
+            feas_pop.keep_best(keep, cfg.nb_elite, cfg.nb_close);
+            infeas_pop.keep_best(keep, cfg.nb_elite, cfg.nb_close);
+            generate_initial_individuals(
+                inst,
+                cfg,
+                cfg.mu,
+                pen_cap,
+                start,
+                &mut split_ws,
+                &mut routes_buf,
+                &mut ls,
+                &mut feas_pop,
+                &mut infeas_pop,
+                &mut best_cost,
+                &mut best_routes,
+                shared_best,
+                &mut rng,
+            );
+            feas_pop.select_survivors(cfg.mu, cfg.nb_elite, cfg.nb_close);
+            infeas_pop.select_survivors(cfg.mu, cfg.nb_elite, cfg.nb_close);
+            iters_since_best = 0;
         }
     }
 
