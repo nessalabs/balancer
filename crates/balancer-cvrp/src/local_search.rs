@@ -498,6 +498,31 @@ impl LocalSearch {
             }
         }
 
+        // M2/M3: Intra-route Or-opt-2 — relocate segment (u, x) or (x, u) after v.
+        if pu + 1 < len && pv != pu && pv != pu + 1 && pu != pv + 1 {
+            let x = routes[r][pu + 1];
+            let pre_u = prev_node(&routes[r], pu);
+            let nxt_x = next_node(&routes[r], pu + 1);
+            let nxt_v = next_node(&routes[r], pv);
+            let rem = inst.d(pre_u, nxt_x) - inst.d(pre_u, u) - inst.d(x, nxt_x);
+            let d2 = rem + inst.d(v, u) + inst.d(x, nxt_v) - inst.d(v, nxt_v);
+            if d2 < 0 {
+                routes[r].drain(pu..=pu + 1);
+                let ins = if pu < pv { pv - 1 } else { pv + 1 };
+                routes[r].splice(ins..ins, [u, x]);
+                self.sync_route(inst, routes, r);
+                return true;
+            }
+            let d3 = rem + inst.d(v, x) + inst.d(u, nxt_v) - inst.d(v, nxt_v);
+            if d3 < 0 {
+                routes[r].drain(pu..=pu + 1);
+                let ins = if pu < pv { pv - 1 } else { pv + 1 };
+                routes[r].splice(ins..ins, [x, u]);
+                self.sync_route(inst, routes, r);
+                return true;
+            }
+        }
+
         false
     }
 

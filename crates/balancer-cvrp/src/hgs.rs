@@ -1,6 +1,7 @@
 use crate::instance::CvrpInstance;
 use crate::local_search::LocalSearch;
-use crate::split::split_giant_tour;
+use crate::split::SplitWorkspace;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
@@ -13,6 +14,8 @@ pub struct HgsConfig {
     pub nb_close: usize,
     pub target_feasible: f64,
     pub use_swap_star: bool,
+    /// Number of parallel cooperative islands (1 = single-core, apples-to-apples with C++ HGS).
+    pub threads: usize,
 }
 
 impl Default for HgsConfig {
@@ -26,6 +29,7 @@ impl Default for HgsConfig {
             nb_close: 5,
             target_feasible: 0.20,
             use_swap_star: true,
+            threads: 1,
         }
     }
 }
@@ -68,7 +72,9 @@ impl Individual {
                 let inv = 1.0 / (r.len() as f64);
                 (sy * inv - dy0).atan2(sx * inv - dx0)
             };
-            ang(a).partial_cmp(&ang(b)).unwrap_or(std::cmp::Ordering::Equal)
+            ang(a)
+                .partial_cmp(&ang(b))
+                .unwrap_or(std::cmp::Ordering::Equal)
         });
 
         let n = inst.num_nodes;
@@ -179,6 +185,129 @@ fn crossover_ox(p1: &[usize], p2: &[usize], rng: &mut u64, out: &mut Vec<usize>,
     }
 }
 
+/// SISRs Ruin-and-Recreate (Christiaens & Vanden Berghe 2020):
+/// Removes 2–4 spatially adjacent strings of customers around a random seed customer across
+/// distinct routes, then reinserts them via blink greedy insertion (`beta = 0.01`).
+fn sisrs_ruin_and_recreate(
+    inst: &CvrpInstance,
+    base_routes: &[Vec<usize>],
+    pen_cap: f64,
+    rng: &mut u64,
+) -> Vec<Vec<usize>> {
+    let mut routes: Vec<Vec<usize>> = base_routes.to_vec();
+    let nr = routes.len();
+    if nr == 0 {
+        return routes;
+    }
+    let n = inst.num_nodes;
+    let mut route_of = vec![usize::MAX; n];
+    let mut pos_of = vec![0usize; n];
+    for (r_idx, r) in routes.iter().enumerate() {
+        for (p, &u) in r.iter().enumerate() {
+            route_of[u] = r_idx;
+            pos_of[u] = p;
+        }
+    }
+
+    let seed_c = 1 + rand_usize(rng, n - 1);
+    let max_strings = (2 + rand_usize(rng, 3)).min(nr);
+    let mut ruined_routes = vec![false; nr];
+    let mut removed: Vec<usize> = Vec::new();
+
+    // Candidate seed customers: seed_c followed by its nearest correlated neighbors.
+    let mut cands = Vec::with_capacity(1 + inst.correlated[seed_c].len());
+    cands.push(seed_c);
+    cands.extend_from_slice(&inst.correlated[seed_c]);
+
+    let mut strings_done = 0usize;
+    for &c in &cands {
+        if strings_done >= max_strings {
+            break;
+        }
+        let r = route_of[c];
+        if r >= nr || ruined_routes[r] || routes[r].is_empty() {
+            continue;
+        }
+        ruined_routes[r] = true;
+        strings_done += 1;
+
+        let len = routes[r].len();
+        let str_len = (1 + rand_usize(rng, 6)).min(len);
+        let p = pos_of[c];
+        let start = if p + str_len <= len {
+            p.saturating_sub(rand_usize(rng, str_len.min(p + 1)))
+        } else {
+            len.saturating_sub(str_len)
+        };
+        let end = (start + str_len).min(len);
+        removed.extend(routes[r].drain(start..end));
+    }
+    routes.retain(|r| !r.is_empty());
+
+    // Order removed customers: random (0), farthest-from-depot (1), or largest-demand (2).
+    match rand_usize(rng, 3) {
+        0 => {
+            for i in (1..removed.len()).rev() {
+                let j = rand_usize(rng, i + 1);
+                removed.swap(i, j);
+            }
+        }
+        1 => {
+            removed.sort_by_key(|&u| std::cmp::Reverse(inst.d(0, u)));
+        }
+        _ => {
+            removed.sort_by_key(|&u| std::cmp::Reverse(inst.demands[u]));
+        }
+    }
+
+    let mut loads: Vec<i32> = routes
+        .iter()
+        .map(|r| r.iter().map(|&u| inst.demands[u]).sum())
+        .collect();
+    let cap = inst.capacity;
+
+    for &u in &removed {
+        let du = inst.demands[u];
+        let mut best_cost = (inst.d(0, u) + inst.d(u, 0)) as f64;
+        let mut best_pos: Option<(usize, usize)> = None; // None => open new route
+
+        for (r_idx, r) in routes.iter().enumerate() {
+            let new_load = loads[r_idx] + du;
+            if new_load > cap * 2 {
+                continue;
+            }
+            let pen_delta = if new_load > cap {
+                let old_over = (loads[r_idx] - cap).max(0);
+                ((new_load - cap - old_over) as f64) * pen_cap
+            } else {
+                0.0
+            };
+            for k in 0..=r.len() {
+                // Blink probability 1% for diversification.
+                if rand_usize(rng, 100) == 0 {
+                    continue;
+                }
+                let a = if k == 0 { 0 } else { r[k - 1] };
+                let b = if k == r.len() { 0 } else { r[k] };
+                let delta = (inst.d(a, u) + inst.d(u, b) - inst.d(a, b)) as f64 + pen_delta;
+                if delta < best_cost {
+                    best_cost = delta;
+                    best_pos = Some((r_idx, k));
+                }
+            }
+        }
+
+        if let Some((r_idx, k)) = best_pos {
+            routes[r_idx].insert(k, u);
+            loads[r_idx] += du;
+        } else {
+            routes.push(vec![u]);
+            loads.push(du);
+        }
+    }
+    routes
+}
+
 fn update_biased_fitness(pop: &mut [Individual], nb_elite: usize, nb_close: usize) {
     let k = pop.len();
     if k == 0 {
@@ -278,14 +407,19 @@ fn select_parent<'a>(
     }
 }
 
-/// Solves a CVRP instance using Hybrid Genetic Search (HGS-CVRP, Vidal 2022).
-pub fn solve_cvrp(inst: &CvrpInstance, cfg: &HgsConfig) -> CvrpSolution {
+type SharedBest = Arc<Mutex<(i64, Vec<Vec<usize>>)>>;
+
+fn solve_island(
+    inst: &CvrpInstance,
+    cfg: &HgsConfig,
+    seed: u64,
+    shared_best: Option<&SharedBest>,
+) -> CvrpSolution {
     let start = Instant::now();
     let n = inst.num_nodes;
     let m = inst.num_customers();
-    let mut rng = cfg.seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut rng = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
 
-    // Initial capacity penalty scaled to average edge length / average demand.
     let avg_edge: f64 = if m > 0 {
         (1..n).map(|u| inst.d(0, u) as f64).sum::<f64>() / (m as f64)
     } else {
@@ -294,6 +428,8 @@ pub fn solve_cvrp(inst: &CvrpInstance, cfg: &HgsConfig) -> CvrpSolution {
     let avg_dem = (inst.total_demand as f64 / (m.max(1) as f64)).max(1.0);
     let mut pen_cap = (avg_edge / avg_dem).clamp(1.0, 200.0);
 
+    let mut split_ws = SplitWorkspace::new(m);
+    let mut routes_buf: Vec<Vec<usize>> = Vec::new();
     let mut ls = LocalSearch::new(n);
     let mut feas_pop: Vec<Individual> = Vec::with_capacity(cfg.mu + cfg.lambda + 2);
     let mut infeas_pop: Vec<Individual> = Vec::with_capacity(cfg.mu + cfg.lambda + 2);
@@ -301,7 +437,7 @@ pub fn solve_cvrp(inst: &CvrpInstance, cfg: &HgsConfig) -> CvrpSolution {
     let mut best_cost = i64::MAX;
     let mut best_routes: Vec<Vec<usize>> = Vec::new();
 
-    // 1. Build initial population (4 * mu random permutations + polar sweep seed -> Split -> LS).
+    // 1. Initial population (polar sweep + random permutations -> Split -> LS).
     let init_count = (cfg.mu * 2).max(20);
     let mut base_tour: Vec<usize> = (1..n).collect();
 
@@ -310,7 +446,6 @@ pub fn solve_cvrp(inst: &CvrpInstance, cfg: &HgsConfig) -> CvrpSolution {
             break;
         }
         if k == 0 {
-            // Polar-angle sweep seed.
             base_tour.sort_by(|&a, &b| {
                 inst.polar_angle[a]
                     .partial_cmp(&inst.polar_angle[b])
@@ -322,9 +457,9 @@ pub fn solve_cvrp(inst: &CvrpInstance, cfg: &HgsConfig) -> CvrpSolution {
                 base_tour.swap(i, j);
             }
         }
-        let mut routes = split_giant_tour(inst, &base_tour, pen_cap, true);
-        ls.run(inst, &mut routes, pen_cap, cfg.use_swap_star, &mut rng);
-        let ind = Individual::from_routes(inst, routes, pen_cap);
+        split_ws.split_into(inst, &base_tour, pen_cap, true, &mut routes_buf);
+        ls.run(inst, &mut routes_buf, pen_cap, cfg.use_swap_star, &mut rng);
+        let ind = Individual::from_routes(inst, std::mem::take(&mut routes_buf), pen_cap);
         if ind.is_feasible {
             if ind.distance < best_cost {
                 best_cost = ind.distance;
@@ -332,7 +467,6 @@ pub fn solve_cvrp(inst: &CvrpInstance, cfg: &HgsConfig) -> CvrpSolution {
             }
             feas_pop.push(ind);
         } else {
-            // Try immediate repair with 10x penalty on half of infeasible initial individuals.
             let mut rep_routes = ind.routes.clone();
             infeas_pop.push(ind);
             if k % 2 == 0 {
@@ -349,11 +483,10 @@ pub fn solve_cvrp(inst: &CvrpInstance, cfg: &HgsConfig) -> CvrpSolution {
         }
     }
 
-    // Fallback: guarantee at least one feasible solution via strict feasible Split.
     if best_routes.is_empty() {
-        let mut routes = split_giant_tour(inst, &base_tour, pen_cap * 100.0, false);
-        ls.run(inst, &mut routes, pen_cap * 100.0, cfg.use_swap_star, &mut rng);
-        let ind = Individual::from_routes(inst, routes, pen_cap);
+        split_ws.split_into(inst, &base_tour, pen_cap * 100.0, false, &mut routes_buf);
+        ls.run(inst, &mut routes_buf, pen_cap * 100.0, cfg.use_swap_star, &mut rng);
+        let ind = Individual::from_routes(inst, std::mem::take(&mut routes_buf), pen_cap);
         if ind.is_feasible {
             best_cost = ind.distance;
             best_routes = ind.routes.clone();
@@ -366,7 +499,7 @@ pub fn solve_cvrp(inst: &CvrpInstance, cfg: &HgsConfig) -> CvrpSolution {
     update_biased_fitness(&mut feas_pop, cfg.nb_elite, cfg.nb_close);
     update_biased_fitness(&mut infeas_pop, cfg.nb_elite, cfg.nb_close);
 
-    // 2. Main HGS evolutionary loop.
+    // 2. Main HGS + SISRs evolutionary loop.
     let mut child_tour = Vec::with_capacity(m);
     let mut seen_buf = vec![false; n];
     let mut iterations = 0usize;
@@ -378,13 +511,22 @@ pub fn solve_cvrp(inst: &CvrpInstance, cfg: &HgsConfig) -> CvrpSolution {
         if feas_pop.is_empty() && infeas_pop.is_empty() {
             break;
         }
-        let p1 = select_parent(&feas_pop, &infeas_pop, &mut rng);
-        let p2 = select_parent(&feas_pop, &infeas_pop, &mut rng);
-        crossover_ox(&p1.tour, &p2.tour, &mut rng, &mut child_tour, &mut seen_buf);
 
-        let mut routes = split_giant_tour(inst, &child_tour, pen_cap, true);
-        ls.run(inst, &mut routes, pen_cap, cfg.use_swap_star, &mut rng);
-        let ind = Individual::from_routes(inst, routes, pen_cap);
+        // 25% of iterations use SISRs 2D spatial ruin-and-recreate on a feasible elite parent;
+        // 75% use Order Crossover (OX) + Bellman Split.
+        if iterations.is_multiple_of(4) && !feas_pop.is_empty() {
+            let elite_span = feas_pop.len().min(cfg.nb_elite.max(2));
+            let parent = &feas_pop[rand_usize(&mut rng, elite_span)];
+            routes_buf = sisrs_ruin_and_recreate(inst, &parent.routes, pen_cap, &mut rng);
+        } else {
+            let p1 = select_parent(&feas_pop, &infeas_pop, &mut rng);
+            let p2 = select_parent(&feas_pop, &infeas_pop, &mut rng);
+            crossover_ox(&p1.tour, &p2.tour, &mut rng, &mut child_tour, &mut seen_buf);
+            split_ws.split_into(inst, &child_tour, pen_cap, true, &mut routes_buf);
+        }
+
+        ls.run(inst, &mut routes_buf, pen_cap, cfg.use_swap_star, &mut rng);
+        let ind = Individual::from_routes(inst, std::mem::take(&mut routes_buf), pen_cap);
 
         recent_total += 1;
         if ind.is_feasible {
@@ -392,6 +534,13 @@ pub fn solve_cvrp(inst: &CvrpInstance, cfg: &HgsConfig) -> CvrpSolution {
             if ind.distance < best_cost {
                 best_cost = ind.distance;
                 best_routes = ind.routes.clone();
+                if let Some(sh) = shared_best
+                    && let Ok(mut guard) = sh.lock()
+                    && best_cost < guard.0
+                {
+                    guard.0 = best_cost;
+                    guard.1 = best_routes.clone();
+                }
             }
             feas_pop.push(ind);
             if feas_pop.len() >= cfg.mu + cfg.lambda {
@@ -410,7 +559,6 @@ pub fn solve_cvrp(inst: &CvrpInstance, cfg: &HgsConfig) -> CvrpSolution {
                 update_biased_fitness(&mut infeas_pop, cfg.nb_elite, cfg.nb_close);
             }
 
-            // Repair 50% of infeasible offspring with 10x capacity penalty.
             if rand_usize(&mut rng, 2) == 0 {
                 ls.run(inst, &mut rep_routes, pen_cap * 10.0, cfg.use_swap_star, &mut rng);
                 let rep = Individual::from_routes(inst, rep_routes, pen_cap);
@@ -418,6 +566,13 @@ pub fn solve_cvrp(inst: &CvrpInstance, cfg: &HgsConfig) -> CvrpSolution {
                     if rep.distance < best_cost {
                         best_cost = rep.distance;
                         best_routes = rep.routes.clone();
+                        if let Some(sh) = shared_best
+                            && let Ok(mut guard) = sh.lock()
+                            && best_cost < guard.0
+                        {
+                            guard.0 = best_cost;
+                            guard.1 = best_routes.clone();
+                        }
                     }
                     feas_pop.push(rep);
                     if feas_pop.len() >= cfg.mu + cfg.lambda {
@@ -428,7 +583,19 @@ pub fn solve_cvrp(inst: &CvrpInstance, cfg: &HgsConfig) -> CvrpSolution {
             }
         }
 
-        // Adapt capacity penalty every 100 iterations (Vidal et al. 2012).
+        // Periodic elite migration between cooperative islands.
+        if let Some(sh) = shared_best
+            && iterations.is_multiple_of(60)
+            && let Ok(guard) = sh.lock()
+            && guard.0 < best_cost
+            && !guard.1.is_empty()
+        {
+            best_cost = guard.0;
+            best_routes = guard.1.clone();
+            let migrant = Individual::from_routes(inst, best_routes.clone(), pen_cap);
+            feas_pop.push(migrant);
+        }
+
         if recent_total >= 100 {
             let frac = (recent_feas as f64) / (recent_total as f64);
             if frac < cfg.target_feasible - 0.05 {
@@ -449,6 +616,47 @@ pub fn solve_cvrp(inst: &CvrpInstance, cfg: &HgsConfig) -> CvrpSolution {
         routes: best_routes,
         cost: best_cost,
         iterations,
+        elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+    }
+}
+
+/// Solves a CVRP instance using Hybrid Genetic Search + SISRs Ruin-and-Recreate
+/// (single-core when `cfg.threads <= 1`, or cooperative parallel islands when `cfg.threads > 1`).
+pub fn solve_cvrp(inst: &CvrpInstance, cfg: &HgsConfig) -> CvrpSolution {
+    let threads = cfg.threads.max(1);
+    if threads == 1 {
+        return solve_island(inst, cfg, cfg.seed, None);
+    }
+
+    let start = Instant::now();
+    let shared_best = Arc::new(Mutex::new((i64::MAX, Vec::<Vec<usize>>::new())));
+    let mut total_iters = 0usize;
+
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(threads);
+        for tid in 0..threads {
+            let sh = Arc::clone(&shared_best);
+            let island_seed = cfg.seed.wrapping_add((tid as u64).wrapping_mul(1009));
+            handles.push(s.spawn(move || solve_island(inst, cfg, island_seed, Some(&sh))));
+        }
+        for h in handles {
+            if let Ok(sol) = h.join() {
+                total_iters += sol.iterations;
+                if let Ok(mut guard) = shared_best.lock()
+                    && sol.cost < guard.0
+                {
+                    guard.0 = sol.cost;
+                    guard.1 = sol.routes;
+                }
+            }
+        }
+    });
+
+    let guard = shared_best.lock().unwrap();
+    CvrpSolution {
+        routes: guard.1.clone(),
+        cost: guard.0,
+        iterations: total_iters,
         elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
     }
 }

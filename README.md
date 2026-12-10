@@ -97,7 +97,17 @@ All results below were measured with `--release` using the generic `balancer` so
 | **Google ROADEF 2012 `A1`/`A2`** (100–1,000 procs) | 10 | ≤ 5.0 s | **10 / 10 VALID** | — | **4.50%** | Verified by Google's C++ `solution_checker` vs. 300 s 48-team world-best (`a1_1`: 0.0004%, `a1_3`: 0.0003%, `a1_5`: 0.000014%) |
 | **Google ROADEF 2012 `dataB` finals** (`b_1`–`b_3`, 5k–20k procs) | 3 | 10.0 s | **3 / 3 VALID** | — | — | Verified by Google's C++ `solution_checker`; cuts initial cost by **48.6%** (`b_1`), **76.1%** (`b_2`), and **94.0%** (`b_3`) |
 | **Yang et al. (2012) TB3 SSCFLP** (`p1`–`p20`, up to 80×400) | 20 | 1.0 s | **20 / 20 VALID** | — | **-1.39%** vs. HiGHS (15 s) | `+2.33%` on `p1`–`p15` (30×200–60×300); **-12.56%** on `p16`–`p20` (80×400, beating 15 s HiGHS on 3/5) |
-| **CVRPLIB Uchoa X-instances** (`X-n101-k25`–`X-n214-k11`, `balancer-cvrp`) | 25 | 1.0 s | **25 / 25 VALID** | — | **+0.252%** vs. C++ HGS-CVRP (1 s) | Same CPU, `seed = 1`; beat C++ HGS-CVRP on **7 / 25** (`-0.357%` best, `+1.623%` max); `740` vs. `745` iters/s on `X-n101-k25` |
+| **CVRPLIB Uchoa X-instances (Medium)** (`X-n101-k25`–`X-n214-k11`, `balancer-cvrp`) | 25 | 1.0 s | **25 / 25 VALID** | — | **-0.065%** (1T) · **-0.303%** (2T) vs. C++ HGS-CVRP (1 s) | Same CPU, `seed = 1`; HGS + SWAP* + SISRs; **14/25** (1T) and **21/25** (2T) `<=` C++ HGS-CVRP; exact BKS `27,591` on `X-n101-k25` |
+| **CVRPLIB Uchoa X-instances (Large)** (`X-n303-k21`–`X-n1001-k43`, `balancer-cvrp`) | 5 | 3.0 s | **5 / 5 VALID** | — | **-0.715%** (1T) · **-0.777%** (2T) vs. C++ HGS-CVRP (3 s) | `X-n701-k44`: **-1.887%**; `X-n1001-k43`: **-1.347%**; `X-n303-k21`: **-0.447%** (1T) / **-0.565%** (2T) |
+
+### Head-to-Head vs. Meta Rebalancer 1.0.4 (2D Heterogeneous `Squares` Balancing, 2 s Budget)
+
+Both solvers optimize the exact same objective $\sum_h (u_{\text{cpu}}(h)/C_{\text{cpu}}(h))^2 + (u_{\text{ram}}(h)/C_{\text{ram}}(h))^2$ from the same feasible skewed initial assignment, evaluated against the exact continuous Cauchy–Schwarz lower bound $\mathrm{LB} = D_{\text{cpu}}^2 / \sum C_{\text{cpu},h}^2 + D_{\text{ram}}^2 / \sum C_{\text{ram},h}^2$.
+
+| Fleet Size | Continuous LB | Meta Rebalancer 1.0.4 (`SingleGreedy`) | Rust `balancer` (`LocalSearch`) | Rust `balancer` (`PopEngine`) |
+|---|---:|---:|---:|---:|
+| **500 hosts × 5,000 tasks** | `301.41` | `378.15` (+25.46%, `2,058 ms`) | **`301.71`** (**+0.10%**, `2,002 ms`) | **`304.13`** (**+0.90%**, **`9.8 ms`**) |
+| **2,000 hosts × 25,000 tasks** | `1,204.42` | `1,984.86` (+64.80%, `2,242 ms`) | **`1,209.64`** (**+0.43%**, **`154.8 ms`**) | **`1,212.69`** (**+0.69%**, **`119.9 ms`**) |
 
 ### Scale & Online Streaming Latency (2-core Linux VM)
 

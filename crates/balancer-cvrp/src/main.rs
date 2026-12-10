@@ -5,13 +5,14 @@ use std::time::Duration;
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
-        eprintln!("Usage: balancer-cvrp <file-or-dir> [timeout_ms=1000] [limit=25] [prefix=X-]");
+        eprintln!("Usage: balancer-cvrp <file-or-dir> [timeout_ms=1000] [limit=25] [prefix=X-] [threads=1]");
         std::process::exit(1);
     }
     let path = PathBuf::from(&args[1]);
     let timeout_ms: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(1000);
     let limit: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(25);
     let prefix = args.get(4).map(String::as_str).unwrap_or("X-");
+    let threads: usize = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(1);
 
     let mut files: Vec<PathBuf> = if path.is_file() {
         vec![path]
@@ -58,6 +59,7 @@ fn main() {
         let cfg = HgsConfig {
             time_limit: Duration::from_millis(timeout_ms),
             seed: 1,
+            threads,
             ..HgsConfig::default()
         };
         let sol = solve_cvrp(&inst, &cfg);
