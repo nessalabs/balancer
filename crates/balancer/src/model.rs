@@ -114,6 +114,25 @@ pub struct TargetSpec {
     pub fixed_cost: f64,
 }
 
+/// Configuration governing how a `splittable` unit may be split across multiple targets.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SplitSpec {
+    /// Maximum number of targets this unit may be split across (`>= 1`).
+    #[serde(default)]
+    pub max_parts: Option<usize>,
+    /// Minimum allowed fraction per part in `(0.0, 1.0]` (e.g. `0.1` = at least 10% per part).
+    #[serde(default)]
+    pub min_fraction: Option<f64>,
+    /// Optional minimum absolute resource amount per part (`resource -> min_amount`).
+    #[serde(default)]
+    pub min_amount: Option<BTreeMap<String, f64>>,
+    /// Optional target label key: all parts of this unit must land on targets sharing the same
+    /// value for this label (e.g. `"peer"`).
+    #[serde(default)]
+    pub same_label: Option<String>,
+}
+
 /// An object/task/thread to be placed onto a target.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -144,6 +163,13 @@ pub struct UnitSpec {
     /// and `MinimizeMovement`).
     #[serde(default)]
     pub stickiness: f64,
+    /// When true, this unit may be split across `2..=N` targets with solver-chosen fractions
+    /// summing to `1.0` (optionally bounded by [`UnitSpec::split`]).
+    #[serde(default)]
+    pub splittable: bool,
+    /// Optional constraints on how this splittable unit may be partitioned across targets.
+    #[serde(default)]
+    pub split: Option<SplitSpec>,
     #[serde(default)]
     pub require: Vec<LabelExpr>,
     #[serde(default)]
@@ -557,16 +583,20 @@ pub enum ConstraintSpec {
     },
     /// Evacuates and forbids placing any unit onto the listed targets.
     Drain { targets: Vec<String> },
-    /// Caps the number of already-assigned units allowed to move during a single solve
+    /// Caps churn during a single solve by move count and/or moved resource volume
     /// (prevents thundering-herd churn during rebalancing).
     MaxChurn {
         #[serde(default)]
         max_total_moves: Option<usize>,
         #[serde(default)]
         max_moves_per_target: Option<usize>,
+        /// Optional cap on total moved resource amount (`sum_{u moved} demand[u][resource]`).
+        #[serde(default)]
+        max_moved_resource: Option<ResourceChurnLimit>,
     },
     /// Limits the aggregate resource (or `"units"` count) that units matching `where_unit`
     /// may consume on targets matching `where_target` (all targets if `where_target` is empty).
+    /// When `soft` is true, exceeding the quota is feasible and penalized by [`GoalKind::QuotaOverage`].
     Quota {
         #[serde(default)]
         where_unit: Vec<UnitExpr>,
@@ -577,7 +607,17 @@ pub enum ConstraintSpec {
         max_absolute: Option<f64>,
         #[serde(default)]
         max_share: Option<f64>,
+        #[serde(default)]
+        soft: bool,
     },
+}
+
+/// Cap on total resource demand moved across already-assigned units in a single solve.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceChurnLimit {
+    pub resource: String,
+    pub max_absolute: f64,
 }
 
 /// Formula used by [`GoalKind::Balance`] to measure utilization imbalance across targets.
@@ -669,6 +709,9 @@ pub enum GoalKind {
     /// Penalizes usage exceeding each target's `soft_capacity[resource]` (`max(0, used - soft)`).
     /// Useful for keeping devices within a comfortable safety headroom before spilling over.
     SoftCapacity { resource: String },
+    /// Penalizes total resource/unit overage across all soft `Quota` constraints
+    /// (`sum_{q soft} max(0, quota_usage[q] - q.limit)`).
+    QuotaOverage,
     /// Penalizes stranded residual resource imbalance across targets:
     /// `sum_t max(0, target_ratio * avail(t, resource_a) - avail(t, resource_b))`
     /// where `avail(t, r) = capacity(t, r) - used(t, r)`.
@@ -684,4 +727,7 @@ pub enum GoalKind {
     FixedCost,
     /// Minimizes weighted movement of already-assigned units (`1.0 + unit.stickiness` per move).
     MinimizeMovement,
+    /// Minimizes total resource demand moved across already-assigned units
+    /// (`sum_{u moved} demand[u][resource]`).
+    MovedResource { resource: String },
 }

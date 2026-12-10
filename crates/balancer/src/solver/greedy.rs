@@ -1,7 +1,8 @@
 use crate::compiled::{cmp_dense_lex, AssignmentState, CompiledModel};
 use crate::solver::{Budget, SolveError, Solver};
 use crate::verifier::{
-    verify_and_build_solution, CandidateReport, Explanation, Solution, SolveStats, UnitDecision,
+    verify_and_build_solution_with_splits, CandidateReport, Explanation, Solution, SolveStats,
+    SplitPart, UnitDecision,
 };
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -111,10 +112,22 @@ impl GreedyEngine {
                     (None, None) => a.target.cmp(&b.target),
                 });
 
-                let chosen = best_target.map(|t| {
-                    state.place(model, u, t);
-                    model.target_names[t].clone()
-                });
+                let chosen = match best_target {
+                    Some(t) => {
+                        state.place(model, u, t);
+                        Some(model.target_names[t].clone())
+                    }
+                    None if model.splittable[u] => state
+                        .try_place_splittable(model, u)
+                        .map(|parts| {
+                            parts
+                                .iter()
+                                .map(|&(t, f)| format!("{}({:.2})", model.target_names[t], f))
+                                .collect::<Vec<_>>()
+                                .join("+")
+                        }),
+                    None => None,
+                };
                 decisions.push(UnitDecision {
                     unit: model.unit_names[u].clone(),
                     chosen,
@@ -205,6 +218,8 @@ impl GreedyEngine {
 
                 if let Some(t) = best_target {
                     state.place(model, u, t);
+                } else if model.splittable[u] {
+                    state.try_place_splittable(model, u);
                 }
             }
         }
@@ -234,10 +249,27 @@ impl Solver for GreedyEngine {
                 assignments.insert(model.unit_names[u].clone(), model.target_names[t].clone());
             }
         }
+        let mut split_assignments = BTreeMap::new();
+        for (&u, parts) in &state.unit_splits {
+            split_assignments.insert(
+                model.unit_names[u].clone(),
+                parts
+                    .iter()
+                    .map(|&(t, fraction)| SplitPart {
+                        target: model.target_names[t].clone(),
+                        fraction,
+                    })
+                    .collect(),
+            );
+        }
 
         let proved_optimal = match first_u {
             None => true,
-            Some(u) => unit_count == 1 && model.eligible_targets_for(u).len() <= 256,
+            Some(u) => {
+                unit_count == 1
+                    && !model.splittable[u]
+                    && model.eligible_targets_for(u).len() <= 256
+            }
         };
 
         let stats = SolveStats {
@@ -246,9 +278,10 @@ impl Solver for GreedyEngine {
             evaluations,
         };
 
-        Ok(verify_and_build_solution(
+        Ok(verify_and_build_solution_with_splits(
             model,
             assignments,
+            split_assignments,
             proved_optimal,
             Explanation {
                 decisions,

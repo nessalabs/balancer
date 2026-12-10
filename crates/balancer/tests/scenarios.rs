@@ -996,6 +996,7 @@ fn quota_max_share_ignores_drained_targets_regardless_of_constraint_order() {
         resource: "cpu".to_string(),
         max_share: Some(0.5),
         max_absolute: None,
+        soft: false,
     });
     problem.constraints.push(ConstraintSpec::Drain {
         targets: vec!["m2".to_string()],
@@ -1286,6 +1287,199 @@ fn fixed_cost_facility_location_closes_redundant_warehouse() {
     assert_eq!(ls.assignments["o1"], "hub-b");
     assert_eq!(ls.assignments["o2"], "hub-b");
     assert_eq!(ls.assignments["o3"], "hub-b");
+}
+
+#[test]
+fn soft_quota_prefers_staying_under_limit_but_allows_overage_when_needed() {
+    use balancer::{GoalSpec, LocalSearchEngine, SolveMode, UnitExpr};
+    let problem = Problem::builder()
+        .mode(SolveMode::Rebalance)
+        .target("a1")
+        .label("pool", "a")
+        .capacity([("gbps", 20.0)])
+        .done()
+        .target("b1")
+        .label("pool", "b")
+        .capacity([("gbps", 10.0)])
+        .done()
+        .unit("u1")
+        .label("team", "alpha")
+        .demand([("gbps", 8.0)])
+        .done()
+        .unit("u2")
+        .label("team", "alpha")
+        .demand([("gbps", 8.0)])
+        .done()
+        .unit("u3")
+        .label("team", "alpha")
+        .demand([("gbps", 8.0)])
+        .done()
+        .capacity_limit("gbps", 1.0)
+        .soft_quota_absolute(
+            [UnitExpr::label_eq("team", "alpha")],
+            [LabelExpr::eq("pool", "a")],
+            "gbps",
+            10.0,
+        )
+        .goal(GoalSpec::quota_overage().priority(0))
+        .goal(GoalSpec::balance("gbps", BalanceFormula::Squares).priority(1))
+        .build();
+
+    let yaml = problem.to_yaml().unwrap();
+    let parsed = Problem::from_yaml(&yaml).unwrap();
+    assert_eq!(parsed, problem);
+
+    for sol in [
+        GreedyEngine.solve(&problem, Budget::millis(200)).unwrap(),
+        LocalSearchEngine.solve(&problem, Budget::millis(200)).unwrap(),
+    ] {
+        assert_eq!(sol.status, SolveStatus::Feasible);
+        assert!(sol.violations.is_empty());
+        assert!(sol.unassigned.is_empty());
+        assert!((sol.objective.tiers[&0] - 6.0).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn splittable_unit_splits_with_max_parts_min_part_and_same_label() {
+    use balancer::{GoalSpec, LocalSearchEngine, SolveMode};
+    let problem = Problem::builder()
+        .mode(SolveMode::PlacePending)
+        .target("a1")
+        .label("peer", "alpha")
+        .capacity([("gbps", 50.0)])
+        .done()
+        .target("a2")
+        .label("peer", "alpha")
+        .capacity([("gbps", 50.0)])
+        .done()
+        .target("a3")
+        .label("peer", "alpha")
+        .capacity([("gbps", 50.0)])
+        .done()
+        .target("b1")
+        .label("peer", "beta")
+        .capacity([("gbps", 50.0)])
+        .done()
+        .target("b2")
+        .label("peer", "beta")
+        .capacity([("gbps", 50.0)])
+        .done()
+        .unit("big")
+        .demand([("gbps", 120.0)])
+        .split_max_parts(3)
+        .split_min_fraction(0.20)
+        .split_min_amount("gbps", 25.0)
+        .split_same_label("peer")
+        .done()
+        .unit("small")
+        .demand([("gbps", 15.0)])
+        .done()
+        .capacity_limit("gbps", 1.0)
+        .goal(GoalSpec::balance("gbps", BalanceFormula::Squares).priority(0))
+        .build();
+
+    let yaml = problem.to_yaml().unwrap();
+    assert_eq!(Problem::from_yaml(&yaml).unwrap(), problem);
+
+    for sol in [
+        GreedyEngine.solve(&problem, Budget::millis(200)).unwrap(),
+        LocalSearchEngine.solve(&problem, Budget::millis(200)).unwrap(),
+    ] {
+        assert_eq!(sol.status, SolveStatus::Feasible);
+        assert!(sol.violations.is_empty(), "violations: {:?}", sol.violations);
+        assert!(sol.unassigned.is_empty());
+
+        let parts = sol.unit_parts("big");
+        assert!(parts.len() >= 2 && parts.len() <= 3, "parts={parts:?}");
+        let sum_f: f64 = parts.iter().map(|p| p.fraction).sum();
+        assert!((sum_f - 1.0).abs() < 1e-6);
+        for p in &parts {
+            assert!(
+                p.target.starts_with('a'),
+                "expected peer=alpha target, got {}",
+                p.target
+            );
+            assert!(p.fraction >= 0.20 - 1e-6);
+            assert!(p.fraction * 120.0 >= 25.0 - 1e-6);
+            assert!(p.fraction * 120.0 <= 50.0 + 1e-6);
+        }
+        assert!(sol.assignments.contains_key("small"));
+    }
+
+    let mut bad_splits = std::collections::BTreeMap::new();
+    bad_splits.insert(
+        "big".to_string(),
+        vec![
+            balancer::SplitPart {
+                target: "a1".to_string(),
+                fraction: 0.4,
+            },
+            balancer::SplitPart {
+                target: "a2".to_string(),
+                fraction: 0.3,
+            },
+            balancer::SplitPart {
+                target: "b1".to_string(),
+                fraction: 0.3,
+            },
+        ],
+    );
+    let viols = balancer::verify_independent_full(
+        &problem,
+        &std::collections::BTreeMap::new(),
+        &bad_splits,
+    );
+    assert!(viols
+        .iter()
+        .any(|v| v.kind == "split" && v.detail.contains("same_label")));
+}
+
+#[test]
+fn weighted_churn_budget_caps_moved_resource_and_goal_minimizes_it() {
+    use balancer::{verify_independent, GoalSpec, LocalSearchEngine, SolveMode};
+    let problem = Problem::builder()
+        .mode(SolveMode::Rebalance)
+        .target("t1")
+        .capacity([("gbps", 100.0)])
+        .done()
+        .target("t2")
+        .capacity([("gbps", 100.0)])
+        .done()
+        .unit("big")
+        .demand([("gbps", 80.0)])
+        .assigned("t1")
+        .done()
+        .unit("s1")
+        .demand([("gbps", 10.0)])
+        .assigned("t1")
+        .done()
+        .unit("s2")
+        .demand([("gbps", 10.0)])
+        .assigned("t1")
+        .done()
+        .capacity_limit("gbps", 1.0)
+        .max_churn_resource("gbps", 25.0)
+        .goal(GoalSpec::balance("gbps", BalanceFormula::Squares).priority(0))
+        .goal(GoalSpec::moved_resource("gbps").priority(1))
+        .build();
+
+    let sol = LocalSearchEngine.solve(&problem, Budget::millis(200)).unwrap();
+    assert_eq!(sol.status, SolveStatus::Feasible);
+    assert!(sol.violations.is_empty());
+    assert_eq!(sol.assignments["big"], "t1");
+    assert_eq!(sol.assignments["s1"], "t2");
+    assert_eq!(sol.assignments["s2"], "t2");
+    assert!((sol.objective.tiers[&1] - 20.0).abs() < 1e-6);
+
+    let mut bad = std::collections::BTreeMap::new();
+    bad.insert("big".to_string(), "t2".to_string());
+    bad.insert("s1".to_string(), "t1".to_string());
+    bad.insert("s2".to_string(), "t1".to_string());
+    let viols = verify_independent(&problem, &bad);
+    assert!(viols
+        .iter()
+        .any(|v| v.kind == "max_churn" && v.detail.contains("gbps")));
 }
 
 

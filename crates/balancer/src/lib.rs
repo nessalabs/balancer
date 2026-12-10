@@ -14,7 +14,8 @@ pub use builder::{ProblemBuilder, TargetBuilder, UnitBuilder};
 pub use compiled::{AssignmentState, CompileError, CompiledModel, TieredScore};
 pub use model::{
     BalanceFormula, ConstraintSpec, DampingSpec, GoalKind, GoalSpec, LabelExpr, LabelOp,
-    LabelValue, PreferenceSpec, Problem, SolveMode, TargetSpec, TargetTier, UnitExpr, UnitSpec,
+    LabelValue, PreferenceSpec, Problem, ResourceChurnLimit, SolveMode, SplitSpec, TargetSpec,
+    TargetTier, UnitExpr, UnitSpec,
 };
 pub use scenarios::ScenarioKind;
 pub use session::Session;
@@ -23,6 +24,6 @@ pub use solver::{
     SolverPreset,
 };
 pub use verifier::{
-    verify_independent, CandidateReport, ConstraintViolation, Explanation, Move, Solution,
-    SolveStats, SolveStatus, UnitDecision,
+    verify_independent, verify_independent_full, CandidateReport, ConstraintViolation, Explanation,
+    Move, Solution, SolveStats, SolveStatus, SplitPart, UnitDecision,
 };

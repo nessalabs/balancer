@@ -4,7 +4,9 @@ use crate::compiled::{
 use crate::model::SolveMode;
 use crate::solver::greedy::GreedyEngine;
 use crate::solver::{Budget, SolveError, Solver};
-use crate::verifier::{verify_and_build_solution, Explanation, Solution, SolveStats};
+use crate::verifier::{
+    verify_and_build_solution_with_splits, Explanation, Solution, SolveStats, SplitPart,
+};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -103,7 +105,11 @@ impl LocalSearchEngine {
         let unplaced_movable: Vec<usize> = movable
             .iter()
             .copied()
-            .filter(|&u| state.unit_to_target[u].is_none() && !model.eligible_targets_for(u).is_empty())
+            .filter(|&u| {
+                state.unit_to_target[u].is_none()
+                    && !state.unit_splits.contains_key(&u)
+                    && !model.eligible_targets_for(u).is_empty()
+            })
             .collect();
         let globally_plausible = if !unplaced_movable.is_empty() && model.unit_target_demand.is_none()
         {
@@ -1192,6 +1198,19 @@ impl LocalSearchEngine {
                 assignments.insert(model.unit_names[u].clone(), model.target_names[t].clone());
             }
         }
+        let mut split_assignments = BTreeMap::new();
+        for (&u, parts) in &state.unit_splits {
+            split_assignments.insert(
+                model.unit_names[u].clone(),
+                parts
+                    .iter()
+                    .map(|&(t, fraction)| SplitPart {
+                        target: model.target_names[t].clone(),
+                        fraction,
+                    })
+                    .collect(),
+            );
+        }
 
         let stats = SolveStats {
             engine: if deep_search {
@@ -1203,9 +1222,10 @@ impl LocalSearchEngine {
             evaluations,
         };
 
-        Ok(verify_and_build_solution(
+        Ok(verify_and_build_solution_with_splits(
             model,
             assignments,
+            split_assignments,
             false,
             Explanation::default(),
             stats,

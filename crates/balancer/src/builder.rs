@@ -1,6 +1,7 @@
 use crate::model::{
     BalanceFormula, ConstraintSpec, DampingSpec, GoalKind, GoalSpec, LabelExpr, LabelValue,
-    PreferenceSpec, Problem, SolveMode, TargetSpec, TargetTier, UnitExpr, UnitSpec,
+    PreferenceSpec, Problem, ResourceChurnLimit, SolveMode, SplitSpec, TargetSpec, TargetTier,
+    UnitExpr, UnitSpec,
 };
 use std::collections::BTreeMap;
 
@@ -121,6 +122,26 @@ impl GoalSpec {
         }
     }
 
+    /// Minimizes total resource demand moved across already-assigned units.
+    pub fn moved_resource(resource: impl Into<String>) -> Self {
+        Self {
+            priority: 0,
+            weight: 1.0,
+            kind: GoalKind::MovedResource {
+                resource: resource.into(),
+            },
+        }
+    }
+
+    /// Penalizes total overage across all soft `Quota` constraints.
+    pub fn quota_overage() -> Self {
+        Self {
+            priority: 0,
+            weight: 1.0,
+            kind: GoalKind::QuotaOverage,
+        }
+    }
+
     /// Sets the lexicographical priority tier (lower number = higher priority; tier 0 always beats tier 1).
     pub fn priority(mut self, priority: u32) -> Self {
         self.priority = priority;
@@ -238,6 +259,19 @@ impl ProblemBuilder {
         self.constraint(ConstraintSpec::MaxChurn {
             max_total_moves,
             max_moves_per_target,
+            max_moved_resource: None,
+        })
+    }
+
+    /// Caps total resource demand moved across already-assigned units in a single solve.
+    pub fn max_churn_resource(self, resource: impl Into<String>, max_absolute: f64) -> Self {
+        self.constraint(ConstraintSpec::MaxChurn {
+            max_total_moves: None,
+            max_moves_per_target: None,
+            max_moved_resource: Some(ResourceChurnLimit {
+                resource: resource.into(),
+                max_absolute,
+            }),
         })
     }
 
@@ -256,6 +290,43 @@ impl ProblemBuilder {
             resource: resource.into(),
             max_absolute: None,
             max_share: Some(max_share),
+            soft: false,
+        })
+    }
+
+    /// Adds a soft quota share constraint penalized by [`GoalKind::QuotaOverage`].
+    pub fn soft_quota_share(
+        self,
+        where_unit: impl IntoIterator<Item = UnitExpr>,
+        where_target: impl IntoIterator<Item = LabelExpr>,
+        resource: impl Into<String>,
+        max_share: f64,
+    ) -> Self {
+        self.constraint(ConstraintSpec::Quota {
+            where_unit: where_unit.into_iter().collect(),
+            where_target: where_target.into_iter().collect(),
+            resource: resource.into(),
+            max_absolute: None,
+            max_share: Some(max_share),
+            soft: true,
+        })
+    }
+
+    /// Adds a soft absolute quota constraint penalized by [`GoalKind::QuotaOverage`].
+    pub fn soft_quota_absolute(
+        self,
+        where_unit: impl IntoIterator<Item = UnitExpr>,
+        where_target: impl IntoIterator<Item = LabelExpr>,
+        resource: impl Into<String>,
+        max_absolute: f64,
+    ) -> Self {
+        self.constraint(ConstraintSpec::Quota {
+            where_unit: where_unit.into_iter().collect(),
+            where_target: where_target.into_iter().collect(),
+            resource: resource.into(),
+            max_absolute: Some(max_absolute),
+            max_share: None,
+            soft: true,
         })
     }
 
@@ -382,6 +453,40 @@ impl UnitBuilder {
 
     pub fn stickiness(mut self, stickiness: f64) -> Self {
         self.spec.stickiness = stickiness;
+        self
+    }
+
+    pub fn splittable(mut self, splittable: bool) -> Self {
+        self.spec.splittable = splittable;
+        self
+    }
+
+    pub fn split_max_parts(mut self, max_parts: usize) -> Self {
+        self.spec.splittable = true;
+        self.spec.split.get_or_insert_with(SplitSpec::default).max_parts = Some(max_parts);
+        self
+    }
+
+    pub fn split_min_fraction(mut self, min_fraction: f64) -> Self {
+        self.spec.splittable = true;
+        self.spec.split.get_or_insert_with(SplitSpec::default).min_fraction = Some(min_fraction);
+        self
+    }
+
+    pub fn split_min_amount(mut self, resource: impl Into<String>, min_amount: f64) -> Self {
+        self.spec.splittable = true;
+        self.spec
+            .split
+            .get_or_insert_with(SplitSpec::default)
+            .min_amount
+            .get_or_insert_with(BTreeMap::new)
+            .insert(resource.into(), min_amount);
+        self
+    }
+
+    pub fn split_same_label(mut self, label: impl Into<String>) -> Self {
+        self.spec.splittable = true;
+        self.spec.split.get_or_insert_with(SplitSpec::default).same_label = Some(label.into());
         self
     }
 

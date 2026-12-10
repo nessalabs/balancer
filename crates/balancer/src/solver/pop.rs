@@ -4,7 +4,10 @@ use crate::compiled::{
 use crate::model::{BalanceFormula, ConstraintSpec, Problem, SolveMode};
 use crate::solver::local_search::LocalSearchEngine;
 use crate::solver::{Budget, SolveError, Solver};
-use crate::verifier::{verify_and_build_solution, Explanation, Solution, SolveStats};
+use crate::verifier::{
+    verify_and_build_solution, verify_and_build_solution_with_splits, Explanation, Solution,
+    SolveStats,
+};
 use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
@@ -43,11 +46,17 @@ fn can_use_zero_copy(model: &CompiledModel) -> bool {
     if model.has_non_separable_goals || model.unit_target_demand.is_some() {
         return false;
     }
-    if model
-        .goals
-        .iter()
-        .any(|g| matches!(g.kind, CompiledGoalKind::ConsistentHash { .. }))
-    {
+    if model.has_splittable_units {
+        return false;
+    }
+    if model.goals.iter().any(|g| {
+        matches!(
+            g.kind,
+            CompiledGoalKind::ConsistentHash { .. }
+                | CompiledGoalKind::QuotaOverage
+                | CompiledGoalKind::MovedResource { .. }
+        )
+    }) {
         return false;
     }
     for c in &model.constraints {
@@ -56,6 +65,7 @@ fn can_use_zero_copy(model: &CompiledModel) -> bool {
             CompiledConstraint::Capacity {
                 transient: true, ..
             } => return false,
+            CompiledConstraint::Quota { soft: true, .. } => return false,
             CompiledConstraint::Spread { .. }
             | CompiledConstraint::Colocate { .. }
             | CompiledConstraint::Depend { .. }
@@ -406,9 +416,10 @@ fn solve_shard_zero_copy(
                             0.0
                         }
                     }
-                    CompiledGoalKind::ConsistentHash { .. } | CompiledGoalKind::Balance { .. } => {
-                        0.0
-                    }
+                    CompiledGoalKind::ConsistentHash { .. }
+                    | CompiledGoalKind::Balance { .. }
+                    | CompiledGoalKind::QuotaOverage
+                    | CompiledGoalKind::MovedResource { .. } => 0.0,
                 };
                 cand_score[g.tier_idx] += delta * g.weight;
             }
@@ -585,7 +596,11 @@ impl Solver for PopEngine {
             ));
         }
 
-        type ShardOutput = (BTreeMap<String, String>, u64);
+        type ShardOutput = (
+            BTreeMap<String, String>,
+            BTreeMap<String, Vec<crate::verifier::SplitPart>>,
+            u64,
+        );
         // General fallback path for problems with cross-unit constraints (Spread/Colocate/Depend).
         let shard_results: Result<Vec<ShardOutput>, SolveError> = (0..k)
             .into_par_iter()
@@ -621,10 +636,17 @@ impl Solver for PopEngine {
                         ConstraintSpec::MaxChurn {
                             max_total_moves,
                             max_moves_per_target,
+                            max_moved_resource,
                         } => {
                             sub_constraints.push(ConstraintSpec::MaxChurn {
                                 max_total_moves: max_total_moves.map(|m| (m / k).max(1)),
                                 max_moves_per_target: *max_moves_per_target,
+                                max_moved_resource: max_moved_resource.as_ref().map(|lim| {
+                                    crate::model::ResourceChurnLimit {
+                                        resource: lim.resource.clone(),
+                                        max_absolute: lim.max_absolute / (k as f64),
+                                    }
+                                }),
                             });
                         }
                         ConstraintSpec::Quota {
@@ -633,6 +655,7 @@ impl Solver for PopEngine {
                             resource,
                             max_absolute,
                             max_share,
+                            soft,
                         } => {
                             sub_constraints.push(ConstraintSpec::Quota {
                                 where_unit: where_unit.clone(),
@@ -640,6 +663,7 @@ impl Solver for PopEngine {
                                 resource: resource.clone(),
                                 max_absolute: max_absolute.map(|a| a / (k as f64)),
                                 max_share: *max_share,
+                                soft: *soft,
                             });
                         }
                         other => sub_constraints.push(other.clone()),
@@ -661,16 +685,18 @@ impl Solver for PopEngine {
                 sub_budget.seed = budget.seed.wrapping_add(s as u64);
 
                 let sol = LocalSearchEngine.solve(&sub_problem, sub_budget)?;
-                Ok((sol.assignments, sol.stats.evaluations))
+                Ok((sol.assignments, sol.split_assignments, sol.stats.evaluations))
             })
             .collect();
 
         let shard_results = shard_results?;
         let mut merged = BTreeMap::new();
+        let mut merged_splits = BTreeMap::new();
         let mut total_evals: u64 = 0;
-        for (part, evals) in shard_results {
+        for (part, splits, evals) in shard_results {
             total_evals += evals;
             merged.extend(part);
+            merged_splits.extend(splits);
         }
 
         let stats = SolveStats {
@@ -679,9 +705,10 @@ impl Solver for PopEngine {
             evaluations: total_evals,
         };
 
-        Ok(verify_and_build_solution(
+        Ok(verify_and_build_solution_with_splits(
             model,
             merged,
+            merged_splits,
             false,
             Explanation::default(),
             stats,

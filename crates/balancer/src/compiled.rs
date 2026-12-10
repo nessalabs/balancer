@@ -156,6 +156,8 @@ pub enum CompiledConstraint {
     MaxChurn {
         max_total_moves: Option<usize>,
         max_moves_per_target: Option<usize>,
+        /// `(resource_idx, resource_name, max_absolute)`
+        max_moved_resource: Option<(usize, String, f64)>,
     },
     Quota {
         quota_idx: usize,
@@ -165,7 +167,17 @@ pub enum CompiledConstraint {
         /// `None` means unit count (`resource == "units"`).
         resource_idx: Option<usize>,
         limit: f64,
+        soft: bool,
     },
+}
+
+/// Compiled splitting rules for a `splittable` unit.
+#[derive(Clone, Debug)]
+pub struct CompiledSplitSpec {
+    pub max_parts: Option<usize>,
+    /// Effective minimum fraction per part (`max(min_fraction, max_r min_amount[r] / demand[r])`).
+    pub min_fraction: f64,
+    pub same_label: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -205,6 +217,7 @@ pub enum CompiledGoalKind {
     SoftCapacity {
         resource_idx: usize,
     },
+    QuotaOverage,
     ResourceRatio {
         resource_a: usize,
         resource_b: usize,
@@ -213,6 +226,9 @@ pub enum CompiledGoalKind {
     Pack,
     FixedCost,
     MinimizeMovement,
+    MovedResource {
+        resource_idx: usize,
+    },
     DampingMoveCost {
         base_penalty: f64,
     },
@@ -254,6 +270,9 @@ pub struct CompiledModel {
     pub pinned: Vec<bool>,
     pub cooldown: Vec<bool>,
     pub stickiness: Vec<f64>,
+    pub splittable: Vec<bool>,
+    pub has_splittable_units: bool,
+    pub unit_split: Vec<Option<CompiledSplitSpec>>,
     pub unit_priority: Vec<i32>,
     pub drained: Vec<bool>,
     pub target_labels: Vec<BTreeMap<String, LabelValue>>,
@@ -331,6 +350,15 @@ impl CompiledModel {
                     }
                 }
             }
+            if let Some(ref sp) = u.split
+                && let Some(ref min_amt) = sp.min_amount
+            {
+                for r in min_amt.keys() {
+                    if !resource_set.contains(r) {
+                        resource_set.insert(r.clone());
+                    }
+                }
+            }
         }
         for c in &problem.constraints {
             match c {
@@ -344,12 +372,20 @@ impl CompiledModel {
                 {
                     resource_set.insert(resource.clone());
                 }
+                ConstraintSpec::MaxChurn {
+                    max_moved_resource: Some(lim),
+                    ..
+                } if !resource_set.contains(&lim.resource) => {
+                    resource_set.insert(lim.resource.clone());
+                }
                 _ => {}
             }
         }
         for g in &problem.goals {
             match &g.kind {
-                GoalKind::Balance { resource, .. } | GoalKind::SoftCapacity { resource }
+                GoalKind::Balance { resource, .. }
+                | GoalKind::SoftCapacity { resource }
+                | GoalKind::MovedResource { resource }
                     if !resource_set.contains(resource) =>
                 {
                     resource_set.insert(resource.clone());
@@ -438,6 +474,9 @@ impl CompiledModel {
         let mut pinned = vec![false; num_units];
         let mut cooldown = vec![false; num_units];
         let mut stickiness = vec![0.0; num_units];
+        let mut splittable = vec![false; num_units];
+        let mut has_splittable_units = false;
+        let mut unit_split: Vec<Option<CompiledSplitSpec>> = vec![None; num_units];
         let mut unit_priority = vec![0; num_units];
         let mut unit_groups = Vec::with_capacity(num_units);
         let mut unit_affinity_sparse: Vec<Vec<(usize, f64)>> = Vec::with_capacity(num_units);
@@ -499,6 +538,61 @@ impl CompiledModel {
             pinned[u_idx] = spec.pinned;
             cooldown[u_idx] = spec.cooldown;
             stickiness[u_idx] = spec.stickiness;
+            let is_split = spec.splittable || spec.split.is_some();
+            splittable[u_idx] = is_split;
+            if is_split {
+                has_splittable_units = true;
+                let sp = spec.split.as_ref();
+                let max_parts = sp.and_then(|s| s.max_parts);
+                if let Some(mp) = max_parts
+                    && mp == 0
+                {
+                    return Err(CompileError::InvalidConstraint {
+                        kind: "split",
+                        detail: format!("unit '{u_name}' split.max_parts must be >= 1"),
+                    });
+                }
+                let mut min_eff_frac = 0.0_f64;
+                if let Some(mf) = sp.and_then(|s| s.min_fraction) {
+                    if !mf.is_finite() || mf <= 0.0 || mf > 1.0 {
+                        return Err(CompileError::InvalidConstraint {
+                            kind: "split",
+                            detail: format!(
+                                "unit '{u_name}' split.min_fraction must be in (0.0, 1.0], got {mf}"
+                            ),
+                        });
+                    }
+                    min_eff_frac = min_eff_frac.max(mf);
+                }
+                if let Some(min_amts) = sp.and_then(|s| s.min_amount.as_ref()) {
+                    for (r_name, &amt) in min_amts {
+                        if !amt.is_finite() || amt < 0.0 {
+                            return Err(CompileError::InvalidConstraint {
+                                kind: "split",
+                                detail: format!(
+                                    "unit '{u_name}' split.min_amount[{r_name}] must be >= 0, got {amt}"
+                                ),
+                            });
+                        }
+                        if amt > 0.0 {
+                            let dem = resource_index
+                                .get(r_name)
+                                .map(|&ri| unit_demand[u_idx * num_resources + ri])
+                                .unwrap_or(0.0);
+                            if dem <= 0.0 {
+                                min_eff_frac = 1.0;
+                            } else {
+                                min_eff_frac = min_eff_frac.max((amt / dem).min(1.0));
+                            }
+                        }
+                    }
+                }
+                unit_split[u_idx] = Some(CompiledSplitSpec {
+                    max_parts,
+                    min_fraction: min_eff_frac,
+                    same_label: sp.and_then(|s| s.same_label.clone()),
+                });
+            }
             unit_priority[u_idx] = spec.priority;
             unit_groups.push(spec.groups.clone());
 
@@ -939,17 +1033,40 @@ impl CompiledModel {
                 ConstraintSpec::MaxChurn {
                     max_total_moves,
                     max_moves_per_target,
+                    max_moved_resource,
                 } => {
-                    if max_total_moves.is_none() && max_moves_per_target.is_none() {
+                    if max_total_moves.is_none()
+                        && max_moves_per_target.is_none()
+                        && max_moved_resource.is_none()
+                    {
                         return Err(CompileError::InvalidConstraint {
                             kind: "max_churn",
-                            detail: "specify max_total_moves and/or max_moves_per_target"
+                            detail: "specify max_total_moves, max_moves_per_target, and/or max_moved_resource"
                                 .to_string(),
                         });
                     }
+                    let compiled_res = if let Some(lim) = max_moved_resource {
+                        if !lim.max_absolute.is_finite() || lim.max_absolute < 0.0 {
+                            return Err(CompileError::InvalidConstraint {
+                                kind: "max_churn",
+                                detail: format!(
+                                    "max_moved_resource.max_absolute must be finite and >= 0, got {}",
+                                    lim.max_absolute
+                                ),
+                            });
+                        }
+                        Some((
+                            resource_index[&lim.resource],
+                            lim.resource.clone(),
+                            lim.max_absolute,
+                        ))
+                    } else {
+                        None
+                    };
                     constraints.push(CompiledConstraint::MaxChurn {
                         max_total_moves: *max_total_moves,
                         max_moves_per_target: *max_moves_per_target,
+                        max_moved_resource: compiled_res,
                     });
                 }
                 ConstraintSpec::Quota {
@@ -958,6 +1075,7 @@ impl CompiledModel {
                     resource,
                     max_absolute,
                     max_share,
+                    soft,
                 } => {
                     if max_absolute.is_none() && max_share.is_none() {
                         return Err(CompileError::InvalidConstraint {
@@ -1027,6 +1145,7 @@ impl CompiledModel {
                         target_mask,
                         resource_idx: r_idx,
                         limit,
+                        soft: *soft,
                     });
                 }
             }
@@ -1237,6 +1356,7 @@ impl CompiledModel {
                 GoalKind::SoftCapacity { resource } => CompiledGoalKind::SoftCapacity {
                     resource_idx: resource_index[resource],
                 },
+                GoalKind::QuotaOverage => CompiledGoalKind::QuotaOverage,
                 GoalKind::ResourceRatio {
                     resource_a,
                     resource_b,
@@ -1258,6 +1378,9 @@ impl CompiledModel {
                 GoalKind::Pack => CompiledGoalKind::Pack,
                 GoalKind::FixedCost => CompiledGoalKind::FixedCost,
                 GoalKind::MinimizeMovement => CompiledGoalKind::MinimizeMovement,
+                GoalKind::MovedResource { resource } => CompiledGoalKind::MovedResource {
+                    resource_idx: resource_index[resource],
+                },
             };
             goals.push(CompiledGoal {
                 priority: g.priority,
@@ -1306,6 +1429,9 @@ impl CompiledModel {
             pinned,
             cooldown,
             stickiness,
+            splittable,
+            has_splittable_units,
+            unit_split,
             unit_priority,
             drained,
             target_labels,
@@ -1477,6 +1603,8 @@ impl CompiledModel {
 #[derive(Clone, Debug)]
 pub struct AssignmentState {
     pub unit_to_target: Vec<Option<usize>>,
+    /// Sparse weighted assignments for split units (`unit_idx -> [(target_idx, fraction)]`).
+    pub unit_splits: BTreeMap<usize, Vec<(usize, f64)>>,
     /// Flat `[t * num_resources + r]` resource usage slab.
     pub target_used: Vec<f64>,
     /// Flat `[t * num_resources + r]` incoming demand from units moved onto `t` (`init != t`).
@@ -1488,6 +1616,8 @@ pub struct AssignmentState {
     pub total_moves: usize,
     pub outgoing_moves: Vec<usize>,
     pub incoming_moves: Vec<usize>,
+    /// Total moved resource amount per resource index (`sum_{u moved} demand[u, init_t, r]`).
+    pub moved_resource: Vec<f64>,
     /// Running dense tier scores for all separable goals.
     pub separable_scores: Vec<f64>,
 }
@@ -1517,6 +1647,7 @@ impl AssignmentState {
         }
         Self {
             unit_to_target: vec![None; model.num_units()],
+            unit_splits: BTreeMap::new(),
             target_used: vec![0.0; model.num_targets() * nr],
             target_transient_incoming: vec![0.0; model.num_targets() * nr],
             target_unit_count: vec![0; model.num_targets()],
@@ -1529,6 +1660,7 @@ impl AssignmentState {
             total_moves: 0,
             outgoing_moves: vec![0; model.num_targets()],
             incoming_moves: vec![0; model.num_targets()],
+            moved_resource: vec![0.0; nr],
             separable_scores,
         }
     }
@@ -1538,14 +1670,21 @@ impl AssignmentState {
         self.target_used[t * model.num_resources() + r]
     }
 
-    /// Computes exact separable tier deltas for placing unassigned `u` onto `t` in $O(D + |G|)$.
+    /// Computes exact separable tier deltas for placing fraction `frac` of `u` onto `t`.
     #[inline]
-    pub fn delta_place_separable(&self, model: &CompiledModel, u: usize, t: usize, out: &mut [f64]) {
+    pub fn delta_place_part_separable(
+        &self,
+        model: &CompiledModel,
+        u: usize,
+        t: usize,
+        frac: f64,
+        out: &mut [f64],
+    ) {
         out.fill(0.0);
         let nr = model.num_resources();
         for g in &model.goals {
             let delta = match &g.kind {
-                CompiledGoalKind::LastResort { target_penalties } => target_penalties[t],
+                CompiledGoalKind::LastResort { target_penalties } => target_penalties[t] * frac,
                 CompiledGoalKind::ReserveSpecialized {
                     unit_exempt,
                     target_has_cap,
@@ -1553,7 +1692,7 @@ impl AssignmentState {
                     ..
                 } => {
                     if !unit_exempt[u] && target_has_cap[t] {
-                        *penalty
+                        *penalty * frac
                     } else {
                         0.0
                     }
@@ -1564,15 +1703,15 @@ impl AssignmentState {
                     unique_keys,
                 } => {
                     let kid = unit_key_id[u];
-                    if let Some(ranks) = key_ranks {
+                    let base = if let Some(ranks) = key_ranks {
                         ranks[kid][t] as f64
                     } else {
-                        // Normalized inverse HRW score in [0.0, 1.0]: higher hash = lower cost.
                         let h = hrw_hash(&unique_keys[kid], &model.target_names[t]);
                         1.0 - (h as f64) / (u64::MAX as f64)
-                    }
+                    };
+                    base * frac
                 }
-                CompiledGoalKind::Affinity => -model.affinity_for(u, t),
+                CompiledGoalKind::Affinity => -model.affinity_for(u, t) * frac,
                 CompiledGoalKind::Balance {
                     resource_idx,
                     formula: BalanceFormula::Squares | BalanceFormula::Concentrate,
@@ -1582,7 +1721,7 @@ impl AssignmentState {
                     } else {
                         let inv_sq = model.target_cap_inv_sq[t * nr + *resource_idx];
                         if inv_sq > 0.0 {
-                            let d = model.demand_on(u, t, *resource_idx);
+                            let d = model.demand_on(u, t, *resource_idx) * frac;
                             let cur = self.target_used[t * nr + *resource_idx];
                             let sq = d * (d + 2.0 * cur) * inv_sq;
                             if matches!(
@@ -1608,10 +1747,35 @@ impl AssignmentState {
                     } else {
                         let slot = t * nr + *resource_idx;
                         let soft = model.target_soft_capacity[slot];
-                        let d = model.demand_on(u, t, *resource_idx);
+                        let d = model.demand_on(u, t, *resource_idx) * frac;
                         let cur = self.target_used[slot];
                         (cur + d - soft).max(0.0) - (cur - soft).max(0.0)
                     }
+                }
+                CompiledGoalKind::QuotaOverage => {
+                    let mut ov_delta = 0.0;
+                    for c in &model.constraints {
+                        if let CompiledConstraint::Quota {
+                            quota_idx,
+                            unit_mask,
+                            target_mask,
+                            resource_idx,
+                            limit,
+                            soft: true,
+                            ..
+                        } = c
+                            && unit_mask[u]
+                            && target_mask[t]
+                        {
+                            let inc = match resource_idx {
+                                Some(ri) => model.demand_on(u, t, *ri) * frac,
+                                None => frac,
+                            };
+                            let cur = self.quota_used[*quota_idx];
+                            ov_delta += (cur + inc - *limit).max(0.0) - (cur - *limit).max(0.0);
+                        }
+                    }
+                    ov_delta
                 }
                 CompiledGoalKind::ResourceRatio {
                     resource_a,
@@ -1627,8 +1791,8 @@ impl AssignmentState {
                         let cap_b = model.target_capacity[slot_b];
                         let used_a = self.target_used[slot_a];
                         let used_b = self.target_used[slot_b];
-                        let d_a = model.demand_on(u, t, *resource_a);
-                        let d_b = model.demand_on(u, t, *resource_b);
+                        let d_a = model.demand_on(u, t, *resource_a) * frac;
+                        let d_b = model.demand_on(u, t, *resource_b) * frac;
                         let before = (*target_ratio * (cap_a - used_a) - (cap_b - used_b)).max(0.0);
                         let after = (*target_ratio * (cap_a - (used_a + d_a))
                             - (cap_b - (used_b + d_b)))
@@ -1652,14 +1816,23 @@ impl AssignmentState {
                 }
                 CompiledGoalKind::MinimizeMovement => {
                     if model.initial_assignment[u].is_some_and(|init_t| init_t != t) {
-                        1.0 + model.stickiness[u]
+                        (1.0 + model.stickiness[u]) * frac
+                    } else {
+                        0.0
+                    }
+                }
+                CompiledGoalKind::MovedResource { resource_idx } => {
+                    if let Some(init_t) = model.initial_assignment[u]
+                        && init_t != t
+                    {
+                        model.demand_on(u, init_t, *resource_idx) * frac
                     } else {
                         0.0
                     }
                 }
                 CompiledGoalKind::DampingMoveCost { base_penalty } => {
                     if model.initial_assignment[u].is_some_and(|init_t| init_t != t) {
-                        *base_penalty + model.stickiness[u]
+                        (*base_penalty + model.stickiness[u]) * frac
                     } else {
                         0.0
                     }
@@ -1669,18 +1842,36 @@ impl AssignmentState {
         }
     }
 
+    /// Computes exact separable tier deltas for placing unassigned `u` onto `t` in $O(D + |G|)$.
+    #[inline]
+    pub fn delta_place_separable(&self, model: &CompiledModel, u: usize, t: usize, out: &mut [f64]) {
+        self.delta_place_part_separable(model, u, t, 1.0, out);
+    }
+
     #[inline]
     fn add_separable_deltas(&mut self, model: &CompiledModel, u: usize, t: usize, sign: f64) {
+        self.add_separable_part_deltas(model, u, t, 1.0, sign);
+    }
+
+    #[inline]
+    fn add_separable_part_deltas(
+        &mut self,
+        model: &CompiledModel,
+        u: usize,
+        t: usize,
+        frac: f64,
+        sign: f64,
+    ) {
         let nt = model.num_tiers();
         if nt <= 8 {
             let mut stack = [0.0_f64; 8];
-            self.delta_place_separable(model, u, t, &mut stack[..nt]);
+            self.delta_place_part_separable(model, u, t, frac, &mut stack[..nt]);
             for (s, &d) in self.separable_scores.iter_mut().zip(stack[..nt].iter()) {
                 *s += sign * d;
             }
         } else {
             let mut heap = vec![0.0_f64; nt];
-            self.delta_place_separable(model, u, t, &mut heap);
+            self.delta_place_part_separable(model, u, t, frac, &mut heap);
             for (s, &d) in self.separable_scores.iter_mut().zip(heap.iter()) {
                 *s += sign * d;
             }
@@ -1709,6 +1900,9 @@ impl AssignmentState {
             self.total_moves += 1;
             self.outgoing_moves[init_t] += 1;
             self.incoming_moves[t] += 1;
+            for (r, slot) in self.moved_resource.iter_mut().enumerate().take(nr) {
+                *slot += model.demand_on(u, init_t, r);
+            }
         }
 
         if model.num_quotas > 0 || !model.depend_table_sizes.is_empty() {
@@ -1744,6 +1938,375 @@ impl AssignmentState {
         }
     }
 
+    /// Places a splittable unit `u` across `parts = [(target_idx, fraction)]` (summing to 1.0).
+    pub fn place_split(&mut self, model: &CompiledModel, u: usize, parts: Vec<(usize, f64)>) {
+        debug_assert!(self.unit_to_target[u].is_none() && !self.unit_splits.contains_key(&u));
+        let nr = model.num_resources();
+        let init_t_opt = model.initial_assignment[u];
+        let mut moved_frac = 0.0_f64;
+
+        for &(t, frac) in &parts {
+            self.add_separable_part_deltas(model, u, t, frac, 1.0);
+            self.target_unit_count[t] += 1;
+            let moved_in = init_t_opt != Some(t);
+            if init_t_opt.is_some() && moved_in {
+                moved_frac += frac;
+            }
+            for r in 0..nr {
+                let d = model.demand_on(u, t, r) * frac;
+                self.target_used[t * nr + r] += d;
+                if moved_in {
+                    self.target_transient_incoming[t * nr + r] += d;
+                }
+            }
+            if model.num_quotas > 0 {
+                for c in &model.constraints {
+                    if let CompiledConstraint::Quota {
+                        quota_idx,
+                        unit_mask,
+                        target_mask,
+                        resource_idx,
+                        ..
+                    } = c
+                        && unit_mask[u]
+                        && target_mask[t]
+                    {
+                        let inc = match resource_idx {
+                            Some(ri) => model.demand_on(u, t, *ri) * frac,
+                            None => frac,
+                        };
+                        self.quota_used[*quota_idx] += inc;
+                    }
+                }
+            }
+        }
+
+        if let Some(init_t) = init_t_opt
+            && moved_frac > EPSILON
+        {
+            self.total_moves += 1;
+            self.outgoing_moves[init_t] += 1;
+            for &(t, frac) in &parts {
+                if t != init_t && frac > EPSILON {
+                    self.incoming_moves[t] += 1;
+                }
+            }
+            for (r, slot) in self.moved_resource.iter_mut().enumerate().take(nr) {
+                *slot += model.demand_on(u, init_t, r) * moved_frac;
+            }
+        }
+
+        self.unit_splits.insert(u, parts);
+    }
+
+    /// Computes the maximum feasible fraction in `[0.0, 1.0]` of splittable unit `u` that target
+    /// `t` can absorb under all hard `Capacity` and hard (non-soft) `Quota` constraints.
+    pub fn max_feasible_fraction(&self, model: &CompiledModel, u: usize, t: usize) -> f64 {
+        let nr = model.num_resources();
+        let mut max_f = 1.0_f64;
+        for c in &model.constraints {
+            match c {
+                CompiledConstraint::Capacity {
+                    resource_idx,
+                    scope_key,
+                    transient,
+                    target_limits,
+                    ..
+                } if scope_key.is_none() => {
+                    let dem = model.demand_on(u, t, *resource_idx);
+                    if dem <= 0.0 {
+                        continue;
+                    }
+                    let slot = t * nr + *resource_idx;
+                    let rem = (target_limits[t] - self.target_used[slot]).max(0.0);
+                    max_f = max_f.min(rem / dem);
+                    if *transient && model.initial_assignment[u] != Some(t) {
+                        let tr_rem = (target_limits[t]
+                            - model.target_transient_base[slot]
+                            - self.target_transient_incoming[slot])
+                            .max(0.0);
+                        max_f = max_f.min(tr_rem / dem);
+                    }
+                }
+                CompiledConstraint::Quota {
+                    quota_idx,
+                    unit_mask,
+                    target_mask,
+                    resource_idx,
+                    limit,
+                    soft: false,
+                    ..
+                } if unit_mask[u] && target_mask[t] => {
+                    let inc = match resource_idx {
+                        Some(ri) => model.demand_on(u, t, *ri),
+                        None => 1.0,
+                    };
+                    if inc > 0.0 {
+                        let rem = (*limit - self.quota_used[*quota_idx]).max(0.0);
+                        max_f = max_f.min(rem / inc);
+                    }
+                }
+                _ => {}
+            }
+        }
+        max_f.clamp(0.0, 1.0)
+    }
+
+    /// Attempts to place splittable unit `u` across `2..=max_parts` targets using balanced
+    /// water-filling, respecting `min_fraction`, `min_amount`, `same_label`, hard capacities,
+    /// hard quotas, and churn limits. Returns `Some(parts)` if placed.
+    pub fn try_place_splittable(
+        &mut self,
+        model: &CompiledModel,
+        u: usize,
+    ) -> Option<Vec<(usize, f64)>> {
+        if !model.splittable[u] {
+            return None;
+        }
+        let sp = model.unit_split[u].as_ref();
+        let min_f = sp.map_or(0.0, |s| s.min_fraction);
+        let max_parts = sp.and_then(|s| s.max_parts).unwrap_or(usize::MAX);
+        if max_parts < 2 {
+            return None;
+        }
+        let same_label = sp.and_then(|s| s.same_label.as_deref());
+
+        // Check if moving `u` at all is blocked by `max_total_moves`.
+        if let Some(init_t) = model.initial_assignment[u] {
+            for c in &model.constraints {
+                if let CompiledConstraint::MaxChurn {
+                    max_total_moves,
+                    max_moves_per_target,
+                    ..
+                } = c
+                {
+                    if let Some(mt) = max_total_moves
+                        && self.total_moves + 1 > *mt
+                    {
+                        return None;
+                    }
+                    if let Some(mpt) = max_moves_per_target
+                        && self.outgoing_moves[init_t] + 1 > *mpt
+                    {
+                        return None;
+                    }
+                }
+            }
+        }
+
+        // Partition eligible targets by `same_label` value (or a single cohort if `None`).
+        let mut cohorts: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for &t in model.eligible_targets_for(u) {
+            let key = match same_label {
+                Some(lk) => match model.target_labels[t].get(lk) {
+                    Some(v) => v.to_string(),
+                    None => continue,
+                },
+                None => String::new(),
+            };
+            cohorts.entry(key).or_default().push(t);
+        }
+
+        let nt = model.num_tiers();
+        let mut best_parts: Option<Vec<(usize, f64)>> = None;
+        let mut best_score: Option<Vec<f64>> = None;
+
+        for targets in cohorts.values() {
+            // Compute max feasible fraction per target and filter by `min_f`.
+            let mut cands: Vec<(usize, f64, Vec<f64>)> = Vec::new();
+            for &t in targets {
+                let mf = self.max_feasible_fraction(model, u, t);
+                if mf + EPSILON < min_f.max(1e-9) {
+                    continue;
+                }
+                let mut d = vec![0.0; nt];
+                self.delta_place_part_separable(model, u, t, mf.min(0.5), &mut d);
+                // Normalize score per unit fraction for ranking targets within the cohort.
+                let scale = mf.clamp(1e-9, 0.5);
+                for v in &mut d {
+                    *v /= scale;
+                }
+                cands.push((t, mf, d));
+            }
+            if cands.len() < 2 {
+                continue;
+            }
+            // Sort by best per-fraction tier score, breaking ties by larger max feasible fraction.
+            cands.sort_by(|a, b| {
+                cmp_dense_lex(&a.2, &b.2)
+                    .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal))
+            });
+
+            let max_k = cands.len().min(max_parts);
+            let max_k_by_min = if min_f > EPSILON {
+                ((1.0 + EPSILON) / min_f).floor() as usize
+            } else {
+                max_k
+            };
+            let upper_k = max_k.min(max_k_by_min);
+            if upper_k < 2 {
+                continue;
+            }
+
+            // Find smallest `k >= 2` whose top-k (or largest-capacity k) targets sum to >= 1.0.
+            let mut chosen: Option<Vec<(usize, f64)>> = None;
+            for k in 2..=upper_k {
+                let sum_mf: f64 = cands[..k].iter().map(|c| c.1).sum();
+                if sum_mf + EPSILON >= 1.0 {
+                    // Water-filling allocation: start at `min_f`, distribute `rem = 1.0 - k*min_f`
+                    // proportionally to headroom `(mf - min_f)` so every part satisfies
+                    // `min_f <= frac <= mf` and `sum(frac) == 1.0`.
+                    let mut fracs = vec![min_f; k];
+                    let mut rem = (1.0 - (k as f64) * min_f).max(0.0);
+                    let mut active: Vec<usize> = (0..k).collect();
+                    while rem > 1e-12 && !active.is_empty() {
+                        let total_slack: f64 = active
+                            .iter()
+                            .map(|&i| (cands[i].1 - fracs[i]).max(0.0))
+                            .sum();
+                        if total_slack <= 1e-12 {
+                            break;
+                        }
+                        let mut next_active = Vec::with_capacity(active.len());
+                        let mut distributed = 0.0;
+                        for &i in &active {
+                            let slack = (cands[i].1 - fracs[i]).max(0.0);
+                            let add = (rem * (slack / total_slack)).min(slack);
+                            fracs[i] += add;
+                            distributed += add;
+                            if cands[i].1 - fracs[i] > 1e-12 {
+                                next_active.push(i);
+                            }
+                        }
+                        rem -= distributed;
+                        active = next_active;
+                        if distributed <= 1e-15 {
+                            break;
+                        }
+                    }
+                    let sum_f: f64 = fracs.iter().sum();
+                    if (sum_f - 1.0).abs() <= 1e-6 {
+                        let parts: Vec<(usize, f64)> = (0..k)
+                            .map(|i| (cands[i].0, fracs[i] / sum_f))
+                            .collect();
+                        chosen = Some(parts);
+                        break;
+                    }
+                }
+            }
+
+            // Fallback: if score-sorted top-k didn't have enough capacity, sort by descending `mf`.
+            if chosen.is_none() {
+                cands.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal));
+                let sum_mf: f64 = cands[..upper_k].iter().map(|c| c.1).sum();
+                if sum_mf + EPSILON >= 1.0 {
+                    for k in 2..=upper_k {
+                        let sm: f64 = cands[..k].iter().map(|c| c.1).sum();
+                        if sm + EPSILON >= 1.0 {
+                            let mut fracs = vec![min_f; k];
+                            let mut rem = (1.0 - (k as f64) * min_f).max(0.0);
+                            for i in 0..k {
+                                let add = rem.min((cands[i].1 - fracs[i]).max(0.0));
+                                fracs[i] += add;
+                                rem -= add;
+                            }
+                            let sum_f: f64 = fracs.iter().sum();
+                            if (sum_f - 1.0).abs() <= 1e-6 {
+                                chosen = Some(
+                                    (0..k)
+                                        .map(|i| (cands[i].0, fracs[i] / sum_f))
+                                        .collect(),
+                                );
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(parts) = chosen {
+                // Verify hard resource churn limit & aggregate hard quota limit across all parts.
+                let mut ok = true;
+                if let Some(init_t) = model.initial_assignment[u] {
+                    let moved_frac: f64 = parts
+                        .iter()
+                        .filter(|&&(t, _)| t != init_t)
+                        .map(|&(_, f)| f)
+                        .sum();
+                    for c in &model.constraints {
+                        if let CompiledConstraint::MaxChurn {
+                            max_moved_resource: Some((ri, _, max_abs)),
+                            ..
+                        } = c
+                            && self.moved_resource[*ri]
+                                + model.demand_on(u, init_t, *ri) * moved_frac
+                                > *max_abs + EPSILON
+                        {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    for c in &model.constraints {
+                        if let CompiledConstraint::Quota {
+                            quota_idx,
+                            unit_mask,
+                            target_mask,
+                            resource_idx,
+                            limit,
+                            soft: false,
+                            ..
+                        } = c
+                            && unit_mask[u]
+                        {
+                            let add: f64 = parts
+                                .iter()
+                                .filter(|&&(t, _)| target_mask[t])
+                                .map(|&(t, f)| match resource_idx {
+                                    Some(ri) => model.demand_on(u, t, *ri) * f,
+                                    None => f,
+                                })
+                                .sum();
+                            if self.quota_used[*quota_idx] + add > *limit + EPSILON {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+
+                // Evaluate total incremental score of this cohort's split.
+                let mut total_delta = vec![0.0; nt];
+                let mut part_delta = vec![0.0; nt];
+                for &(t, frac) in &parts {
+                    self.delta_place_part_separable(model, u, t, frac, &mut part_delta);
+                    for (acc, &v) in total_delta.iter_mut().zip(part_delta.iter()) {
+                        *acc += v;
+                    }
+                }
+                let is_better = match &best_score {
+                    None => true,
+                    Some(bs) => cmp_dense_lex(&total_delta, bs) == Ordering::Less,
+                };
+                if is_better {
+                    best_score = Some(total_delta);
+                    best_parts = Some(parts);
+                }
+            }
+        }
+
+        if let Some(parts) = best_parts {
+            self.place_split(model, u, parts.clone());
+            Some(parts)
+        } else {
+            None
+        }
+    }
+
     pub fn unplace(&mut self, model: &CompiledModel, u: usize) -> Option<usize> {
         let t = self.unit_to_target[u].take()?;
         self.target_unit_count[t] -= 1;
@@ -1763,6 +2326,9 @@ impl AssignmentState {
             self.total_moves -= 1;
             self.outgoing_moves[init_t] -= 1;
             self.incoming_moves[t] -= 1;
+            for (r, slot) in self.moved_resource.iter_mut().enumerate().take(nr) {
+                *slot -= model.demand_on(u, init_t, r);
+            }
         }
 
         if model.num_quotas > 0 || !model.depend_table_sizes.is_empty() {
@@ -1880,9 +2446,10 @@ impl AssignmentState {
                     target_mask,
                     resource_idx,
                     limit,
+                    soft,
                     ..
                 } => {
-                    if unit_mask[u] && target_mask[t] {
+                    if !*soft && unit_mask[u] && target_mask[t] {
                         let inc = match resource_idx {
                             Some(ri) => model.demand_on(u, t, *ri),
                             None => 1.0,
@@ -1895,6 +2462,7 @@ impl AssignmentState {
                 CompiledConstraint::MaxChurn {
                     max_total_moves,
                     max_moves_per_target,
+                    max_moved_resource,
                 } => {
                     if let Some(init_t) = model.initial_assignment[u]
                         && init_t != t
@@ -1907,6 +2475,12 @@ impl AssignmentState {
                         if let Some(max_per_t) = max_moves_per_target
                             && (self.outgoing_moves[init_t] + 1 > *max_per_t
                                 || self.incoming_moves[t] + 1 > *max_per_t)
+                        {
+                            return false;
+                        }
+                        if let Some((ri, _, max_abs)) = max_moved_resource
+                            && self.moved_resource[*ri] + model.demand_on(u, init_t, *ri)
+                                > *max_abs + EPSILON
                         {
                             return false;
                         }
@@ -2199,8 +2773,9 @@ impl AssignmentState {
                     target_mask,
                     resource_idx,
                     limit,
+                    soft,
                 } => {
-                    if unit_mask[u] && target_mask[t] {
+                    if !*soft && unit_mask[u] && target_mask[t] {
                         let inc = match resource_idx {
                             Some(ri) => model.demand_on(u, t, *ri),
                             None => 1.0,
@@ -2372,6 +2947,7 @@ impl AssignmentState {
                 CompiledConstraint::MaxChurn {
                     max_total_moves,
                     max_moves_per_target,
+                    max_moved_resource,
                 } => {
                     if let Some(init_t) = model.initial_assignment[u]
                         && init_t != t
@@ -2397,6 +2973,15 @@ impl AssignmentState {
                                     "max_churn exceeded on '{}': {} > max_moves_per_target {max_per_t}",
                                     model.target_names[t],
                                     self.incoming_moves[t] + 1
+                                ));
+                            }
+                        }
+                        if let Some((ri, r_name, max_abs)) = max_moved_resource {
+                            let new_moved =
+                                self.moved_resource[*ri] + model.demand_on(u, init_t, *ri);
+                            if new_moved > *max_abs + EPSILON {
+                                reasons.push(format!(
+                                    "max_churn exceeded ({r_name}): {new_moved:.2} > max_moved_resource {max_abs:.2}"
                                 ));
                             }
                         }
@@ -2516,7 +3101,10 @@ impl AssignmentState {
                     }
                 }
                 CompiledConstraint::Quota {
-                    quota_idx, limit, ..
+                    quota_idx,
+                    limit,
+                    soft: false,
+                    ..
                 } if self.quota_used[*quota_idx] > *limit + EPSILON => {
                     v += self.quota_used[*quota_idx] - *limit;
                 }

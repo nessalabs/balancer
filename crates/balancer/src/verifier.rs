@@ -59,11 +59,21 @@ pub struct SolveStats {
     pub evaluations: u64,
 }
 
+/// One weighted slice of a splittable unit placed onto a target.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SplitPart {
+    pub target: String,
+    pub fraction: f64,
+}
+
 /// Complete, independently verified result of solving a [`Problem`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Solution {
     pub status: SolveStatus,
     pub assignments: BTreeMap<String, String>,
+    /// Weighted placements for units split across multiple targets (`unit -> [(target, fraction)]`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub split_assignments: BTreeMap<String, Vec<SplitPart>>,
     pub unassigned: Vec<String>,
     pub moves: Vec<Move>,
     pub objective: TieredScore,
@@ -72,9 +82,27 @@ pub struct Solution {
     pub stats: SolveStats,
 }
 
+impl Solution {
+    /// Returns the weighted `(target, fraction)` parts for `unit`, covering both atomic
+    /// placements (`[(target, 1.0)]`) and split placements.
+    pub fn unit_parts(&self, unit: &str) -> Vec<SplitPart> {
+        if let Some(parts) = self.split_assignments.get(unit) {
+            parts.clone()
+        } else if let Some(target) = self.assignments.get(unit) {
+            vec![SplitPart {
+                target: target.clone(),
+                fraction: 1.0,
+            }]
+        } else {
+            Vec::new()
+        }
+    }
+}
+
 fn score_for_assignments(
     model: &CompiledModel,
     assignments: &BTreeMap<String, String>,
+    split_assignments: &BTreeMap<String, Vec<SplitPart>>,
     violations: &mut Vec<ConstraintViolation>,
 ) -> TieredScore {
     let mut state = AssignmentState::new(model);
@@ -89,22 +117,71 @@ fn score_for_assignments(
             }),
         }
     }
+    for (u_name, parts) in split_assignments {
+        let Some(&u_idx) = model.unit_index.get(u_name) else {
+            violations.push(ConstraintViolation {
+                kind: "integrity".to_string(),
+                detail: format!("split assignment references unknown unit '{u_name}'"),
+            });
+            continue;
+        };
+        let mut idx_parts = Vec::with_capacity(parts.len());
+        let mut ok = true;
+        for part in parts {
+            if let Some(&t_idx) = model.target_index.get(&part.target) {
+                idx_parts.push((t_idx, part.fraction));
+            } else {
+                violations.push(ConstraintViolation {
+                    kind: "integrity".to_string(),
+                    detail: format!(
+                        "split assignment for '{u_name}' references unknown target '{}'",
+                        part.target
+                    ),
+                });
+                ok = false;
+            }
+        }
+        if ok && !idx_parts.is_empty() {
+            state.place_split(model, u_idx, idx_parts);
+        }
+    }
     state.evaluate_score(model)
 }
 
-/// Independently verifies an assignment map directly against the original [`Problem`]
+/// Independently verifies an atomic assignment map directly against the original [`Problem`]
 /// (never trusting solver-internal counters or flags), applies hysteresis damping if configured,
 /// and assembles the final [`Solution`].
 pub fn verify_and_build_solution(
     model: &CompiledModel,
+    assignments: BTreeMap<String, String>,
+    proved_optimal: bool,
+    explanation: Explanation,
+    stats: SolveStats,
+) -> Solution {
+    verify_and_build_solution_with_splits(
+        model,
+        assignments,
+        BTreeMap::new(),
+        proved_optimal,
+        explanation,
+        stats,
+    )
+}
+
+/// Independently verifies both atomic `assignments` and weighted `split_assignments` directly
+/// against the original [`Problem`] and assembles the final [`Solution`].
+pub fn verify_and_build_solution_with_splits(
+    model: &CompiledModel,
     mut assignments: BTreeMap<String, String>,
+    mut split_assignments: BTreeMap<String, Vec<SplitPart>>,
     proved_optimal: bool,
     mut explanation: Explanation,
     stats: SolveStats,
 ) -> Solution {
     let problem = &model.problem;
-    let mut violations = verify_independent(problem, &assignments);
-    let mut objective = score_for_assignments(model, &assignments, &mut violations);
+    let mut violations = verify_independent_full(problem, &assignments, &split_assignments);
+    let mut objective =
+        score_for_assignments(model, &assignments, &split_assignments, &mut violations);
 
     // Apply hysteresis deadband (`damping.min_improvement`): if the initial assignment was already
     // complete and feasible, only accept moves if the leading differing tier improves by at least
@@ -117,11 +194,13 @@ pub fn verify_and_build_solution(
             .collect();
         let initial_complete = initial_map.len() == problem.units.len();
         if initial_complete
-            && initial_map != assignments
+            && (initial_map != assignments || !split_assignments.is_empty())
             && verify_independent(problem, &initial_map).is_empty()
         {
             let mut init_viols = Vec::new();
-            let init_score = score_for_assignments(model, &initial_map, &mut init_viols);
+            let empty_splits = BTreeMap::new();
+            let init_score =
+                score_for_assignments(model, &initial_map, &empty_splits, &mut init_viols);
             let keep_initial = match objective.improvement_over(&init_score) {
                 None => true,
                 Some((_, delta)) => delta < model.damping_min_improvement - EPSILON,
@@ -136,6 +215,7 @@ pub fn verify_and_build_solution(
                         .to_string(),
                 };
                 assignments = initial_map;
+                split_assignments.clear();
                 objective = init_score;
                 explanation.damping_note = Some(note);
             }
@@ -144,7 +224,7 @@ pub fn verify_and_build_solution(
 
     let mut unassigned = Vec::new();
     for u_name in problem.units.keys() {
-        if !assignments.contains_key(u_name) {
+        if !assignments.contains_key(u_name) && !split_assignments.contains_key(u_name) {
             unassigned.push(u_name.clone());
         }
     }
@@ -152,24 +232,35 @@ pub fn verify_and_build_solution(
     // Compute moves diff against initial assignments.
     let mut moves = Vec::new();
     for (u_name, u_spec) in &problem.units {
-        if let Some(new_t) = assignments.get(u_name)
-            && u_spec.assigned.as_deref() != Some(new_t.as_str())
-        {
-            moves.push(Move {
-                unit: u_name.clone(),
-                from: u_spec.assigned.clone(),
-                to: new_t.clone(),
-            });
+        if let Some(new_t) = assignments.get(u_name) {
+            if u_spec.assigned.as_deref() != Some(new_t.as_str()) {
+                moves.push(Move {
+                    unit: u_name.clone(),
+                    from: u_spec.assigned.clone(),
+                    to: new_t.clone(),
+                });
+            }
+        } else if let Some(parts) = split_assignments.get(u_name) {
+            for part in parts {
+                if u_spec.assigned.as_deref() != Some(part.target.as_str()) {
+                    moves.push(Move {
+                        unit: u_name.clone(),
+                        from: u_spec.assigned.clone(),
+                        to: part.target.clone(),
+                    });
+                }
+            }
         }
     }
 
+    let placed_count = assignments.len() + split_assignments.len();
     let status = if violations.is_empty() && unassigned.is_empty() {
         if proved_optimal {
             SolveStatus::Optimal
         } else {
             SolveStatus::Feasible
         }
-    } else if assignments.is_empty() && !unassigned.is_empty() {
+    } else if placed_count == 0 && !unassigned.is_empty() {
         SolveStatus::Infeasible
     } else {
         SolveStatus::Partial
@@ -178,6 +269,7 @@ pub fn verify_and_build_solution(
     Solution {
         status,
         assignments,
+        split_assignments,
         unassigned,
         moves,
         objective,
@@ -187,10 +279,20 @@ pub fn verify_and_build_solution(
     }
 }
 
-/// Checks every hard constraint directly from the original [`Problem`] and `assignments`.
+/// Checks every hard constraint directly from the original [`Problem`] and atomic `assignments`.
 pub fn verify_independent(
     problem: &Problem,
     assignments: &BTreeMap<String, String>,
+) -> Vec<ConstraintViolation> {
+    verify_independent_full(problem, assignments, &BTreeMap::new())
+}
+
+/// Checks every hard constraint directly from the original [`Problem`], atomic `assignments`,
+/// and weighted `split_assignments`.
+pub fn verify_independent_full(
+    problem: &Problem,
+    assignments: &BTreeMap<String, String>,
+    split_assignments: &BTreeMap<String, Vec<SplitPart>>,
 ) -> Vec<ConstraintViolation> {
     let mut violations = Vec::new();
     let drained_targets: BTreeSet<&str> = problem
@@ -244,18 +346,158 @@ pub fn verify_independent(
             });
         }
         if let Some(t_name) = assignments.get(u_name)
-            && let Some(t_spec) = problem.targets.get(t_name) {
-                for expr in &u_spec.require {
-                    if !expr.matches(&t_spec.labels) {
+            && let Some(t_spec) = problem.targets.get(t_name)
+        {
+            for expr in &u_spec.require {
+                if !expr.matches(&t_spec.labels) {
+                    violations.push(ConstraintViolation {
+                        kind: "require".to_string(),
+                        detail: format!(
+                            "unit '{u_name}' on target '{t_name}' violates require: {expr}"
+                        ),
+                    });
+                }
+            }
+        }
+        if let Some(parts) = split_assignments.get(u_name) {
+            if assignments.contains_key(u_name) {
+                violations.push(ConstraintViolation {
+                    kind: "split".to_string(),
+                    detail: format!(
+                        "unit '{u_name}' appears in both assignments and split_assignments"
+                    ),
+                });
+            }
+            if !u_spec.splittable && u_spec.split.is_none() {
+                violations.push(ConstraintViolation {
+                    kind: "split".to_string(),
+                    detail: format!("non-splittable unit '{u_name}' was split across targets"),
+                });
+            }
+            let mut sum_f = 0.0_f64;
+            let mut seen_targets = BTreeSet::new();
+            let mut label_val: Option<Option<String>> = None;
+            let sp = u_spec.split.as_ref();
+            if let Some(mp) = sp.and_then(|s| s.max_parts)
+                && parts.len() > mp
+            {
+                violations.push(ConstraintViolation {
+                    kind: "split".to_string(),
+                    detail: format!(
+                        "unit '{u_name}' split into {} parts > max_parts {mp}",
+                        parts.len()
+                    ),
+                });
+            }
+            for part in parts {
+                if !part.fraction.is_finite() || part.fraction <= 0.0 || part.fraction > 1.0 + 1e-6
+                {
+                    violations.push(ConstraintViolation {
+                        kind: "split".to_string(),
+                        detail: format!(
+                            "unit '{u_name}' has invalid split fraction {}",
+                            part.fraction
+                        ),
+                    });
+                }
+                sum_f += part.fraction;
+                if !seen_targets.insert(part.target.as_str()) {
+                    violations.push(ConstraintViolation {
+                        kind: "split".to_string(),
+                        detail: format!(
+                            "unit '{u_name}' has duplicate target '{}' in split_assignments",
+                            part.target
+                        ),
+                    });
+                }
+                if let Some(mf) = sp.and_then(|s| s.min_fraction)
+                    && part.fraction + 1e-6 < mf
+                {
+                    violations.push(ConstraintViolation {
+                        kind: "split".to_string(),
+                        detail: format!(
+                            "unit '{u_name}' part on '{}' has fraction {:.4} < min_fraction {mf:.4}",
+                            part.target, part.fraction
+                        ),
+                    });
+                }
+                if let Some(min_amts) = sp.and_then(|s| s.min_amount.as_ref()) {
+                    for (r_name, &min_a) in min_amts {
+                        let dem = u_spec
+                            .target_demand
+                            .get(&part.target)
+                            .and_then(|m| m.get(r_name))
+                            .or_else(|| u_spec.demand.get(r_name))
+                            .copied()
+                            .unwrap_or(0.0);
+                        if dem * part.fraction + 1e-6 < min_a {
+                            violations.push(ConstraintViolation {
+                                kind: "split".to_string(),
+                                detail: format!(
+                                    "unit '{u_name}' part on '{}' has {r_name} {:.4} < min_amount {min_a:.4}",
+                                    part.target,
+                                    dem * part.fraction
+                                ),
+                            });
+                        }
+                    }
+                }
+                if let Some(t_spec) = problem.targets.get(&part.target) {
+                    if drained_targets.contains(part.target.as_str()) {
                         violations.push(ConstraintViolation {
-                            kind: "require".to_string(),
+                            kind: "drain".to_string(),
                             detail: format!(
-                                "unit '{u_name}' on target '{t_name}' violates require: {expr}"
+                                "split unit '{u_name}' placed on drained target '{}'",
+                                part.target
                             ),
                         });
                     }
+                    for expr in &u_spec.require {
+                        if !expr.matches(&t_spec.labels) {
+                            violations.push(ConstraintViolation {
+                                kind: "require".to_string(),
+                                detail: format!(
+                                    "split unit '{u_name}' on target '{}' violates require: {expr}",
+                                    part.target
+                                ),
+                            });
+                        }
+                    }
+                    if let Some(lk) = sp.and_then(|s| s.same_label.as_deref()) {
+                        let cur_v = t_spec.labels.get(lk).map(ToString::to_string);
+                        if cur_v.is_none() {
+                            violations.push(ConstraintViolation {
+                                kind: "split".to_string(),
+                                detail: format!(
+                                    "split unit '{u_name}' target '{}' missing required same_label '{lk}'",
+                                    part.target
+                                ),
+                            });
+                        } else if let Some(ref expected) = label_val {
+                            if expected != &cur_v {
+                                violations.push(ConstraintViolation {
+                                    kind: "split".to_string(),
+                                    detail: format!(
+                                        "split unit '{u_name}' violates same_label '{lk}': {:?} != {:?}",
+                                        cur_v, expected
+                                    ),
+                                });
+                            }
+                        } else {
+                            label_val = Some(cur_v);
+                        }
+                    }
                 }
             }
+            if (sum_f - 1.0).abs() > 1e-5 {
+                violations.push(ConstraintViolation {
+                    kind: "split".to_string(),
+                    detail: format!(
+                        "split unit '{u_name}' fractions sum to {sum_f:.6}, expected 1.0"
+                    ),
+                });
+            }
+        }
     }
 
     // 2. Problem-level constraints.
@@ -295,6 +537,25 @@ pub fn verify_independent(
                                 .copied()
                                 .unwrap_or(0.0);
                             *scope_used.entry(s_val.clone()).or_insert(0.0) += dem;
+                        }
+                    }
+                    for (u_name, parts) in split_assignments {
+                        if let Some(u_spec) = problem.units.get(u_name) {
+                            for part in parts {
+                                if let Some(t_spec) = problem.targets.get(&part.target)
+                                    && let Some(s_val) = t_spec.scopes.get(s_key)
+                                {
+                                    let dem = u_spec
+                                        .target_demand
+                                        .get(&part.target)
+                                        .and_then(|m| m.get(resource))
+                                        .or_else(|| u_spec.demand.get(resource))
+                                        .copied()
+                                        .unwrap_or(0.0)
+                                        * part.fraction;
+                                    *scope_used.entry(s_val.clone()).or_insert(0.0) += dem;
+                                }
+                            }
                         }
                     }
                     for (s_val, used) in scope_used {
@@ -353,6 +614,20 @@ pub fn verify_independent(
                             *target_used.entry(t_name.as_str()).or_insert(0.0) += dem;
                             if *transient && u_spec.assigned.as_deref() != Some(t_name.as_str()) {
                                 *target_transient.entry(t_name.as_str()).or_insert(0.0) += dem;
+                            }
+                        }
+                    }
+                    for (u_name, parts) in split_assignments {
+                        if let Some(u_spec) = problem.units.get(u_name) {
+                            for part in parts {
+                                let dem = unit_demand_on(u_spec, &part.target) * part.fraction;
+                                *target_used.entry(part.target.as_str()).or_insert(0.0) += dem;
+                                if *transient
+                                    && u_spec.assigned.as_deref() != Some(part.target.as_str())
+                                {
+                                    *target_transient.entry(part.target.as_str()).or_insert(0.0) +=
+                                        dem;
+                                }
                             }
                         }
                     }
@@ -662,18 +937,56 @@ pub fn verify_independent(
             ConstraintSpec::MaxChurn {
                 max_total_moves,
                 max_moves_per_target,
+                max_moved_resource,
             } => {
                 let mut total_moves = 0usize;
                 let mut outgoing: BTreeMap<&str, usize> = BTreeMap::new();
                 let mut incoming: BTreeMap<&str, usize> = BTreeMap::new();
+                let mut moved_res = 0.0_f64;
                 for (u_name, u_spec) in &problem.units {
-                    if let (Some(init_t), Some(cur_t)) =
-                        (u_spec.assigned.as_deref(), assignments.get(u_name).map(String::as_str))
-                        && init_t != cur_t
-                    {
-                        total_moves += 1;
-                        *outgoing.entry(init_t).or_insert(0) += 1;
-                        *incoming.entry(cur_t).or_insert(0) += 1;
+                    if let Some(init_t) = u_spec.assigned.as_deref() {
+                        if let Some(cur_t) = assignments.get(u_name).map(String::as_str) {
+                            if init_t != cur_t {
+                                total_moves += 1;
+                                *outgoing.entry(init_t).or_insert(0) += 1;
+                                *incoming.entry(cur_t).or_insert(0) += 1;
+                                if let Some(lim) = max_moved_resource {
+                                    let d = u_spec
+                                        .target_demand
+                                        .get(init_t)
+                                        .and_then(|m| m.get(&lim.resource))
+                                        .or_else(|| u_spec.demand.get(&lim.resource))
+                                        .copied()
+                                        .unwrap_or(0.0);
+                                    moved_res += d;
+                                }
+                            }
+                        } else if let Some(parts) = split_assignments.get(u_name) {
+                            let moved_frac: f64 = parts
+                                .iter()
+                                .filter(|p| p.target.as_str() != init_t)
+                                .map(|p| p.fraction)
+                                .sum();
+                            if moved_frac > EPSILON {
+                                total_moves += 1;
+                                *outgoing.entry(init_t).or_insert(0) += 1;
+                                for p in parts {
+                                    if p.target.as_str() != init_t && p.fraction > EPSILON {
+                                        *incoming.entry(p.target.as_str()).or_insert(0) += 1;
+                                    }
+                                }
+                                if let Some(lim) = max_moved_resource {
+                                    let d = u_spec
+                                        .target_demand
+                                        .get(init_t)
+                                        .and_then(|m| m.get(&lim.resource))
+                                        .or_else(|| u_spec.demand.get(&lim.resource))
+                                        .copied()
+                                        .unwrap_or(0.0);
+                                    moved_res += d * moved_frac;
+                                }
+                            }
+                        }
                     }
                 }
                 if let Some(max_total) = max_total_moves
@@ -706,6 +1019,17 @@ pub fn verify_independent(
                         }
                     }
                 }
+                if let Some(lim) = max_moved_resource
+                    && moved_res > lim.max_absolute + EPSILON
+                {
+                    violations.push(ConstraintViolation {
+                        kind: "max_churn".to_string(),
+                        detail: format!(
+                            "moved {} {:.2} > max_moved_resource {:.2}",
+                            lim.resource, moved_res, lim.max_absolute
+                        ),
+                    });
+                }
             }
             ConstraintSpec::Quota {
                 where_unit,
@@ -713,7 +1037,11 @@ pub fn verify_independent(
                 resource,
                 max_absolute,
                 max_share,
+                soft,
             } => {
+                if *soft {
+                    continue;
+                }
                 let mut used = 0.0;
                 for (u_name, t_name) in assignments {
                     if let (Some(u_spec), Some(t_spec)) =
@@ -732,6 +1060,30 @@ pub fn verify_independent(
                                 .copied()
                                 .unwrap_or(0.0)
                         };
+                    }
+                }
+                for (u_name, parts) in split_assignments {
+                    if let Some(u_spec) = problem.units.get(u_name)
+                        && where_unit.iter().all(|e| e.matches(u_name, u_spec))
+                    {
+                        for part in parts {
+                            if let Some(t_spec) = problem.targets.get(&part.target)
+                                && where_target.iter().all(|e| e.matches(&t_spec.labels))
+                            {
+                                used += if resource == "units" {
+                                    part.fraction
+                                } else {
+                                    u_spec
+                                        .target_demand
+                                        .get(&part.target)
+                                        .and_then(|m| m.get(resource))
+                                        .or_else(|| u_spec.demand.get(resource))
+                                        .copied()
+                                        .unwrap_or(0.0)
+                                        * part.fraction
+                                };
+                            }
+                        }
                     }
                 }
                 let mut limit = f64::INFINITY;
