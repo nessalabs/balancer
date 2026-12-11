@@ -877,9 +877,17 @@ pub fn verify_independent_full(
                 where_unit,
                 scope,
                 on_target_label,
+                within_scope,
+                within_target_label,
             } => {
                 let rule_label = group.as_deref().unwrap_or("where_unit");
-                let mut bucket_locations: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+                let partitioned = within_target_label.is_some() || within_scope.is_some();
+                let within_name = within_target_label
+                    .as_deref()
+                    .or(within_scope.as_deref())
+                    .unwrap_or("");
+                let mut bucket_locations: BTreeMap<(String, String), BTreeSet<String>> =
+                    BTreeMap::new();
                 for &(u_name, t_name) in &occupancies {
                     let Some(u_spec) = problem.units.get(u_name) else {
                         continue;
@@ -892,6 +900,30 @@ pub fn verify_independent_full(
                         None => Some("*".to_string()),
                     }) else {
                         continue;
+                    };
+
+                    let within_val = if let Some(w_lbl) = within_target_label {
+                        let Some(v) = problem
+                            .targets
+                            .get(t_name)
+                            .and_then(|t| t.labels.get(w_lbl))
+                            .map(ToString::to_string)
+                        else {
+                            continue;
+                        };
+                        v
+                    } else if let Some(w_scope) = within_scope {
+                        let Some(v) = problem
+                            .targets
+                            .get(t_name)
+                            .and_then(|t| t.scopes.get(w_scope))
+                            .cloned()
+                        else {
+                            continue;
+                        };
+                        v
+                    } else {
+                        String::new()
                     };
 
                     let loc = if let Some(lbl) = on_target_label {
@@ -933,17 +965,29 @@ pub fn verify_independent_full(
                     } else {
                         t_name.to_string()
                     };
-                    bucket_locations.entry(bucket).or_default().insert(loc);
+                    bucket_locations
+                        .entry((bucket, within_val))
+                        .or_default()
+                        .insert(loc);
                 }
-                for (bucket, locs) in bucket_locations {
+                for ((bucket, within_val), locs) in bucket_locations {
                     if locs.len() > 1 {
-                        violations.push(ConstraintViolation {
-                            kind: "colocate".to_string(),
-                            detail: format!(
+                        let detail = if partitioned {
+                            format!(
+                                "{rule_label}={bucket} within {within_name}={within_val} spread across {} locations: {:?}",
+                                locs.len(),
+                                locs
+                            )
+                        } else {
+                            format!(
                                 "{rule_label}={bucket} spread across {} locations: {:?}",
                                 locs.len(),
                                 locs
-                            ),
+                            )
+                        };
+                        violations.push(ConstraintViolation {
+                            kind: "colocate".to_string(),
+                            detail,
                         });
                     }
                 }

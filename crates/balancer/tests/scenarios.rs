@@ -137,6 +137,8 @@ fn spread_and_colocate_constraints_are_enforced_and_verified() {
             where_unit: Vec::new(),
             scope: None,
             on_target_label: None,
+            within_scope: None,
+            within_target_label: None,
         })
         .capacity_limit("cpu", 1.0)
         .goal(balancer::GoalSpec::balance("cpu", BalanceFormula::Squares).priority(0))
@@ -1959,6 +1961,8 @@ fn split_path_enforces_spread_colocate_depend_and_verifier_catches_illegal_split
             where_unit: vec![],
             scope: Some("rack".to_string()),
             on_target_label: None,
+            within_scope: None,
+            within_target_label: None,
         })
         .build();
 
@@ -2330,6 +2334,356 @@ fn max_distinct_groups_per_target_and_per_scope_atomic_and_split() {
         .build();
     assert!(CompiledModel::compile(bad_zero).is_err());
 }
+
+#[test]
+fn colocate_within_partition_enforces_label_agreement_atomic_split_and_verifier() {
+    use balancer::verifier::{verify_independent_full, SplitPart};
+    use balancer::{CompiledModel, ConstraintSpec, GoalSpec, LocalSearchEngine, SolveMode};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    // 1. Dynamic A-partition (`pop`) with agreement on B (`cluster`):
+    //    pop=us has t0(c1), t1(c2), t2(c1); pop=eu has t3(c2), t4(c1).
+    //    u_us1 is pinned on t0(pop=us, cluster=c1), u_eu1 is pinned on t3(pop=eu, cluster=c2).
+    //    Both belong to group svc=G!
+    //    - Atomic u_us2 prefers t1(pop=us, cluster=c2), but MUST NOT land on t1 (conflicts with
+    //      u_us1 in pop=us); it must land on t0/t2(c1 in us) or t3(c2 in eu).
+    //    - Splittable u_split (demand 80) prefers t0(c1, us, cap 50), t1(c2, us, cap 50),
+    //      t2(c1, us, cap 50), t3(c2, eu, cap 50): prefix [t0, t1] conflicts in pop=us, so it
+    //      must pick a non-prefix compatible subset (e.g. {t0, t2} or {t0, t3})!
+    let problem = Problem::builder()
+        .mode(SolveMode::PlacePending)
+        .target("t0")
+        .capacity([("gbps", 60.0)])
+        .label("pop", "us")
+        .label("cluster", "c1")
+        .done()
+        .target("t1")
+        .capacity([("gbps", 60.0)])
+        .label("pop", "us")
+        .label("cluster", "c2")
+        .done()
+        .target("t2")
+        .capacity([("gbps", 60.0)])
+        .label("pop", "us")
+        .label("cluster", "c1")
+        .done()
+        .target("t3")
+        .capacity([("gbps", 60.0)])
+        .label("pop", "eu")
+        .label("cluster", "c2")
+        .done()
+        .target("t4")
+        .capacity([("gbps", 60.0)])
+        .label("pop", "eu")
+        .label("cluster", "c1")
+        .done()
+        .unit("u_us1")
+        .demand([("gbps", 10.0)])
+        .group("svc", "G")
+        .assigned("t0")
+        .pinned(true)
+        .done()
+        .unit("u_eu1")
+        .demand([("gbps", 10.0)])
+        .group("svc", "G")
+        .assigned("t3")
+        .pinned(true)
+        .done()
+        .unit("u_us2")
+        .demand([("gbps", 10.0)])
+        .group("svc", "G")
+        .prefer_target("t1", 100.0)
+        .prefer_target("t4", 90.0)
+        .prefer_target("t2", 10.0)
+        .done()
+        .unit("u_split")
+        .demand([("gbps", 80.0)])
+        .group("svc", "G")
+        .splittable(true)
+        .prefer_target("t0", 100.0)
+        .prefer_target("t1", 95.0)
+        .prefer_target("t4", 90.0)
+        .prefer_target("t2", 10.0)
+        .done()
+        .capacity_limit("gbps", 1.0)
+        .colocate_within_target_label("svc", "pop", "cluster")
+        .goal(GoalSpec::affinity().priority(0))
+        .build();
+
+    let compiled = CompiledModel::compile(problem.clone()).unwrap();
+    assert_eq!(compiled.colocate_table_sizes, vec![2]); // 1 group * 2 pops
+
+    for engine in [
+        Box::new(GreedyEngine) as Box<dyn Solver>,
+        Box::new(LocalSearchEngine),
+    ] {
+        let sol = engine.solve(&problem, Budget::millis(1000)).unwrap();
+        assert_eq!(sol.status, SolveStatus::Feasible);
+        assert!(sol.violations.is_empty(), "violations: {:?}", sol.violations);
+        assert_eq!(sol.assignments.get("u_us2").map(String::as_str), Some("t2"));
+        let parts = sol
+            .split_assignments
+            .get("u_split")
+            .expect("u_split should be split");
+        assert!(
+            parts.iter().all(|p| p.target != "t1" && p.target != "t4"),
+            "split part broke partitioned label agreement: {parts:?}"
+        );
+
+        // Brute-force check: within each (svc, pop), at most 1 distinct cluster.
+        let mut by_pop: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for t in sol.assignments.values() {
+            let pop = problem.targets[t].labels["pop"].to_string();
+            let cl = problem.targets[t].labels["cluster"].to_string();
+            by_pop.entry(pop).or_default().insert(cl);
+        }
+        for parts in sol.split_assignments.values() {
+            for p in parts {
+                let pop = problem.targets[&p.target].labels["pop"].to_string();
+                let cl = problem.targets[&p.target].labels["cluster"].to_string();
+                by_pop.entry(pop).or_default().insert(cl);
+            }
+        }
+        assert_eq!(by_pop.len(), 2);
+        for (pop, clusters) in &by_pop {
+            assert_eq!(
+                clusters.len(),
+                1,
+                "pop {pop} had multiple clusters: {clusters:?}"
+            );
+        }
+    }
+
+    // Independent verifier must catch a hand-crafted split that puts a part on t1(c2, us).
+    let mut bad_assign = BTreeMap::new();
+    bad_assign.insert("u_us1".to_string(), "t0".to_string());
+    bad_assign.insert("u_eu1".to_string(), "t3".to_string());
+    let mut bad_splits = BTreeMap::new();
+    bad_splits.insert(
+        "u_split".to_string(),
+        vec![
+            SplitPart {
+                target: "t0".to_string(),
+                fraction: 0.5,
+            },
+            SplitPart {
+                target: "t1".to_string(),
+                fraction: 0.5,
+            },
+        ],
+    );
+    let viols = verify_independent_full(&problem, &bad_assign, &bad_splits);
+    assert!(
+        viols.iter().any(|v| v.kind == "colocate"),
+        "verifier missed partitioned Colocate split violation: {viols:?}"
+    );
+
+    // 2. Target-level Colocate within partition `pop`:
+    //    All parts in the same `pop` must share the SAME target, so a splittable unit CAN split
+    //    across different `pop`s (t0 in us + t2 in eu), but CANNOT split across t0 + t1 (both us).
+    let target_within_prob = Problem::builder()
+        .mode(SolveMode::PlacePending)
+        .target("t0")
+        .capacity([("gbps", 60.0)])
+        .label("pop", "us")
+        .done()
+        .target("t1")
+        .capacity([("gbps", 60.0)])
+        .label("pop", "us")
+        .done()
+        .target("t2")
+        .capacity([("gbps", 60.0)])
+        .label("pop", "eu")
+        .done()
+        .unit("u_big")
+        .demand([("gbps", 90.0)])
+        .group("svc", "G")
+        .splittable(true)
+        .prefer_target("t0", 100.0)
+        .prefer_target("t1", 90.0)
+        .prefer_target("t2", 10.0)
+        .done()
+        .capacity_limit("gbps", 1.0)
+        .constraint(ConstraintSpec::Colocate {
+            group: Some("svc".to_string()),
+            where_unit: vec![],
+            scope: None,
+            on_target_label: None,
+            within_scope: None,
+            within_target_label: Some("pop".to_string()),
+        })
+        .goal(GoalSpec::affinity().priority(0))
+        .build();
+
+    let sol = GreedyEngine
+        .solve(&target_within_prob, Budget::millis(1000))
+        .unwrap();
+    assert_eq!(sol.status, SolveStatus::Feasible);
+    assert!(sol.violations.is_empty(), "violations: {:?}", sol.violations);
+    let parts = sol.split_assignments.get("u_big").unwrap();
+    assert_eq!(parts.len(), 2);
+    assert!(parts.iter().any(|p| p.target == "t0"));
+    assert!(parts.iter().any(|p| p.target == "t2"));
+}
+
+#[test]
+fn colocate_within_partition_o1_slot_scale_eval() {
+    use balancer::{CompiledModel, GoalSpec, SolveMode};
+
+    // 2,000 units across 100 targets, 20 groups x 10 A-partitions x 5 B-values.
+    let mut b = Problem::builder().mode(SolveMode::PlacePending);
+    for t in 0..100 {
+        b = b
+            .target(format!("t{t:03}"))
+            .capacity([("gbps", 500.0)])
+            .label("pop", format!("p{:02}", t % 10))
+            .label("cluster", format!("c{}", (t / 10) % 5))
+            .done();
+    }
+    for u in 0..2_000 {
+        b = b
+            .unit(format!("u{u:04}"))
+            .demand([("gbps", 10.0)])
+            .group("tenant", format!("g{:02}", u % 20))
+            .done();
+    }
+    let problem = b
+        .capacity_limit("gbps", 1.0)
+        .colocate_within_target_label("tenant", "pop", "cluster")
+        .goal(GoalSpec::balance("gbps", BalanceFormula::Squares).priority(0))
+        .build();
+
+    let compiled = CompiledModel::compile(problem.clone()).unwrap();
+    assert_eq!(compiled.colocate_table_sizes, vec![20 * 10]);
+
+    let sol = GreedyEngine.solve(&problem, Budget::millis(2000)).unwrap();
+    assert_eq!(sol.status, SolveStatus::Feasible);
+    assert!(sol.violations.is_empty(), "violations: {:?}", sol.violations);
+    assert_eq!(sol.assignments.len(), 2_000);
+}
+
+#[test]
+fn colocate_within_partition_adversarial_edge_cases() {
+    use balancer::{CompiledModel, ConstraintSpec, GoalSpec, LocalSearchEngine, SolveMode};
+
+    // 1. Adversarial wrap-around split counterexample:
+    //    4 targets each with cap 40 (mf = 0.4 for demand 100):
+    //    t0(pop=a1, cluster=c1), t1(pop=a2, cluster=c2), t2(pop=a2, cluster=c3), t3(pop=a2, cluster=c3).
+    //    Prefix from t0 locks in t1(a2, c2) -> cap 0.8 < 1.0.
+    //    Only the wrap-around subset {t0, t2, t3} has cap 1.2 >= 1.0 and satisfies partitioned Colocate!
+    let wrap_prob = Problem::builder()
+        .mode(SolveMode::PlacePending)
+        .target("t0")
+        .capacity([("gbps", 40.0)])
+        .label("pop", "a1")
+        .label("cluster", "c1")
+        .done()
+        .target("t1")
+        .capacity([("gbps", 40.0)])
+        .label("pop", "a2")
+        .label("cluster", "c2")
+        .done()
+        .target("t2")
+        .capacity([("gbps", 40.0)])
+        .label("pop", "a2")
+        .label("cluster", "c3")
+        .done()
+        .target("t3")
+        .capacity([("gbps", 40.0)])
+        .label("pop", "a2")
+        .label("cluster", "c3")
+        .done()
+        .unit("u_big")
+        .demand([("gbps", 100.0)])
+        .group("svc", "G")
+        .splittable(true)
+        .prefer_target("t0", 100.0)
+        .prefer_target("t1", 90.0)
+        .prefer_target("t2", 80.0)
+        .prefer_target("t3", 70.0)
+        .done()
+        .capacity_limit("gbps", 1.0)
+        .colocate_within_target_label("svc", "pop", "cluster")
+        .goal(GoalSpec::affinity().priority(0))
+        .build();
+
+    let sol = GreedyEngine.solve(&wrap_prob, Budget::millis(1000)).unwrap();
+    assert_eq!(sol.status, SolveStatus::Feasible);
+    assert!(sol.violations.is_empty(), "violations: {:?}", sol.violations);
+    let parts = sol.split_assignments.get("u_big").unwrap();
+    assert_eq!(parts.len(), 3);
+    assert!(parts.iter().all(|p| p.target != "t1"));
+
+    // 2. LocalSearch Phase A smooth minority-unit repair from Multi([(c1, 2), (c2, 2)]):
+    let repair_prob = Problem::builder()
+        .mode(SolveMode::Rebalance)
+        .target("t0")
+        .capacity([("gbps", 100.0)])
+        .label("pop", "us")
+        .label("cluster", "c1")
+        .done()
+        .target("t1")
+        .capacity([("gbps", 100.0)])
+        .label("pop", "us")
+        .label("cluster", "c2")
+        .done()
+        .unit("u1")
+        .demand([("gbps", 10.0)])
+        .group("svc", "G")
+        .assigned("t0")
+        .done()
+        .unit("u2")
+        .demand([("gbps", 10.0)])
+        .group("svc", "G")
+        .assigned("t0")
+        .done()
+        .unit("u3")
+        .demand([("gbps", 10.0)])
+        .group("svc", "G")
+        .assigned("t1")
+        .done()
+        .unit("u4")
+        .demand([("gbps", 10.0)])
+        .group("svc", "G")
+        .assigned("t1")
+        .done()
+        .capacity_limit("gbps", 1.0)
+        .colocate_within_target_label("svc", "pop", "cluster")
+        .goal(GoalSpec::minimize_movement().priority(0))
+        .build();
+
+    let sol = LocalSearchEngine
+        .solve(&repair_prob, Budget::millis(1000))
+        .unwrap();
+    assert_eq!(sol.status, SolveStatus::Feasible);
+    assert!(sol.violations.is_empty(), "violations: {:?}", sol.violations);
+    let unique_targets: std::collections::BTreeSet<&str> =
+        sol.assignments.values().map(String::as_str).collect();
+    assert_eq!(unique_targets.len(), 1);
+
+    // 3. Compile-time rejection when both within_scope and within_target_label are set:
+    let bad_both = Problem::builder()
+        .mode(SolveMode::PlacePending)
+        .target("t0")
+        .capacity([("gbps", 100.0)])
+        .done()
+        .unit("u0")
+        .demand([("gbps", 10.0)])
+        .group("svc", "G")
+        .done()
+        .constraint(ConstraintSpec::Colocate {
+            group: Some("svc".to_string()),
+            where_unit: vec![],
+            scope: None,
+            on_target_label: Some("cluster".to_string()),
+            within_scope: Some("rack".to_string()),
+            within_target_label: Some("pop".to_string()),
+        })
+        .build();
+    assert!(CompiledModel::compile(bad_both).is_err());
+}
+
+
 
 
 

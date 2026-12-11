@@ -565,8 +565,15 @@ pub enum ConstraintSpec {
         #[serde(default)]
         min_scopes: Option<usize>,
     },
-    /// Requires matching units (all together if `group` is omitted, or per `group` value) to land
-    /// on the same target, scope item, or target label value (e.g. `on_target_label: machine_type`).
+    /// Requires matching units (all together if `group` is omitted, or per `group` value) to agree
+    /// on the same target, scope item (`scope`), or target label value (`on_target_label`, e.g.
+    /// `machine_type`).
+    ///
+    /// When `within_scope` or `within_target_label` is specified, agreement is enforced
+    /// independently within each target partition `A`: for each `(group, A)` pair, all placements
+    /// on targets with partition value `A` must agree on `B` (target / `scope` / `on_target_label`),
+    /// while placements in different `A` partitions may use different `B` values. Global `Colocate`
+    /// is the special case where `within_scope` and `within_target_label` are `None`.
     Colocate {
         #[serde(default)]
         group: Option<String>,
@@ -576,6 +583,10 @@ pub enum ConstraintSpec {
         scope: Option<String>,
         #[serde(default)]
         on_target_label: Option<String>,
+        #[serde(default)]
+        within_scope: Option<String>,
+        #[serde(default)]
+        within_target_label: Option<String>,
     },
     /// Scope-level dependency between unit groups: for every `(dependent, dependency)` pair, each
     /// unit in `group == dependent` must be placed in a `scope` that hosts at least one unit in

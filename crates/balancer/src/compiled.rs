@@ -171,13 +171,20 @@ pub enum CompiledConstraint {
         min_scopes: Option<usize>,
     },
     Colocate {
+        colocate_idx: Option<usize>,
         label: String,
         unit_bucket: Vec<Option<String>>,
         unit_bucket_id: Vec<Option<usize>>,
         bucket_units: Vec<Vec<usize>>,
         location_key: Option<String>,
         target_location: Vec<Option<String>>,
-        target_location_id: Vec<Option<usize>>,
+        /// Unified agreed-on location ID (`Some(t)` for target-level Colocate, or dense `B` ID).
+        target_agreed_id: Vec<Option<usize>>,
+        within_key: Option<String>,
+        target_within: Vec<Option<String>>,
+        /// Partition ID (`Some(0)` for global Colocate, or dense `A` ID; `None` if target lacks `A`).
+        target_within_id: Vec<Option<usize>>,
+        num_within: usize,
     },
     Depend {
         depend_idx: usize,
@@ -359,6 +366,8 @@ pub struct CompiledModel {
     pub depend_table_sizes: Vec<usize>,
     /// `(num_locs, num_groups)` for each compiled `MaxDistinctGroups` constraint.
     pub distinct_group_table_sizes: Vec<(usize, usize)>,
+    /// Table lengths `num_buckets * num_within` for each `Colocate` using O(1) `ColocateSlot`s.
+    pub colocate_table_sizes: Vec<usize>,
     pub has_non_separable_goals: bool,
     pub has_pack_goal: bool,
     pub has_fixed_cost_goal: bool,
@@ -828,6 +837,7 @@ impl CompiledModel {
         let mut quota_target_mask_cache: HashMap<String, Vec<bool>> = HashMap::new();
         let mut depend_table_sizes: Vec<usize> = Vec::new();
         let mut distinct_group_table_sizes: Vec<(usize, usize)> = Vec::new();
+        let mut colocate_table_sizes: Vec<usize> = Vec::new();
         for c in &problem.constraints {
             match c {
                 ConstraintSpec::Capacity {
@@ -998,11 +1008,20 @@ impl CompiledModel {
                     where_unit,
                     scope,
                     on_target_label,
+                    within_scope,
+                    within_target_label,
                 } => {
                     if group.is_none() && where_unit.is_empty() {
                         return Err(CompileError::InvalidConstraint {
                             kind: "colocate",
                             detail: "specify `group` and/or `where_unit`".to_string(),
+                        });
+                    }
+                    if within_scope.is_some() && within_target_label.is_some() {
+                        return Err(CompileError::InvalidConstraint {
+                            kind: "colocate",
+                            detail: "specify at most one of `within_scope` or `within_target_label`"
+                                .to_string(),
                         });
                     }
                     let unit_bucket = build_unit_buckets(group, where_unit);
@@ -1022,24 +1041,64 @@ impl CompiledModel {
                     }
                     let (location_key, target_location) =
                         build_target_locations(scope, on_target_label);
-                    let mut loc_map: HashMap<String, usize> = HashMap::new();
-                    let mut target_location_id: Vec<Option<usize>> = vec![None; num_targets];
-                    for (t_idx, l_opt) in target_location.iter().enumerate() {
-                        if let Some(l_name) = l_opt {
-                            let next_id = loc_map.len();
-                            let lid = *loc_map.entry(l_name.clone()).or_insert(next_id);
-                            target_location_id[t_idx] = Some(lid);
+                    let target_agreed_id: Vec<Option<usize>> = if location_key.is_some() {
+                        let mut loc_map: HashMap<String, usize> = HashMap::new();
+                        let mut ids: Vec<Option<usize>> = vec![None; num_targets];
+                        for (t_idx, l_opt) in target_location.iter().enumerate() {
+                            if let Some(l_name) = l_opt {
+                                let next_id = loc_map.len();
+                                let lid = *loc_map.entry(l_name.clone()).or_insert(next_id);
+                                ids[t_idx] = Some(lid);
+                            }
                         }
-                    }
+                        ids
+                    } else {
+                        (0..num_targets).map(Some).collect()
+                    };
+
+                    let (within_key, target_within) =
+                        build_target_locations(within_scope, within_target_label);
+                    let (target_within_id, num_within): (Vec<Option<usize>>, usize) =
+                        if within_key.is_some() {
+                            let mut w_map: HashMap<String, usize> = HashMap::new();
+                            let mut ids: Vec<Option<usize>> = vec![None; num_targets];
+                            for (t_idx, w_opt) in target_within.iter().enumerate() {
+                                if let Some(w_name) = w_opt {
+                                    let next_id = w_map.len();
+                                    let wid = *w_map.entry(w_name.clone()).or_insert(next_id);
+                                    ids[t_idx] = Some(wid);
+                                }
+                            }
+                            let n_w = w_map.len();
+                            (ids, n_w)
+                        } else {
+                            (vec![Some(0); num_targets], 1)
+                        };
+
+                    const MAX_COLOCATE_SLOTS: usize = 250_000;
+                    let table_len = bucket_units.len().saturating_mul(num_within);
+                    let colocate_idx = if table_len > 0 && table_len <= MAX_COLOCATE_SLOTS {
+                        let idx = colocate_table_sizes.len();
+                        colocate_table_sizes.push(table_len);
+                        Some(idx)
+                    } else {
+                        None
+                    };
+
                     let label = group.clone().unwrap_or_else(|| "where_unit".to_string());
                     constraints.push(CompiledConstraint::Colocate {
+                        colocate_idx,
                         label,
                         unit_bucket,
                         unit_bucket_id,
                         bucket_units,
                         location_key,
                         target_location,
-                        target_location_id,
+                        target_agreed_id,
+                        within_key,
+                        target_within,
+                        target_within_id,
+                        num_within,
                     });
                 }
                 ConstraintSpec::Depend {
@@ -1688,6 +1747,7 @@ impl CompiledModel {
             churn_constraints,
             depend_table_sizes,
             distinct_group_table_sizes,
+            colocate_table_sizes,
             has_non_separable_goals,
             has_pack_goal,
             has_fixed_cost_goal,
@@ -1938,6 +1998,113 @@ impl CompiledModel {
     }
 }
 
+/// Compact O(1) incremental slot tracking active agreed-on `B` locations for a single
+/// `(bucket, within_partition)` pair of a `Colocate` constraint.
+/// Zero heap allocations in every feasible state (`Empty` or `Single`).
+#[derive(Clone, Debug, Default)]
+pub enum ColocateSlot {
+    #[default]
+    Empty,
+    Single {
+        loc: u32,
+        count: u32,
+    },
+    /// Only allocated when an infeasible initial state places >= 2 distinct `B` values in one slot.
+    Multi(Box<Vec<(u32, u32)>>),
+}
+
+impl ColocateSlot {
+    #[inline]
+    pub fn allows(&self, cand_loc: usize) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::Single { loc, .. } => (*loc as usize) == cand_loc,
+            Self::Multi(_) => false,
+        }
+    }
+
+    #[inline]
+    pub fn add(&mut self, loc: usize) {
+        let loc_u32 = loc as u32;
+        match self {
+            Self::Empty => {
+                *self = Self::Single {
+                    loc: loc_u32,
+                    count: 1,
+                };
+            }
+            Self::Single { loc: l, count } if *l == loc_u32 => {
+                *count += 1;
+            }
+            Self::Single { loc: l, count } => {
+                let prev = (*l, *count);
+                *self = Self::Multi(Box::new(vec![prev, (loc_u32, 1)]));
+            }
+            Self::Multi(v) => {
+                if let Some(entry) = v.iter_mut().find(|e| e.0 == loc_u32) {
+                    entry.1 += 1;
+                } else {
+                    v.push((loc_u32, 1));
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn remove(&mut self, loc: usize) {
+        let loc_u32 = loc as u32;
+        match self {
+            Self::Empty => {}
+            Self::Single { loc: l, count } if *l == loc_u32 => {
+                if *count <= 1 {
+                    *self = Self::Empty;
+                } else {
+                    *count -= 1;
+                }
+            }
+            Self::Single { .. } => {}
+            Self::Multi(v) => {
+                if let Some(pos) = v.iter().position(|e| e.0 == loc_u32) {
+                    if v[pos].1 <= 1 {
+                        v.swap_remove(pos);
+                    } else {
+                        v[pos].1 -= 1;
+                    }
+                }
+                if v.is_empty() {
+                    *self = Self::Empty;
+                } else if v.len() == 1 {
+                    let (only_loc, only_cnt) = v[0];
+                    *self = Self::Single {
+                        loc: only_loc,
+                        count: only_cnt,
+                    };
+                }
+            }
+        }
+    }
+
+    /// Number of minority-location occupancies (`total - max_count`), giving a smooth, strictly
+    /// decreasing gradient for LocalSearch Phase A feasibility repair even when multiple `B`
+    /// values have >= 2 units.
+    #[inline]
+    pub fn minority_units(&self) -> usize {
+        match self {
+            Self::Empty | Self::Single { .. } => 0,
+            Self::Multi(v) => {
+                let mut total = 0usize;
+                let mut max_c = 0usize;
+                for &(_, c) in v.iter() {
+                    let cu = c as usize;
+                    total += cu;
+                    max_c = max_c.max(cu);
+                }
+                total.saturating_sub(max_c)
+            }
+        }
+    }
+}
+
 /// Mutable assignment state tracking flat per-target resource usage, quota usage, churn counts,
 /// and incremental separable tier scores for $O(D)$ zero-allocation evaluation.
 #[derive(Clone, Debug)]
@@ -1957,6 +2124,12 @@ pub struct AssignmentState {
     pub distinct_group_counts: Vec<Vec<u32>>,
     /// Per `MaxDistinctGroups` constraint: `[loc_id]` count of distinct active groups.
     pub distinct_groups_in_scope: Vec<Vec<usize>>,
+    /// Per `Colocate` constraint (when `colocate_idx.is_some()`): flat `[bid * num_within + wid]`.
+    pub colocate_slots: Vec<Vec<ColocateSlot>>,
+    /// Running O(1) sum of `slot.minority_units()` across all `colocate_slots`.
+    pub colocate_violation_units: usize,
+    /// Running O(1) count of placed occupancies violating a `Colocate` missing-`B` requirement.
+    pub colocate_missing_agreed: usize,
     pub total_moves: usize,
     pub outgoing_moves: Vec<usize>,
     pub incoming_moves: Vec<usize>,
@@ -2011,6 +2184,13 @@ impl AssignmentState {
                 .iter()
                 .map(|&(nl, _)| vec![0usize; nl])
                 .collect(),
+            colocate_slots: model
+                .colocate_table_sizes
+                .iter()
+                .map(|&sz| vec![ColocateSlot::Empty; sz])
+                .collect(),
+            colocate_violation_units: 0,
+            colocate_missing_agreed: 0,
             total_moves: 0,
             outgoing_moves: vec![0; model.num_targets()],
             incoming_moves: vec![0; model.num_targets()],
@@ -2278,7 +2458,10 @@ impl AssignmentState {
                 self.quota_used[quota_idx] += inc;
             });
         }
-        if !model.depend_table_sizes.is_empty() || !model.distinct_group_table_sizes.is_empty() {
+        if !model.depend_table_sizes.is_empty()
+            || !model.distinct_group_table_sizes.is_empty()
+            || !model.colocate_table_sizes.is_empty()
+        {
             self.update_depend_and_distinct(model, u, t, true);
         }
     }
@@ -2332,6 +2515,34 @@ impl AssignmentState {
                         }
                     }
                 }
+                CompiledConstraint::Colocate {
+                    colocate_idx: Some(c_idx),
+                    unit_bucket_id,
+                    target_agreed_id,
+                    target_within_id,
+                    num_within,
+                    ..
+                } => {
+                    if let (Some(bid), Some(wid)) = (unit_bucket_id[u], target_within_id[t]) {
+                        if let Some(agreed) = target_agreed_id[t] {
+                            let slot = &mut self.colocate_slots[*c_idx][bid * *num_within + wid];
+                            let before = slot.minority_units();
+                            if add {
+                                slot.add(agreed);
+                            } else {
+                                slot.remove(agreed);
+                            }
+                            let after = slot.minority_units();
+                            self.colocate_violation_units =
+                                self.colocate_violation_units + after - before;
+                        } else if add {
+                            self.colocate_missing_agreed += 1;
+                        } else {
+                            self.colocate_missing_agreed =
+                                self.colocate_missing_agreed.saturating_sub(1);
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -2367,7 +2578,9 @@ impl AssignmentState {
                     self.quota_used[quota_idx] += inc;
                 });
             }
-            if !model.depend_table_sizes.is_empty() || !model.distinct_group_table_sizes.is_empty()
+            if !model.depend_table_sizes.is_empty()
+                || !model.distinct_group_table_sizes.is_empty()
+                || !model.colocate_table_sizes.is_empty()
             {
                 self.update_depend_and_distinct(model, u, t, true);
             }
@@ -2496,32 +2709,48 @@ impl AssignmentState {
                     }
                 }
                 CompiledConstraint::Colocate {
+                    colocate_idx,
                     unit_bucket_id,
                     bucket_units,
                     location_key,
-                    target_location_id,
+                    target_agreed_id,
+                    within_key,
+                    target_within_id,
+                    num_within,
                     ..
                 } => {
                     let Some(bid) = unit_bucket_id[u] else {
                         continue;
                     };
-                    // Target-level colocate requires all parts on a single target, so splitting
-                    // across >= 2 distinct targets is always illegal for a unit in this bucket.
-                    if location_key.is_none() {
+                    // Global target-level colocate requires all parts on a single target, so
+                    // splitting across >= 2 distinct targets is always illegal. When `within_key`
+                    // is set, splitting across DIFFERENT `A` partitions is allowed.
+                    if location_key.is_none() && within_key.is_none() {
                         return false;
                     }
-                    if target_location_id[t].is_none() {
+                    let Some(wid) = target_within_id[t] else {
+                        continue;
+                    };
+                    let Some(agreed) = target_agreed_id[t] else {
                         return false;
-                    }
-                    let mut ok = true;
-                    for &other_u in &bucket_units[bid] {
-                        self.for_each_unit_target(other_u, |other_t| {
-                            if target_location_id[t] != target_location_id[other_t] {
-                                ok = false;
-                            }
-                        });
-                        if !ok {
+                    };
+                    if let Some(c_idx) = colocate_idx {
+                        if !self.colocate_slots[*c_idx][bid * *num_within + wid].allows(agreed) {
                             return false;
+                        }
+                    } else {
+                        let mut ok = true;
+                        for &other_u in &bucket_units[bid] {
+                            self.for_each_unit_target(other_u, |other_t| {
+                                if target_within_id[other_t] == Some(wid)
+                                    && target_agreed_id[other_t].is_some_and(|oa| oa != agreed)
+                                {
+                                    ok = false;
+                                }
+                            });
+                            if !ok {
+                                return false;
+                            }
                         }
                     }
                 }
@@ -2569,7 +2798,7 @@ impl AssignmentState {
     }
 
     /// Checks whether adding `cand_t` to `picked_targets` for the same splittable unit `u`
-    /// remains mutually compatible under `Spread.max_per_scope` and scope-level `Colocate`.
+    /// remains mutually compatible under `Spread.max_per_scope` and (partitioned) `Colocate`.
     /// (Assumes each target already passed [`Self::fast_can_place_split_part`].)
     #[inline]
     fn split_target_compatible_with_picked(
@@ -2586,15 +2815,21 @@ impl AssignmentState {
             match &model.constraints[ci] {
                 CompiledConstraint::Colocate {
                     unit_bucket_id,
-                    location_key,
-                    target_location_id,
+                    target_agreed_id,
+                    target_within_id,
                     ..
                 } => {
                     if unit_bucket_id[u].is_some()
-                        && location_key.is_some()
-                        && target_location_id[cand_t] != target_location_id[picked_targets[0]]
+                        && let Some(cand_wid) = target_within_id[cand_t]
                     {
-                        return false;
+                        let cand_agreed = target_agreed_id[cand_t];
+                        for &pt in picked_targets {
+                            if target_within_id[pt] == Some(cand_wid)
+                                && target_agreed_id[pt] != cand_agreed
+                            {
+                                return false;
+                            }
+                        }
                     }
                 }
                 CompiledConstraint::Spread {
@@ -2740,10 +2975,11 @@ impl AssignmentState {
                 CompiledConstraint::Colocate {
                     unit_bucket_id,
                     location_key,
+                    within_key,
                     ..
                 } if unit_bucket_id[u].is_some() => {
-                    if location_key.is_none() {
-                        // Target-level Colocate forbids splitting across >= 2 distinct targets.
+                    if location_key.is_none() && within_key.is_none() {
+                        // Global target-level Colocate forbids splitting across >= 2 distinct targets.
                         return None;
                     }
                     has_part_conflicts = true;
@@ -2931,32 +3167,84 @@ impl AssignmentState {
                     return try_from_indices(&picked_idx, &picked_targets, &mut caps, &mut floors);
                 }
 
-                // General path: greedily assemble mutually compatible non-prefix index subsets.
-                let start_limit = if pin_init { 1 } else { cands.len().min(32) };
-                for start in 0..start_limit {
-                    picked_idx.clear();
-                    picked_targets.clear();
-                    picked_idx.push(start);
-                    picked_targets.push(cands[start].0);
-                    for (idx, cand) in cands.iter().enumerate().skip(start + 1) {
-                        if picked_idx.len() >= upper_k {
-                            break;
-                        }
-                        if self.split_target_compatible_with_picked(
+                // General path: greedily assemble mutually compatible non-prefix index subsets,
+                // wrapping around `0..start` so earlier compatible partitions (e.g. `t0(a1, c1)`
+                // paired with `t2(a2, c3) + t3(a2, c3)`) are never missed.
+                if pin_init {
+                    let second_limit = cands.len().min(32);
+                    for second in 1..second_limit {
+                        picked_idx.clear();
+                        picked_targets.clear();
+                        picked_idx.push(0);
+                        picked_targets.push(cands[0].0);
+                        if !self.split_target_compatible_with_picked(
                             model,
                             u,
-                            cand.0,
+                            cands[second].0,
                             &picked_targets,
                         ) {
-                            picked_idx.push(idx);
-                            picked_targets.push(cand.0);
+                            continue;
+                        }
+                        picked_idx.push(second);
+                        picked_targets.push(cands[second].0);
+                        for idx in (second + 1..cands.len()).chain(1..second) {
+                            if picked_idx.len() >= upper_k {
+                                break;
+                            }
+                            let cand_t = cands[idx].0;
+                            if self.split_target_compatible_with_picked(
+                                model,
+                                u,
+                                cand_t,
+                                &picked_targets,
+                            ) {
+                                picked_idx.push(idx);
+                                picked_targets.push(cand_t);
+                            }
+                        }
+                        if picked_idx.len() >= 2
+                            && let Some(parts) = try_from_indices(
+                                &picked_idx,
+                                &picked_targets,
+                                &mut caps,
+                                &mut floors,
+                            )
+                        {
+                            return Some(parts);
                         }
                     }
-                    if picked_idx.len() >= 2
-                        && let Some(parts) =
-                            try_from_indices(&picked_idx, &picked_targets, &mut caps, &mut floors)
-                    {
-                        return Some(parts);
+                } else {
+                    let start_limit = cands.len().min(32);
+                    for start in 0..start_limit {
+                        picked_idx.clear();
+                        picked_targets.clear();
+                        picked_idx.push(start);
+                        picked_targets.push(cands[start].0);
+                        for idx in (start + 1..cands.len()).chain(0..start) {
+                            if picked_idx.len() >= upper_k {
+                                break;
+                            }
+                            let cand_t = cands[idx].0;
+                            if self.split_target_compatible_with_picked(
+                                model,
+                                u,
+                                cand_t,
+                                &picked_targets,
+                            ) {
+                                picked_idx.push(idx);
+                                picked_targets.push(cand_t);
+                            }
+                        }
+                        if picked_idx.len() >= 2
+                            && let Some(parts) = try_from_indices(
+                                &picked_idx,
+                                &picked_targets,
+                                &mut caps,
+                                &mut floors,
+                            )
+                        {
+                            return Some(parts);
+                        }
                     }
                 }
                 None
@@ -3098,7 +3386,10 @@ impl AssignmentState {
                 self.quota_used[quota_idx] -= dec;
             });
         }
-        if !model.depend_table_sizes.is_empty() || !model.distinct_group_table_sizes.is_empty() {
+        if !model.depend_table_sizes.is_empty()
+            || !model.distinct_group_table_sizes.is_empty()
+            || !model.colocate_table_sizes.is_empty()
+        {
             self.update_depend_and_distinct(model, u, t, false);
         }
 
@@ -3292,31 +3583,40 @@ impl AssignmentState {
                     }
                 }
                 CompiledConstraint::Colocate {
+                    colocate_idx,
                     unit_bucket_id,
                     bucket_units,
-                    location_key,
-                    target_location_id,
+                    target_agreed_id,
+                    target_within_id,
+                    num_within,
                     ..
                 } => {
                     let Some(bid) = unit_bucket_id[u] else {
                         continue;
                     };
-                    if location_key.is_some() && target_location_id[t].is_none() {
+                    let Some(wid) = target_within_id[t] else {
+                        continue;
+                    };
+                    let Some(agreed) = target_agreed_id[t] else {
                         return false;
-                    }
-                    let mut ok = true;
-                    for &other_u in &bucket_units[bid] {
-                        self.for_each_unit_target(other_u, |other_t| {
-                            if location_key.is_some() {
-                                if target_location_id[t] != target_location_id[other_t] {
+                    };
+                    if let Some(c_idx) = colocate_idx {
+                        if !self.colocate_slots[*c_idx][bid * *num_within + wid].allows(agreed) {
+                            return false;
+                        }
+                    } else {
+                        let mut ok = true;
+                        for &other_u in &bucket_units[bid] {
+                            self.for_each_unit_target(other_u, |other_t| {
+                                if target_within_id[other_t] == Some(wid)
+                                    && target_agreed_id[other_t].is_some_and(|oa| oa != agreed)
+                                {
                                     ok = false;
                                 }
-                            } else if other_t != t {
-                                ok = false;
+                            });
+                            if !ok {
+                                return false;
                             }
-                        });
-                        if !ok {
-                            return false;
                         }
                     }
                 }
@@ -3619,12 +3919,18 @@ impl AssignmentState {
                     bucket_units,
                     location_key,
                     target_location,
+                    within_key,
+                    target_within,
+                    target_within_id,
                     ..
                 } => {
                     let Some(ref bucket) = unit_bucket[u] else {
                         continue;
                     };
                     let Some(bid) = unit_bucket_id[u] else {
+                        continue;
+                    };
+                    let Some(wid) = target_within_id[t] else {
                         continue;
                     };
                     if let Some(loc_key) = location_key
@@ -3635,23 +3941,27 @@ impl AssignmentState {
                         ));
                         continue;
                     }
+                    let within_suffix = match (within_key, target_within.get(t).and_then(|o| o.as_deref())) {
+                        (Some(wk), Some(wv)) => format!(" within {wk}={wv}"),
+                        _ => String::new(),
+                    };
                     let mut violated = false;
                     for &other_u in &bucket_units[bid] {
                         self.for_each_unit_target(other_u, |other_t| {
-                            if violated {
+                            if violated || target_within_id[other_t] != Some(wid) {
                                 return;
                             }
                             if let Some(loc_key) = location_key {
                                 if target_location[t] != target_location[other_t] {
                                     reasons.push(format!(
-                                        "colocate violated ({label}={bucket} must share {loc_key} {:?} with '{}')",
+                                        "colocate violated ({label}={bucket}{within_suffix} must share {loc_key} {:?} with '{}')",
                                         target_location[other_t], model.unit_names[other_u]
                                     ));
                                     violated = true;
                                 }
                             } else if other_t != t {
                                 reasons.push(format!(
-                                    "colocate violated ({label}={bucket} must share target '{}' with '{}')",
+                                    "colocate violated ({label}={bucket}{within_suffix} must share target '{}' with '{}')",
                                     model.target_names[other_t], model.unit_names[other_u]
                                 ));
                                 violated = true;
@@ -3881,6 +4191,9 @@ impl AssignmentState {
                 v += (self.target_unit_count[t] as f64) * 100.0;
             }
         }
+        if self.colocate_violation_units > 0 || self.colocate_missing_agreed > 0 {
+            v += ((self.colocate_violation_units + self.colocate_missing_agreed) as f64) * 100.0;
+        }
         for c in &model.constraints {
             match c {
                 CompiledConstraint::Capacity {
@@ -3922,6 +4235,33 @@ impl AssignmentState {
                         if cnt > *max_distinct {
                             v += ((cnt - *max_distinct) as f64) * 100.0;
                         }
+                    }
+                }
+                CompiledConstraint::Colocate {
+                    colocate_idx: None,
+                    bucket_units,
+                    target_agreed_id,
+                    target_within_id,
+                    ..
+                } => {
+                    let mut slots: HashMap<(usize, usize), ColocateSlot> = HashMap::new();
+                    let mut missing = 0usize;
+                    for (bid, members) in bucket_units.iter().enumerate() {
+                        for &u in members {
+                            self.for_each_unit_target(u, |t| {
+                                if let Some(wid) = target_within_id[t] {
+                                    if let Some(agreed) = target_agreed_id[t] {
+                                        slots.entry((bid, wid)).or_default().add(agreed);
+                                    } else {
+                                        missing += 1;
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    let minority: usize = slots.values().map(ColocateSlot::minority_units).sum();
+                    if minority + missing > 0 {
+                        v += ((minority + missing) as f64) * 100.0;
                     }
                 }
                 _ => {}

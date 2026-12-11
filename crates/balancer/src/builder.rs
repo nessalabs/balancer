@@ -229,6 +229,44 @@ impl ProblemBuilder {
             where_unit: where_unit.into_iter().collect(),
             scope: None,
             on_target_label: Some(target_label.into()),
+            within_scope: None,
+            within_target_label: None,
+        })
+    }
+
+    /// Partitioned label agreement: for each `(group, within_target_label)` pair, all units
+    /// placed on targets sharing `within_target_label` must agree on `agree_on_target_label`.
+    pub fn colocate_within_target_label(
+        self,
+        group: impl Into<String>,
+        within_target_label: impl Into<String>,
+        agree_on_target_label: impl Into<String>,
+    ) -> Self {
+        self.constraint(ConstraintSpec::Colocate {
+            group: Some(group.into()),
+            where_unit: Vec::new(),
+            scope: None,
+            on_target_label: Some(agree_on_target_label.into()),
+            within_scope: None,
+            within_target_label: Some(within_target_label.into()),
+        })
+    }
+
+    /// Partitioned label agreement within a target scope: for each `(group, within_scope)` pair,
+    /// all units placed in `within_scope` must agree on `agree_on_target_label`.
+    pub fn colocate_within_scope(
+        self,
+        group: impl Into<String>,
+        within_scope: impl Into<String>,
+        agree_on_target_label: impl Into<String>,
+    ) -> Self {
+        self.constraint(ConstraintSpec::Colocate {
+            group: Some(group.into()),
+            where_unit: Vec::new(),
+            scope: None,
+            on_target_label: Some(agree_on_target_label.into()),
+            within_scope: Some(within_scope.into()),
+            within_target_label: None,
         })
     }
 
