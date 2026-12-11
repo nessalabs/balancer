@@ -1012,12 +1012,40 @@ impl LocalSearchEngine {
                 }
             }
 
+            // Phase C2: Scale-invariant Shifted Log-Sum-Exp (Entropic Potential) Homotopy for
+            // `GoalKind::PeakQuotaUtilization` (zero overhead when no PeakQuotaUtilization goal).
+            if model.has_peak_quota_goal
+                && cur_viol <= EPSILON
+                && !movable.is_empty()
+                && model.num_targets() >= 2
+                && !time_exceeded(evaluations)
+            {
+                run_peak_quota_homotopy(
+                    model,
+                    &mut state,
+                    &movable,
+                    &mut cur_score,
+                    &mut cand_score,
+                    target_sample,
+                    &mut rng,
+                    &mut evaluations,
+                    &time_exceeded,
+                );
+            }
+
             // Phase D: Alternating Scale-Invariant Late Acceptance Hill Climbing (LAHC),
             // Targeted Hot-Target 2-Swap, and Adaptive Multi-Mode Ruin-and-Recreate (LNS).
+            let peak_is_primary = model.has_peak_quota_goal
+                && model.goals.iter().any(|g| {
+                    g.tier_idx == 0
+                        && g.weight > 0.0
+                        && matches!(g.kind, crate::compiled::CompiledGoalKind::PeakQuotaUtilization)
+                });
             let at_global_opt =
                 model.all_goals_non_negative && cur_score.iter().all(|&s| s <= EPSILON);
             if cur_viol <= EPSILON
                 && !at_global_opt
+                && !peak_is_primary
                 && movable.len() <= 20_000
                 && model.num_targets() >= 2
                 && !time_exceeded(evaluations)
@@ -2256,4 +2284,627 @@ fn fixed_cost_vnd_pass(
 
     false
 }
+
+/// Scale-invariant Shifted Log-Sum-Exp (Entropic Potential) Homotopy for
+/// `GoalKind::PeakQuotaUtilization`:
+///
+/// Minimizes the smooth strictly convex surrogate
+/// $S_\beta(x) = \sum_{q: L_q > 0} \exp(\operatorname{clamp}(\beta_{\text{eff}} (\rho_q(x) - \rho_{\text{ref}}), -60, 60))$
+/// with $\beta_{\text{eff}} = \beta / \max(\rho_{\text{ref}}, 10^{-9})$ across an increasing
+/// inverse-temperature schedule $\beta \in \{4, 16, 64, 256, 1024\}$.
+///
+/// - For atomic units: performs $O(|Q(u, t_{\text{from}})| + |Q(u, t_{\text{to}})|)$ exact LSE
+///   1-move sweeps.
+/// - For splittable units: performs exact 1D convex pairwise Frank–Wolfe / Away-Step transfers on
+///   the simplex (with exact `quantum_denominator`, `min_fraction`, `max_parts`, and `same_label`
+///   handling), seamlessly covering atomic-to-split, split-to-split, and split-to-atomic moves.
+/// - Strictly preserves all higher-priority goal tiers (`0..peak_tier`) and all hard constraints.
+/// - Tracks and restores the best exact `evaluate_dense` state discovered across all temperatures.
+#[allow(clippy::too_many_arguments)]
+fn run_peak_quota_homotopy(
+    model: &CompiledModel,
+    state: &mut AssignmentState,
+    movable: &[usize],
+    cur_score: &mut [f64],
+    cand_score: &mut [f64],
+    target_sample: usize,
+    rng: &mut SplitMix64,
+    evaluations: &mut u64,
+    time_exceeded: &impl Fn(u64) -> bool,
+) {
+    let peak_tier = model
+        .goals
+        .iter()
+        .filter(|g| {
+            g.weight > 0.0
+                && matches!(g.kind, crate::compiled::CompiledGoalKind::PeakQuotaUtilization)
+        })
+        .map(|g| g.tier_idx)
+        .min()
+        .unwrap_or(0);
+
+    let mut best_exact_score = cur_score.to_vec();
+    let mut best_exact_atomic = state.unit_to_target.clone();
+    let mut best_exact_splits = state.unit_splits.clone();
+
+    let mut scratch: Vec<(usize, f64)> = Vec::with_capacity(16);
+    let mut atomic_cands: Vec<(f64, usize)> = Vec::with_capacity(32);
+    let mut split_cands: Vec<(f64, usize, usize, f64)> = Vec::with_capacity(32);
+    let mut cur_parts: Vec<(usize, f64)> = Vec::with_capacity(8);
+
+    const BETAS: [f64; 5] = [4.0, 16.0, 64.0, 256.0, 1024.0];
+    const MAX_SWEEPS_PER_BETA: usize = 10;
+
+    for &beta in &BETAS {
+        if time_exceeded(*evaluations) {
+            break;
+        }
+        for _sweep in 0..MAX_SWEEPS_PER_BETA {
+            if time_exceeded(*evaluations) {
+                break;
+            }
+            let mut rho_ref = state.peak_quota_utilization(model).max(1e-9);
+            if rho_ref <= EPSILON {
+                break;
+            }
+            let mut beta_eff = beta / rho_ref;
+            let mut sweep_improved = false;
+
+            for &u in movable {
+                if time_exceeded(*evaluations) {
+                    break;
+                }
+                let elig = model.eligible_targets_for(u);
+                if elig.len() < 2 {
+                    continue;
+                }
+
+                if !model.splittable[u] {
+                    // Atomic 1-move minimizing shifted LSE potential.
+                    let Some(from_t) = state.unit_to_target[u] else {
+                        continue;
+                    };
+                    atomic_cands.clear();
+                    if elig.len() <= target_sample {
+                        for &t in elig {
+                            if t == from_t {
+                                continue;
+                            }
+                            *evaluations += 1;
+                            let dlse = state.delta_quota_lse_transfer(
+                                model,
+                                u,
+                                from_t,
+                                t,
+                                1.0,
+                                beta_eff,
+                                rho_ref,
+                                &mut scratch,
+                            );
+                            if dlse < -1e-12 {
+                                atomic_cands.push((dlse, t));
+                            }
+                        }
+                    } else {
+                        for _ in 0..target_sample {
+                            let t = elig[rng.range(elig.len())];
+                            if t == from_t || atomic_cands.iter().any(|&(_, ct)| ct == t) {
+                                continue;
+                            }
+                            *evaluations += 1;
+                            let dlse = state.delta_quota_lse_transfer(
+                                model,
+                                u,
+                                from_t,
+                                t,
+                                1.0,
+                                beta_eff,
+                                rho_ref,
+                                &mut scratch,
+                            );
+                            if dlse < -1e-12 {
+                                atomic_cands.push((dlse, t));
+                            }
+                        }
+                    }
+
+                    if atomic_cands.is_empty() {
+                        continue;
+                    }
+                    atomic_cands.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+                    state.unplace(model, u);
+                    let mut committed = false;
+                    for &(_, t) in &atomic_cands {
+                        if !state.can_leave_scope(model, u, from_t, t)
+                            || !state.fast_can_place(model, u, t)
+                        {
+                            continue;
+                        }
+                        state.place(model, u, t);
+                        let dep_ok =
+                            model.depend_table_sizes.is_empty() || state.depend_all_ok(model);
+                        if dep_ok {
+                            let higher_ok = if peak_tier == 0 {
+                                true
+                            } else {
+                                state.evaluate_dense(model, cand_score);
+                                cmp_dense_lex(
+                                    &cand_score[..peak_tier],
+                                    &best_exact_score[..peak_tier],
+                                ) != Ordering::Greater
+                            };
+                            if higher_ok {
+                                sweep_improved = true;
+                                committed = true;
+                                break;
+                            }
+                        }
+                        state.unplace(model, u);
+                    }
+                    if !committed {
+                        state.place(model, u, from_t);
+                    } else if beta >= 64.0 {
+                        rho_ref = state.peak_quota_utilization(model).max(1e-9);
+                        beta_eff = beta / rho_ref;
+                    }
+                } else {
+                    // Splittable unit: exact 1D convex pairwise simplex transfer (Frank-Wolfe /
+                    // Away-Step) covering atomic->atomic, atomic->split, split->split, split->atomic.
+                    cur_parts.clear();
+                    let was_atomic = if let Some(t) = state.unit_to_target[u] {
+                        cur_parts.push((t, 1.0));
+                        true
+                    } else if let Some(parts) = state.unit_splits.get(&u) {
+                        cur_parts.extend_from_slice(parts);
+                        false
+                    } else {
+                        continue;
+                    };
+
+                    let sp = model.unit_split[u].as_ref();
+                    let max_parts = sp.and_then(|s| s.max_parts).unwrap_or(usize::MAX);
+                    let min_f = sp.map_or(0.0, |s| s.min_fraction);
+                    let q_den = sp.and_then(|s| s.quantum_denominator);
+                    let same_label = sp.and_then(|s| s.same_label.as_deref());
+
+                    split_cands.clear();
+                    for &(t_from, f_from) in &cur_parts {
+                        if f_from <= EPSILON {
+                            continue;
+                        }
+                        let mut eval_to = |t_to: usize| {
+                            if t_to == t_from {
+                                return;
+                            }
+                            let to_existing = cur_parts.iter().any(|&(pt, _)| pt == t_to);
+                            let only_full_replace = !to_existing && cur_parts.len() >= max_parts;
+
+                            // Quick `same_label` compatibility check with remaining parts
+                            // (all parts of a split must carry the label with equal value).
+                            if let Some(lbl) = same_label {
+                                let will_be_split = cur_parts.len() > 1 || !only_full_replace;
+                                if will_be_split {
+                                    let Some(to_lbl) = model.target_labels[t_to].get(lbl) else {
+                                        return;
+                                    };
+                                    for &(pt, _) in &cur_parts {
+                                        if pt == t_from && (only_full_replace || cur_parts.len() == 1)
+                                        {
+                                            continue;
+                                        }
+                                        let Some(p_lbl) = model.target_labels[pt].get(lbl) else {
+                                            return;
+                                        };
+                                        if !crate::model::values_equal(p_lbl, to_lbl) {
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+
+                            *evaluations += 1;
+                            if let Some((df, dlse)) = best_lse_transfer_step(
+                                model,
+                                state,
+                                u,
+                                t_from,
+                                t_to,
+                                f_from,
+                                to_existing,
+                                only_full_replace,
+                                min_f,
+                                q_den,
+                                beta_eff,
+                                rho_ref,
+                                &mut scratch,
+                            ) {
+                                split_cands.push((dlse, t_from, t_to, df));
+                            }
+                        };
+
+                        if elig.len() <= target_sample {
+                            for &t_to in elig {
+                                eval_to(t_to);
+                            }
+                        } else {
+                            for &(pt, _) in &cur_parts {
+                                if pt != t_from {
+                                    eval_to(pt);
+                                }
+                            }
+                            for _ in 0..target_sample {
+                                let t_to = elig[rng.range(elig.len())];
+                                eval_to(t_to);
+                            }
+                        }
+                    }
+
+                    if split_cands.is_empty() {
+                        continue;
+                    }
+                    split_cands.sort_by(|a, b| {
+                        a.0.total_cmp(&b.0)
+                            .then_with(|| a.1.cmp(&b.1))
+                            .then_with(|| a.2.cmp(&b.2))
+                    });
+
+                    // Unplace `u` once, try candidate transfers in ascending LSE-delta order.
+                    let old_atomic = if was_atomic {
+                        let t = cur_parts[0].0;
+                        state.unplace(model, u);
+                        Some(t)
+                    } else {
+                        None
+                    };
+                    let old_split = if !was_atomic {
+                        state.unplace_split(model, u)
+                    } else {
+                        None
+                    };
+
+                    let mut committed = false;
+                    for &(_, t_from, t_to, df) in split_cands.iter().take(8) {
+                        let mut new_parts: Vec<(usize, f64)> =
+                            Vec::with_capacity(cur_parts.len() + 1);
+                        if let Some(q) = q_den {
+                            // Exact integer-tick arithmetic so quantized weights never drift off-grid.
+                            let qf = q as f64;
+                            let df_ticks = (df * qf).round() as u32;
+                            if df_ticks == 0 {
+                                continue;
+                            }
+                            let mut tick_parts: Vec<(usize, u32)> =
+                                Vec::with_capacity(cur_parts.len() + 1);
+                            let mut found_to = false;
+                            let mut valid_ticks = true;
+                            for &(pt, pf) in &cur_parts {
+                                let pt_ticks = (pf * qf).round() as u32;
+                                if pt == t_from {
+                                    if df_ticks > pt_ticks {
+                                        valid_ticks = false;
+                                        break;
+                                    }
+                                    let rem = pt_ticks - df_ticks;
+                                    if rem > 0 {
+                                        tick_parts.push((pt, rem));
+                                    }
+                                } else if pt == t_to {
+                                    tick_parts.push((pt, pt_ticks + df_ticks));
+                                    found_to = true;
+                                } else if pt_ticks > 0 {
+                                    tick_parts.push((pt, pt_ticks));
+                                }
+                            }
+                            if !valid_ticks {
+                                continue;
+                            }
+                            if !found_to {
+                                tick_parts.push((t_to, df_ticks));
+                            }
+                            let sum_ticks: u32 = tick_parts.iter().map(|&(_, tk)| tk).sum();
+                            if sum_ticks != q {
+                                continue;
+                            }
+                            for (pt, tk) in tick_parts {
+                                new_parts.push((pt, (tk as f64) / qf));
+                            }
+                        } else {
+                            let mut found_to = false;
+                            for &(pt, pf) in &cur_parts {
+                                if pt == t_from {
+                                    let rem = pf - df;
+                                    if rem > EPSILON {
+                                        new_parts.push((pt, rem));
+                                    }
+                                } else if pt == t_to {
+                                    new_parts.push((pt, pf + df));
+                                    found_to = true;
+                                } else {
+                                    new_parts.push((pt, pf));
+                                }
+                            }
+                            if !found_to && df > EPSILON {
+                                new_parts.push((t_to, df));
+                            }
+                            // Normalize tiny float drift so continuous parts sum to exact 1.0.
+                            let sum_f: f64 = new_parts.iter().map(|&(_, f)| f).sum();
+                            if sum_f <= EPSILON {
+                                continue;
+                            }
+                            if (sum_f - 1.0).abs() > 1e-12 {
+                                for (_, f) in &mut new_parts {
+                                    *f /= sum_f;
+                                }
+                            }
+                        }
+
+                        if new_parts.len() == 1 {
+                            let target_t = new_parts[0].0;
+                            if !state.fast_can_place(model, u, target_t) {
+                                continue;
+                            }
+                            state.place(model, u, target_t);
+                            let dep_ok =
+                                model.depend_table_sizes.is_empty() || state.depend_all_ok(model);
+                            if dep_ok {
+                                let higher_ok = if peak_tier == 0 {
+                                    true
+                                } else {
+                                    state.evaluate_dense(model, cand_score);
+                                    cmp_dense_lex(
+                                        &cand_score[..peak_tier],
+                                        &best_exact_score[..peak_tier],
+                                    ) != Ordering::Greater
+                                };
+                                if higher_ok {
+                                    sweep_improved = true;
+                                    committed = true;
+                                    break;
+                                }
+                            }
+                            state.unplace(model, u);
+                        } else {
+                            if !state.can_place_split_parts(model, u, &new_parts) {
+                                continue;
+                            }
+                            state.place_split(model, u, new_parts);
+                            let dep_ok =
+                                model.depend_table_sizes.is_empty() || state.depend_all_ok(model);
+                            if dep_ok {
+                                let higher_ok = if peak_tier == 0 {
+                                    true
+                                } else {
+                                    state.evaluate_dense(model, cand_score);
+                                    cmp_dense_lex(
+                                        &cand_score[..peak_tier],
+                                        &best_exact_score[..peak_tier],
+                                    ) != Ordering::Greater
+                                };
+                                if higher_ok {
+                                    sweep_improved = true;
+                                    committed = true;
+                                    break;
+                                }
+                            }
+                            state.unplace_split(model, u);
+                        }
+                    }
+
+                    if !committed {
+                        if let Some(t) = old_atomic {
+                            state.place(model, u, t);
+                        } else if let Some(parts) = old_split {
+                            state.place_split(model, u, parts);
+                        }
+                    } else if beta >= 64.0 {
+                        rho_ref = state.peak_quota_utilization(model).max(1e-9);
+                        beta_eff = beta / rho_ref;
+                    }
+                }
+            }
+
+            if sweep_improved {
+                state.evaluate_dense(model, cand_score);
+                if cmp_dense_lex(cand_score, &best_exact_score) == Ordering::Less {
+                    best_exact_score.copy_from_slice(cand_score);
+                    best_exact_atomic.clone_from(&state.unit_to_target);
+                    best_exact_splits.clone_from(&state.unit_splits);
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    // Restore the best exact `evaluate_dense` state discovered across all temperatures.
+    state.evaluate_dense(model, cur_score);
+    if cmp_dense_lex(&best_exact_score, cur_score) == Ordering::Less {
+        let mut rebuilt = AssignmentState::new(model);
+        for (u, &opt_t) in best_exact_atomic.iter().enumerate() {
+            if let Some(t) = opt_t {
+                rebuilt.place(model, u, t);
+            }
+        }
+        for (u, parts) in best_exact_splits {
+            rebuilt.place_split(model, u, parts);
+        }
+        *state = rebuilt;
+        state.evaluate_dense(model, cur_score);
+    }
+}
+
+/// Computes the optimal feasible step `df` in `(0, f_from]` and its exact Shifted LSE delta
+/// when transferring fraction `df` of splittable unit `u` from `t_from` to `t_to`.
+/// Uses the strict convexity of $S_\beta(\text{df})$ for $O(|Q|)$ directional-derivative
+/// screening and 10-iteration bisection on $g'(\text{df}) = 0$.
+#[allow(clippy::too_many_arguments)]
+fn best_lse_transfer_step(
+    model: &CompiledModel,
+    state: &AssignmentState,
+    u: usize,
+    t_from: usize,
+    t_to: usize,
+    f_from: f64,
+    to_existing: bool,
+    only_full_replace: bool,
+    min_f: f64,
+    q_den: Option<u32>,
+    beta_eff: f64,
+    rho_ref: f64,
+    scratch: &mut Vec<(usize, f64)>,
+) -> Option<(f64, f64)> {
+    scratch.clear();
+    model.for_each_matching_quota(u, t_from, |q, resource_idx, _limit, _soft| {
+        let inv_lim = model.quota_inv_limit[q];
+        if inv_lim > 0.0 {
+            let dec = match resource_idx {
+                Some(ri) => model.demand_on(u, t_from, ri),
+                None => 1.0,
+            };
+            if dec > 0.0 {
+                scratch.push((q, -dec));
+            }
+        }
+    });
+    model.for_each_matching_quota(u, t_to, |q, resource_idx, _limit, _soft| {
+        let inv_lim = model.quota_inv_limit[q];
+        if inv_lim > 0.0 {
+            let inc = match resource_idx {
+                Some(ri) => model.demand_on(u, t_to, ri),
+                None => 1.0,
+            };
+            if inc > 0.0 {
+                if let Some(entry) = scratch.iter_mut().find(|(eq, _)| *eq == q) {
+                    entry.1 += inc;
+                } else {
+                    scratch.push((q, inc));
+                }
+            }
+        }
+    });
+
+    // Retain only quotas with a non-zero net change.
+    scratch.retain(|&(_, c)| c.abs() > EPSILON);
+    if scratch.is_empty() {
+        return None;
+    }
+
+    let eval_deriv = |df: f64| -> f64 {
+        let mut g = 0.0_f64;
+        for &(q, c) in scratch.iter() {
+            let inv_lim = model.quota_inv_limit[q];
+            let rho = (state.quota_used[q] + c * df).max(0.0) * inv_lim;
+            let arg = beta_eff * (rho - rho_ref);
+            if (-60.0..=60.0).contains(&arg) {
+                g += beta_eff * (c * inv_lim) * arg.exp();
+            }
+        }
+        g
+    };
+
+    // Strict convexity: if directional derivative at 0 is >= 0, no positive df can decrease S_beta.
+    if eval_deriv(0.0) >= -1e-12 {
+        return None;
+    }
+
+    let eval_delta = |df: f64| -> f64 {
+        let mut d = 0.0_f64;
+        for &(q, c) in scratch.iter() {
+            let inv_lim = model.quota_inv_limit[q];
+            let cur = state.quota_used[q];
+            let rho_old = cur * inv_lim;
+            let rho_new = (cur + c * df).max(0.0) * inv_lim;
+            let e_old = (beta_eff * (rho_old - rho_ref)).clamp(-60.0, 60.0).exp();
+            let e_new = (beta_eff * (rho_new - rho_ref)).clamp(-60.0, 60.0).exp();
+            d += e_new - e_old;
+        }
+        d
+    };
+
+    if only_full_replace {
+        let d = eval_delta(f_from);
+        return if d < -1e-12 { Some((f_from, d)) } else { None };
+    }
+
+    // Unconstrained 1D convex minimizer on [0, f_from].
+    let df_star = if eval_deriv(f_from) <= 0.0 {
+        f_from
+    } else {
+        let mut lo = 0.0_f64;
+        let mut hi = f_from;
+        for _ in 0..10 {
+            let mid = 0.5 * (lo + hi);
+            if eval_deriv(mid) < 0.0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        0.5 * (lo + hi)
+    };
+
+    // Build discrete/feasible candidate steps respecting `quantum_denominator` and `min_fraction`.
+    let mut best: Option<(f64, f64)> = None;
+    let mut consider = |df: f64| {
+        if df <= EPSILON || df > f_from + EPSILON {
+            return;
+        }
+        let df = df.min(f_from);
+        let rem = f_from - df;
+        if min_f > 0.0 {
+            if !to_existing && df + EPSILON < min_f {
+                return;
+            }
+            if rem > EPSILON && rem + EPSILON < min_f {
+                return;
+            }
+        }
+        let d = eval_delta(df);
+        if d < -1e-12 && best.is_none_or(|(_, bd)| d < bd) {
+            best = Some((df, d));
+        }
+    };
+
+    if let Some(q) = q_den {
+        let qf = q as f64;
+        let max_ticks = (f_from * qf).round() as u32;
+        if max_ticks == 0 {
+            return None;
+        }
+        let t_lo = ((df_star * qf).floor() as u32).clamp(1, max_ticks);
+        let t_hi = ((df_star * qf).ceil() as u32).clamp(1, max_ticks);
+        consider((t_lo as f64) / qf);
+        if t_hi != t_lo {
+            consider((t_hi as f64) / qf);
+        }
+        if min_f > 0.0 {
+            let min_ticks = (min_f * qf - 1e-9).ceil().max(1.0) as u32;
+            if min_ticks <= max_ticks {
+                consider((min_ticks as f64) / qf);
+                if max_ticks > min_ticks {
+                    consider(((max_ticks - min_ticks) as f64) / qf);
+                }
+            }
+        }
+        consider((max_ticks as f64) / qf);
+    } else {
+        consider(df_star);
+        if min_f > 0.0 {
+            if !to_existing && df_star < min_f {
+                consider(min_f);
+            }
+            let rem = f_from - df_star;
+            if rem > EPSILON && rem < min_f {
+                consider(f_from);
+                if f_from > min_f {
+                    consider(f_from - min_f);
+                }
+            }
+        }
+    }
+
+    best
+}
+
 

@@ -142,6 +142,14 @@ impl GoalSpec {
         }
     }
 
+    pub fn peak_quota_utilization() -> Self {
+        Self {
+            priority: 0,
+            weight: 1.0,
+            kind: GoalKind::PeakQuotaUtilization,
+        }
+    }
+
     /// Sets the lexicographical priority tier (lower number = higher priority; tier 0 always beats tier 1).
     pub fn priority(mut self, priority: u32) -> Self {
         self.priority = priority;

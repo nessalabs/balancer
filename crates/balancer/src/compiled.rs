@@ -278,6 +278,7 @@ pub enum CompiledGoalKind {
         resource_idx: usize,
     },
     QuotaOverage,
+    PeakQuotaUtilization,
     ResourceRatio {
         resource_a: usize,
         resource_b: usize,
@@ -350,6 +351,8 @@ pub struct CompiledModel {
 
     pub constraints: Vec<CompiledConstraint>,
     pub num_quotas: usize,
+    /// Precomputed `1.0 / limit` for each quota (`0.0` if non-positive or non-finite).
+    pub quota_inv_limit: Vec<f64>,
     pub has_hard_quotas: bool,
     pub has_scoped_capacity: bool,
     /// Indices into `constraints` of all hard (`!soft`) `Quota` constraints.
@@ -373,6 +376,7 @@ pub struct CompiledModel {
     /// Table lengths `num_buckets * num_within` for each `Colocate` using O(1) `ColocateSlot`s.
     pub colocate_table_sizes: Vec<usize>,
     pub has_non_separable_goals: bool,
+    pub has_peak_quota_goal: bool,
     pub has_pack_goal: bool,
     pub has_fixed_cost_goal: bool,
     /// True only when every compiled goal is guaranteed to produce non-negative tier scores.
@@ -1690,6 +1694,10 @@ impl CompiledModel {
                     resource_idx: resource_index[resource],
                 },
                 GoalKind::QuotaOverage => CompiledGoalKind::QuotaOverage,
+                GoalKind::PeakQuotaUtilization => {
+                    has_non_separable_goals = true;
+                    CompiledGoalKind::PeakQuotaUtilization
+                }
                 GoalKind::ResourceRatio {
                     resource_a,
                     resource_b,
@@ -1732,6 +1740,9 @@ impl CompiledModel {
             });
         }
 
+        let has_peak_quota_goal = goals
+            .iter()
+            .any(|g| matches!(g.kind, CompiledGoalKind::PeakQuotaUtilization) && g.weight > 0.0);
         let has_pack_goal = goals
             .iter()
             .any(|g| matches!(g.kind, CompiledGoalKind::Pack));
@@ -1756,6 +1767,7 @@ impl CompiledModel {
         } else {
             Vec::new()
         };
+        let mut quota_inv_limit: Vec<f64> = vec![0.0; num_quotas];
         let mut non_quota_constraints: Vec<usize> = Vec::new();
         let mut churn_constraints: Vec<usize> = Vec::new();
         let mut hard_quota_constraints: Vec<usize> = Vec::new();
@@ -1766,11 +1778,16 @@ impl CompiledModel {
         for (ci, c) in constraints.iter().enumerate() {
             match c {
                 CompiledConstraint::Quota {
+                    quota_idx,
                     unit_mask,
                     target_mask,
+                    limit,
                     soft,
                     ..
                 } => {
+                    if limit.is_finite() && *limit > 0.0 {
+                        quota_inv_limit[*quota_idx] = 1.0 / *limit;
+                    }
                     if !*soft {
                         has_hard_quotas = true;
                         hard_quota_constraints.push(ci);
@@ -1855,6 +1872,7 @@ impl CompiledModel {
             elig_group_requires,
             constraints,
             num_quotas,
+            quota_inv_limit,
             has_hard_quotas,
             has_scoped_capacity,
             hard_quota_constraints,
@@ -1867,6 +1885,7 @@ impl CompiledModel {
             distinct_group_table_sizes,
             colocate_table_sizes,
             has_non_separable_goals,
+            has_peak_quota_goal,
             has_pack_goal,
             has_fixed_cost_goal,
             all_goals_non_negative,
@@ -2440,6 +2459,7 @@ impl AssignmentState {
                     });
                     ov_delta
                 }
+                CompiledGoalKind::PeakQuotaUtilization => 0.0,
                 CompiledGoalKind::ResourceRatio {
                     resource_a,
                     resource_b,
@@ -3138,6 +3158,265 @@ impl AssignmentState {
                 }
             }
         }
+        true
+    }
+
+    /// Checks whether placing unplaced splittable unit `u` with fractional `parts` (len >= 2)
+    /// satisfies all `SplitSpec` rules and all hard constraints (`Drain`, `Capacity`, scoped
+    /// `Capacity`, hard `Quota`, `Spread`, `Colocate`, `MaxDistinctGroups`, `MaxChurn`).
+    /// Caller should also verify `self.depend_all_ok(model)` after `place_split` if
+    /// `!model.depend_table_sizes.is_empty()`.
+    pub fn can_place_split_parts(
+        &self,
+        model: &CompiledModel,
+        u: usize,
+        parts: &[(usize, f64)],
+    ) -> bool {
+        if !model.splittable[u] || parts.len() < 2 {
+            return false;
+        }
+        let sp = model.unit_split[u].as_ref();
+        if let Some(mp) = sp.and_then(|s| s.max_parts)
+            && parts.len() > mp
+        {
+            return false;
+        }
+        let min_f = sp.map_or(0.0, |s| s.min_fraction);
+        let q_den = sp.and_then(|s| s.quantum_denominator);
+        let same_label = sp.and_then(|s| s.same_label.as_deref());
+
+        let mut sum_f = 0.0_f64;
+        let mut first_lbl: Option<&LabelValue> = None;
+        let mut picked_targets: Vec<usize> = Vec::with_capacity(parts.len());
+
+        for (i, &(t, f)) in parts.iter().enumerate() {
+            if !f.is_finite() || f <= EPSILON || f > 1.0 + EPSILON {
+                return false;
+            }
+            if min_f > 0.0 && f + EPSILON < min_f {
+                return false;
+            }
+            if let Some(q) = q_den {
+                let scaled = f * (q as f64);
+                let ticks = scaled.round();
+                if ticks < 1.0 || (scaled - ticks).abs() > 1e-6 {
+                    return false;
+                }
+            }
+            if model.drained[t] {
+                return false;
+            }
+            for &(prev_t, _) in &parts[..i] {
+                if prev_t == t {
+                    return false;
+                }
+            }
+            if let Some(lbl) = same_label {
+                let Some(cur) = model.target_labels[t].get(lbl) else {
+                    return false;
+                };
+                match first_lbl {
+                    None => first_lbl = Some(cur),
+                    Some(exp) => {
+                        if !values_equal(exp, cur) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            if !self.fast_can_place_split_part(model, u, t) {
+                return false;
+            }
+            if f > self.max_feasible_fraction(model, u, t) + EPSILON {
+                return false;
+            }
+            sum_f += f;
+            picked_targets.push(t);
+        }
+        if (sum_f - 1.0).abs() > 1e-6 {
+            return false;
+        }
+        if !self.split_set_satisfies_min_scopes(model, u, &picked_targets) {
+            return false;
+        }
+
+        // Intra-split coupled checks: Spread.max_per_scope, Colocate, MaxChurn, Scoped Capacity.
+        let nr = model.num_resources();
+        for &ci in &model.non_quota_constraints {
+            match &model.constraints[ci] {
+                CompiledConstraint::Spread {
+                    unit_bucket_id,
+                    bucket_units,
+                    location_key: Some(_),
+                    target_location_id,
+                    max_per_scope: Some(max_s),
+                    ..
+                } => {
+                    if let Some(bid) = unit_bucket_id[u] {
+                        let members = &bucket_units[bid];
+                        for (i, &(t, _)) in parts.iter().enumerate() {
+                            let Some(loc_id) = target_location_id[t] else {
+                                continue;
+                            };
+                            if parts[..i]
+                                .iter()
+                                .any(|&(pt, _)| target_location_id[pt] == Some(loc_id))
+                            {
+                                continue;
+                            }
+                            let added = parts
+                                .iter()
+                                .filter(|&&(pt, _)| target_location_id[pt] == Some(loc_id))
+                                .count();
+                            let mut existing = 0usize;
+                            for &other_u in members {
+                                self.for_each_unit_target(other_u, |ot| {
+                                    if target_location_id[ot] == Some(loc_id) {
+                                        existing += 1;
+                                    }
+                                });
+                            }
+                            if existing + added > *max_s {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                CompiledConstraint::Colocate {
+                    unit_bucket_id,
+                    target_agreed_id,
+                    target_within_id,
+                    ..
+                } => {
+                    if unit_bucket_id[u].is_some() {
+                        for (i, &(t1, _)) in parts.iter().enumerate() {
+                            let Some(w1) = target_within_id[t1] else {
+                                continue;
+                            };
+                            let Some(a1) = target_agreed_id[t1] else {
+                                return false;
+                            };
+                            for &(t2, _) in &parts[i + 1..] {
+                                if target_within_id[t2] == Some(w1)
+                                    && target_agreed_id[t2] != Some(a1)
+                                {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                }
+                CompiledConstraint::MaxChurn {
+                    max_total_moves,
+                    max_moves_per_target,
+                    max_moved_resource,
+                } => {
+                    if let Some(init_t) = model.initial_assignment[u] {
+                        if let Some(max_total) = max_total_moves
+                            && self.total_moves + 1 > *max_total
+                        {
+                            return false;
+                        }
+                        if let Some(max_per_t) = max_moves_per_target {
+                            if self.outgoing_moves[init_t] + 1 > *max_per_t {
+                                return false;
+                            }
+                            for &(t, _) in parts {
+                                if t != init_t && self.incoming_moves[t] + 1 > *max_per_t {
+                                    return false;
+                                }
+                            }
+                        }
+                        if let Some((ri, _, max_abs)) = max_moved_resource {
+                            let moved_frac: f64 = parts
+                                .iter()
+                                .filter(|&&(t, _)| t != init_t)
+                                .map(|&(_, f)| f)
+                                .sum();
+                            let add = model.demand_on(u, init_t, *ri) * moved_frac;
+                            if self.moved_resource[*ri] + add > *max_abs + EPSILON {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                CompiledConstraint::Capacity {
+                    resource_idx,
+                    max_utilization,
+                    max_absolute,
+                    scope_key: Some(s_key),
+                    ..
+                } => {
+                    for (i, &(t, _)) in parts.iter().enumerate() {
+                        let Some(s_val) = model.target_scopes[t].get(s_key) else {
+                            continue;
+                        };
+                        if parts[..i]
+                            .iter()
+                            .any(|&(pt, _)| model.target_scopes[pt].get(s_key) == Some(s_val))
+                        {
+                            continue;
+                        }
+                        let mut add = 0.0_f64;
+                        for &(pt, pf) in parts {
+                            if model.target_scopes[pt].get(s_key) == Some(s_val) {
+                                add += model.demand_on(u, pt, *resource_idx) * pf;
+                            }
+                        }
+                        if add <= 0.0 {
+                            continue;
+                        }
+                        let mut scope_used = 0.0_f64;
+                        let mut scope_cap = 0.0_f64;
+                        for other_t in 0..model.num_targets() {
+                            if model.target_scopes[other_t].get(s_key) == Some(s_val) {
+                                scope_used += self.target_used[other_t * nr + *resource_idx];
+                                scope_cap += model.target_capacity[other_t * nr + *resource_idx];
+                            }
+                        }
+                        let mut lim = f64::INFINITY;
+                        if let Some(max_u) = max_utilization {
+                            lim = lim.min(scope_cap * max_u);
+                        }
+                        if let Some(max_a) = max_absolute {
+                            lim = lim.min(*max_a);
+                        }
+                        if scope_used + add > lim + EPSILON {
+                            return false;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Coupled hard quotas across multiple parts of `u`.
+        if model.has_hard_quotas {
+            let mut hard_adds: Vec<(usize, f64, f64)> = Vec::new();
+            for &(t, f) in parts {
+                model.for_each_matching_quota(u, t, |q, resource_idx, limit, soft| {
+                    if !soft {
+                        let inc = match resource_idx {
+                            Some(ri) => model.demand_on(u, t, ri) * f,
+                            None => f,
+                        };
+                        if inc > 0.0 {
+                            if let Some(entry) = hard_adds.iter_mut().find(|e| e.0 == q) {
+                                entry.1 += inc;
+                            } else {
+                                hard_adds.push((q, inc, limit));
+                            }
+                        }
+                    }
+                });
+            }
+            for (q, add, limit) in hard_adds {
+                if self.quota_used[q] + add > limit + EPSILON {
+                    return false;
+                }
+            }
+        }
+
         true
     }
 
@@ -4504,61 +4783,181 @@ impl AssignmentState {
         }
         let nr = model.num_resources();
         for g in &model.goals {
-            if let CompiledGoalKind::Balance {
-                resource_idx,
-                formula,
-            } = &g.kind
-            {
-                let raw = match formula {
-                    BalanceFormula::Squares | BalanceFormula::Concentrate => continue,
-                    BalanceFormula::Max => {
-                        let mut mx = 0.0_f64;
-                        for t in 0..model.num_targets() {
-                            if model.drained[t] {
-                                continue;
-                            }
-                            let cap = model.target_capacity[t * nr + *resource_idx];
-                            if cap > 0.0 {
-                                mx = mx.max(self.target_used[t * nr + *resource_idx] / cap);
-                            }
-                        }
-                        mx
-                    }
-                    BalanceFormula::Linear => {
-                        let mut sum = 0.0_f64;
-                        let mut cnt = 0usize;
-                        for t in 0..model.num_targets() {
-                            if model.drained[t] {
-                                continue;
-                            }
-                            let cap = model.target_capacity[t * nr + *resource_idx];
-                            if cap > 0.0 {
-                                sum += self.target_used[t * nr + *resource_idx] / cap;
-                                cnt += 1;
-                            }
-                        }
-                        if cnt == 0 {
-                            0.0
-                        } else {
-                            let mean = sum / (cnt as f64);
-                            let mut dev = 0.0_f64;
+            match &g.kind {
+                CompiledGoalKind::PeakQuotaUtilization => {
+                    out[g.tier_idx] += self.peak_quota_utilization(model) * g.weight;
+                }
+                CompiledGoalKind::Balance {
+                    resource_idx,
+                    formula,
+                } => {
+                    let raw = match formula {
+                        BalanceFormula::Squares | BalanceFormula::Concentrate => continue,
+                        BalanceFormula::Max => {
+                            let mut mx = 0.0_f64;
                             for t in 0..model.num_targets() {
                                 if model.drained[t] {
                                     continue;
                                 }
                                 let cap = model.target_capacity[t * nr + *resource_idx];
                                 if cap > 0.0 {
-                                    dev += (self.target_used[t * nr + *resource_idx] / cap - mean)
-                                        .abs();
+                                    mx = mx.max(self.target_used[t * nr + *resource_idx] / cap);
                                 }
                             }
-                            dev
+                            mx
                         }
-                    }
-                };
-                out[g.tier_idx] += raw * g.weight;
+                        BalanceFormula::Linear => {
+                            let mut sum = 0.0_f64;
+                            let mut cnt = 0usize;
+                            for t in 0..model.num_targets() {
+                                if model.drained[t] {
+                                    continue;
+                                }
+                                let cap = model.target_capacity[t * nr + *resource_idx];
+                                if cap > 0.0 {
+                                    sum += self.target_used[t * nr + *resource_idx] / cap;
+                                    cnt += 1;
+                                }
+                            }
+                            if cnt == 0 {
+                                0.0
+                            } else {
+                                let mean = sum / (cnt as f64);
+                                let mut dev = 0.0_f64;
+                                for t in 0..model.num_targets() {
+                                    if model.drained[t] {
+                                        continue;
+                                    }
+                                    let cap = model.target_capacity[t * nr + *resource_idx];
+                                    if cap > 0.0 {
+                                        dev += (self.target_used[t * nr + *resource_idx] / cap
+                                            - mean)
+                                            .abs();
+                                    }
+                                }
+                                dev
+                            }
+                        }
+                    };
+                    out[g.tier_idx] += raw * g.weight;
+                }
+                _ => {}
             }
         }
+    }
+
+    /// Exact peak utilization `max_q (quota_used[q] / limit[q])` across all quotas with a positive
+    /// finite limit. Returns `0.0` if there are no such quotas.
+    #[inline]
+    pub fn peak_quota_utilization(&self, model: &CompiledModel) -> f64 {
+        let mut mx = 0.0_f64;
+        for (&used, &inv_lim) in self.quota_used.iter().zip(model.quota_inv_limit.iter()) {
+            if inv_lim > 0.0 {
+                let u = used * inv_lim;
+                if u > mx {
+                    mx = u;
+                }
+            }
+        }
+        mx
+    }
+
+    /// Exact $O(|Q(u, t)|)$ delta of the shifted Log-Sum-Exp potential
+    /// $S_\beta(x) = \sum_{q: L_q > 0} \exp(\operatorname{clamp}(\beta_{\text{eff}} (\rho_q(x) - \rho_{\text{ref}}), -60, 60))$
+    /// when adding fraction `frac` (positive or negative) of unit `u` onto target `t`.
+    #[inline]
+    pub fn delta_quota_lse(
+        &self,
+        model: &CompiledModel,
+        u: usize,
+        t: usize,
+        frac: f64,
+        beta_eff: f64,
+        rho_ref: f64,
+    ) -> f64 {
+        let mut delta = 0.0_f64;
+        model.for_each_matching_quota(u, t, |q, resource_idx, _limit, _soft| {
+            let inv_lim = model.quota_inv_limit[q];
+            if inv_lim > 0.0 {
+                let inc = match resource_idx {
+                    Some(ri) => model.demand_on(u, t, ri) * frac,
+                    None => frac,
+                };
+                if inc.abs() > 0.0 {
+                    let cur = self.quota_used[q];
+                    let rho_old = cur * inv_lim;
+                    let rho_new = (cur + inc).max(0.0) * inv_lim;
+                    let e_old = (beta_eff * (rho_old - rho_ref)).clamp(-60.0, 60.0).exp();
+                    let e_new = (beta_eff * (rho_new - rho_ref)).clamp(-60.0, 60.0).exp();
+                    delta += e_new - e_old;
+                }
+            }
+        });
+        delta
+    }
+
+    /// Exact $O(|Q(u, t_{\text{from}})| + |Q(u, t_{\text{to}})|)$ delta of the shifted Log-Sum-Exp
+    /// potential when transferring fraction `df` of unit `u` from `t_from` to `t_to`, accurately
+    /// cancelling/combining quotas shared by both targets.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn delta_quota_lse_transfer(
+        &self,
+        model: &CompiledModel,
+        u: usize,
+        t_from: usize,
+        t_to: usize,
+        df: f64,
+        beta_eff: f64,
+        rho_ref: f64,
+        scratch: &mut Vec<(usize, f64)>,
+    ) -> f64 {
+        if df.abs() <= EPSILON || t_from == t_to {
+            return 0.0;
+        }
+        scratch.clear();
+        model.for_each_matching_quota(u, t_from, |q, resource_idx, _limit, _soft| {
+            let inv_lim = model.quota_inv_limit[q];
+            if inv_lim > 0.0 {
+                let dec = match resource_idx {
+                    Some(ri) => model.demand_on(u, t_from, ri) * df,
+                    None => df,
+                };
+                if dec.abs() > 0.0 {
+                    scratch.push((q, -dec));
+                }
+            }
+        });
+        model.for_each_matching_quota(u, t_to, |q, resource_idx, _limit, _soft| {
+            let inv_lim = model.quota_inv_limit[q];
+            if inv_lim > 0.0 {
+                let inc = match resource_idx {
+                    Some(ri) => model.demand_on(u, t_to, ri) * df,
+                    None => df,
+                };
+                if inc.abs() > 0.0 {
+                    if let Some(entry) = scratch.iter_mut().find(|(eq, _)| *eq == q) {
+                        entry.1 += inc;
+                    } else {
+                        scratch.push((q, inc));
+                    }
+                }
+            }
+        });
+        let mut delta = 0.0_f64;
+        for &(q, net_inc) in scratch.iter() {
+            if net_inc.abs() <= EPSILON {
+                continue;
+            }
+            let inv_lim = model.quota_inv_limit[q];
+            let cur = self.quota_used[q];
+            let rho_old = cur * inv_lim;
+            let rho_new = (cur + net_inc).max(0.0) * inv_lim;
+            let e_old = (beta_eff * (rho_old - rho_ref)).clamp(-60.0, 60.0).exp();
+            let e_new = (beta_eff * (rho_new - rho_ref)).clamp(-60.0, 60.0).exp();
+            delta += e_new - e_old;
+        }
+        delta
     }
 
     /// Evaluates the full [`TieredScore`] of the current assignment state.

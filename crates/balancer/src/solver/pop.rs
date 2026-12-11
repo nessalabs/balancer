@@ -54,6 +54,7 @@ fn can_use_zero_copy(model: &CompiledModel) -> bool {
             g.kind,
             CompiledGoalKind::ConsistentHash { .. }
                 | CompiledGoalKind::QuotaOverage
+                | CompiledGoalKind::PeakQuotaUtilization
                 | CompiledGoalKind::MovedResource { .. }
         )
     }) {
@@ -423,6 +424,7 @@ fn solve_shard_zero_copy(
                     CompiledGoalKind::ConsistentHash { .. }
                     | CompiledGoalKind::Balance { .. }
                     | CompiledGoalKind::QuotaOverage
+                    | CompiledGoalKind::PeakQuotaUtilization
                     | CompiledGoalKind::MovedResource { .. } => 0.0,
                 };
                 cand_score[g.tier_idx] += delta * g.weight;

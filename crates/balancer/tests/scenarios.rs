@@ -3175,6 +3175,213 @@ fn local_search_phase_a_unfreezes_split_units_to_reach_feasibility() {
     assert_eq!(sol.assignments.get("u1").map(String::as_str), Some("t1"));
 }
 
+#[test]
+fn peak_quota_utilization_homotopy_atomic_split_and_quantum() {
+    use balancer::{
+        ConstraintSpec, GoalSpec, LabelExpr, LocalSearchEngine, Problem, SolveMode, SolveStatus,
+        TargetTier,
+    };
+
+    // 1. Atomic minimax across two overlapping quotas:
+    //    4 units of demand 25 each; t0 hits q0 (cap 100), t1 hits q1 (cap 100).
+    //    Optimal atomic peak utilization = 50 / 100 = 0.50.
+    let mut b_atom = Problem::builder()
+        .mode(SolveMode::PlacePending)
+        .target("t0")
+        .capacity([("mbps", 1000.0)])
+        .label("q0", true)
+        .done()
+        .target("t1")
+        .capacity([("mbps", 1000.0)])
+        .label("q1", true)
+        .done();
+    for i in 0..4 {
+        b_atom = b_atom
+            .unit(format!("u{i}"))
+            .demand([("mbps", 25.0)])
+            .done();
+    }
+    let prob_atom = b_atom
+        .constraint(ConstraintSpec::Quota {
+            where_unit: vec![],
+            where_target: vec![LabelExpr::eq("q0", true)],
+            resource: "mbps".to_string(),
+            max_absolute: Some(100.0),
+            max_share: None,
+            soft: true,
+        })
+        .constraint(ConstraintSpec::Quota {
+            where_unit: vec![],
+            where_target: vec![LabelExpr::eq("q1", true)],
+            resource: "mbps".to_string(),
+            max_absolute: Some(100.0),
+            max_share: None,
+            soft: true,
+        })
+        .goal(GoalSpec::peak_quota_utilization().priority(0))
+        .build();
+
+    let sol_atom = LocalSearchEngine
+        .solve(&prob_atom, Budget::millis(1000))
+        .unwrap();
+    assert_eq!(sol_atom.status, SolveStatus::Feasible);
+    assert!(sol_atom.violations.is_empty());
+    let peak_atom = sol_atom
+        .objective
+        .tiers
+        .get(&0)
+        .copied()
+        .unwrap_or(f64::INFINITY);
+    assert!(
+        (peak_atom - 0.5).abs() < 1e-6,
+        "expected atomic peak 0.5, got {peak_atom}"
+    );
+
+    // 2. Continuous splittable minimax on asymmetric capacities:
+    //    1 splittable unit of demand 100; q0 has cap 100, q1 has cap 300.
+    //    Exact LP optimum: 25 on t0 (25/100 = 0.25), 75 on t1 (75/300 = 0.25) -> peak = 0.25.
+    let prob_split = Problem::builder()
+        .mode(SolveMode::PlacePending)
+        .target("t0")
+        .capacity([("mbps", 1000.0)])
+        .label("q0", true)
+        .done()
+        .target("t1")
+        .capacity([("mbps", 1000.0)])
+        .label("q1", true)
+        .done()
+        .unit("u0")
+        .demand([("mbps", 100.0)])
+        .splittable(true)
+        .done()
+        .constraint(ConstraintSpec::Quota {
+            where_unit: vec![],
+            where_target: vec![LabelExpr::eq("q0", true)],
+            resource: "mbps".to_string(),
+            max_absolute: Some(100.0),
+            max_share: None,
+            soft: true,
+        })
+        .constraint(ConstraintSpec::Quota {
+            where_unit: vec![],
+            where_target: vec![LabelExpr::eq("q1", true)],
+            resource: "mbps".to_string(),
+            max_absolute: Some(300.0),
+            max_share: None,
+            soft: true,
+        })
+        .goal(GoalSpec::peak_quota_utilization().priority(0))
+        .build();
+
+    let sol_split = LocalSearchEngine
+        .solve(&prob_split, Budget::millis(1000))
+        .unwrap();
+    assert_eq!(sol_split.status, SolveStatus::Feasible);
+    assert!(sol_split.violations.is_empty());
+    let peak_split = sol_split
+        .objective
+        .tiers
+        .get(&0)
+        .copied()
+        .unwrap_or(f64::INFINITY);
+    assert!(
+        peak_split <= 0.255,
+        "expected continuous split peak <= 0.255 (LP=0.25), got {peak_split}"
+    );
+
+    // 3. Discrete quantum_denominator=16 splittable minimax + higher-priority LastResort tier:
+    //    t0 (Primary, q0 cap 100), t1 (Primary, q1 cap 300), t2 (LastResort, q2 cap 1000).
+    //    Tier 0 = LastResort (must NOT use t2 even though t2 would lower peak to 0.10!),
+    //    Tier 1 = PeakQuotaUtilization (exact 1/16 optimum on {t0, t1} is 4/16 on t0, 12/16 on t1 -> 0.25).
+    let prob_q = Problem::builder()
+        .mode(SolveMode::PlacePending)
+        .target("t0")
+        .tier(TargetTier::Primary)
+        .capacity([("mbps", 1000.0)])
+        .label("q0", true)
+        .done()
+        .target("t1")
+        .tier(TargetTier::Primary)
+        .capacity([("mbps", 1000.0)])
+        .label("q1", true)
+        .done()
+        .target("t2")
+        .tier(TargetTier::LastResort)
+        .capacity([("mbps", 1000.0)])
+        .label("q2", true)
+        .done()
+        .unit("u0")
+        .demand([("mbps", 100.0)])
+        .split_max_parts(2)
+        .split_quantum_denominator(16)
+        .done()
+        .constraint(ConstraintSpec::Quota {
+            where_unit: vec![],
+            where_target: vec![LabelExpr::eq("q0", true)],
+            resource: "mbps".to_string(),
+            max_absolute: Some(100.0),
+            max_share: None,
+            soft: true,
+        })
+        .constraint(ConstraintSpec::Quota {
+            where_unit: vec![],
+            where_target: vec![LabelExpr::eq("q1", true)],
+            resource: "mbps".to_string(),
+            max_absolute: Some(300.0),
+            max_share: None,
+            soft: true,
+        })
+        .constraint(ConstraintSpec::Quota {
+            where_unit: vec![],
+            where_target: vec![LabelExpr::eq("q2", true)],
+            resource: "mbps".to_string(),
+            max_absolute: Some(1000.0),
+            max_share: None,
+            soft: true,
+        })
+        .goal(GoalSpec::last_resort().priority(0))
+        .goal(GoalSpec::peak_quota_utilization().priority(1))
+        .build();
+
+    let sol_q = LocalSearchEngine
+        .solve(&prob_q, Budget::millis(1000))
+        .unwrap();
+    assert_eq!(sol_q.status, SolveStatus::Feasible);
+    assert!(sol_q.violations.is_empty());
+    let tier0 = sol_q
+        .objective
+        .tiers
+        .get(&0)
+        .copied()
+        .unwrap_or(f64::INFINITY);
+    let tier1 = sol_q
+        .objective
+        .tiers
+        .get(&1)
+        .copied()
+        .unwrap_or(f64::INFINITY);
+    assert!(
+        tier0 <= 1e-9,
+        "higher-priority LastResort tier was violated: tier0={tier0}, splits={:?}",
+        sol_q.split_assignments
+    );
+    assert!(
+        (tier1 - 0.25).abs() < 1e-6,
+        "expected quantized 1/16 peak 0.25, got {tier1}, splits={:?}",
+        sol_q.split_assignments
+    );
+    let parts = sol_q.split_assignments.get("u0").expect("expected split");
+    for p in parts {
+        let ticks = (p.fraction * 16.0).round();
+        assert!(
+            (p.fraction - ticks / 16.0).abs() < 1e-6,
+            "part fraction {} not on 1/16 grid",
+            p.fraction
+        );
+    }
+}
+
+
 
 
 
