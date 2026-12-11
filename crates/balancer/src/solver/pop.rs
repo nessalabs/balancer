@@ -69,6 +69,7 @@ fn can_use_zero_copy(model: &CompiledModel) -> bool {
             CompiledConstraint::Spread { .. }
             | CompiledConstraint::Colocate { .. }
             | CompiledConstraint::Depend { .. }
+            | CompiledConstraint::MaxDistinctGroups { .. }
             | CompiledConstraint::MaxChurn { .. } => return false,
             _ => {}
         }
@@ -83,6 +84,9 @@ fn has_cross_shard_constraints(model: &CompiledModel, k: usize) -> bool {
             CompiledConstraint::Spread { .. }
             | CompiledConstraint::Colocate { .. }
             | CompiledConstraint::Depend { .. } => return true,
+            CompiledConstraint::MaxDistinctGroups { loc_name, .. } if loc_name != "target" => {
+                return true;
+            }
             CompiledConstraint::MaxChurn {
                 max_total_moves: Some(m),
                 ..

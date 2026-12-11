@@ -514,6 +514,20 @@ pub fn verify_independent_full(
     }
 
     // 2. Problem-level constraints.
+    // Unified occupancy view covering both atomic assignments and split parts so placement
+    // constraints (Require, Spread, Colocate, Depend, MaxDistinctGroups) never miss split units.
+    let mut occupancies: Vec<(&str, &str)> = Vec::with_capacity(
+        assignments.len() + split_assignments.values().map(Vec::len).sum::<usize>(),
+    );
+    for (u_name, t_name) in assignments {
+        occupancies.push((u_name.as_str(), t_name.as_str()));
+    }
+    for (u_name, parts) in split_assignments {
+        for part in parts {
+            occupancies.push((u_name.as_str(), part.target.as_str()));
+        }
+    }
+
     for constraint in &problem.constraints {
         match constraint {
             ConstraintSpec::Capacity {
@@ -683,7 +697,7 @@ pub fn verify_independent_full(
                 where_unit,
                 require_target,
             } => {
-                for (u_name, t_name) in assignments {
+                for &(u_name, t_name) in &occupancies {
                     if let (Some(u_spec), Some(t_spec)) =
                         (problem.units.get(u_name), problem.targets.get(t_name))
                         && where_unit.iter().all(|expr| expr.matches(u_name, u_spec))
@@ -724,9 +738,9 @@ pub fn verify_independent_full(
 
                 if let Some(max_t) = max_per_target {
                     let mut counts: BTreeMap<(&str, String), usize> = BTreeMap::new();
-                    for (u_name, t_name) in assignments {
+                    for &(u_name, t_name) in &occupancies {
                         if let Some(bucket) = bucket_for(u_name) {
-                            *counts.entry((t_name.as_str(), bucket)).or_insert(0) += 1;
+                            *counts.entry((t_name, bucket)).or_insert(0) += 1;
                         }
                     }
                     for ((t_name, bucket), count) in counts {
@@ -744,7 +758,7 @@ pub fn verify_independent_full(
                     && (on_target_label.is_some() || scope.is_some())
                 {
                     let mut counts: BTreeMap<(String, String), usize> = BTreeMap::new();
-                    for (u_name, t_name) in assignments {
+                    for &(u_name, t_name) in &occupancies {
                         let Some(bucket) = bucket_for(u_name) else {
                             continue;
                         };
@@ -782,7 +796,7 @@ pub fn verify_independent_full(
                 {
                     let mut bucket_locs: BTreeMap<String, std::collections::BTreeSet<String>> =
                         BTreeMap::new();
-                    for (u_name, t_name) in assignments {
+                    for &(u_name, t_name) in &occupancies {
                         let Some(bucket) = bucket_for(u_name) else {
                             continue;
                         };
@@ -822,7 +836,7 @@ pub fn verify_independent_full(
                     dependencies.iter().map(|(a, _)| a.as_str()).collect();
                 let mut group_scopes: BTreeMap<&str, std::collections::BTreeSet<&str>> =
                     BTreeMap::new();
-                for (u_name, t_name) in assignments {
+                for &(u_name, t_name) in &occupancies {
                     if let (Some(u_spec), Some(t_spec)) =
                         (problem.units.get(u_name), problem.targets.get(t_name))
                         && let Some(g_val) = u_spec.groups.get(group)
@@ -866,7 +880,7 @@ pub fn verify_independent_full(
             } => {
                 let rule_label = group.as_deref().unwrap_or("where_unit");
                 let mut bucket_locations: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-                for (u_name, t_name) in assignments {
+                for &(u_name, t_name) in &occupancies {
                     let Some(u_spec) = problem.units.get(u_name) else {
                         continue;
                     };
@@ -917,7 +931,7 @@ pub fn verify_independent_full(
                             }
                         }
                     } else {
-                        t_name.clone()
+                        t_name.to_string()
                     };
                     bucket_locations.entry(bucket).or_default().insert(loc);
                 }
@@ -936,8 +950,8 @@ pub fn verify_independent_full(
             }
             ConstraintSpec::Drain { targets } => {
                 let drained_set: BTreeSet<&str> = targets.iter().map(String::as_str).collect();
-                for (u_name, t_name) in assignments {
-                    if drained_set.contains(t_name.as_str()) {
+                for &(u_name, t_name) in &occupancies {
+                    if drained_set.contains(t_name) {
                         violations.push(ConstraintViolation {
                             kind: "drain".to_string(),
                             detail: format!(
@@ -1126,6 +1140,64 @@ pub fn verify_independent_full(
                         kind: "quota".to_string(),
                         detail: format!("quota({resource}) exceeded: {used:.2} > {limit:.2}"),
                     });
+                }
+            }
+            ConstraintSpec::MaxDistinctGroups {
+                group,
+                where_unit,
+                scope,
+                on_target_label,
+                max_distinct,
+            } => {
+                let mut loc_groups: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+                for &(u_name, t_name) in &occupancies {
+                    let Some(u_spec) = problem.units.get(u_name) else {
+                        continue;
+                    };
+                    if !where_unit.iter().all(|expr| expr.matches(u_name, u_spec)) {
+                        continue;
+                    }
+                    let Some(g_val) = u_spec
+                        .groups
+                        .get(group)
+                        .cloned()
+                        .or_else(|| u_spec.labels.get(group).map(ToString::to_string))
+                    else {
+                        continue;
+                    };
+                    let loc = if let Some(lbl) = on_target_label {
+                        problem
+                            .targets
+                            .get(t_name)
+                            .and_then(|t| t.labels.get(lbl))
+                            .map(ToString::to_string)
+                    } else if let Some(s_key) = scope {
+                        problem
+                            .targets
+                            .get(t_name)
+                            .and_then(|t| t.scopes.get(s_key))
+                            .cloned()
+                    } else {
+                        Some(t_name.to_string())
+                    };
+                    if let Some(loc_val) = loc {
+                        loc_groups.entry(loc_val).or_default().insert(g_val);
+                    }
+                }
+                let loc_name = on_target_label
+                    .as_deref()
+                    .or(scope.as_deref())
+                    .unwrap_or("target");
+                for (loc_val, groups_present) in loc_groups {
+                    if groups_present.len() > *max_distinct {
+                        violations.push(ConstraintViolation {
+                            kind: "max_distinct_groups".to_string(),
+                            detail: format!(
+                                "{loc_name}={loc_val} has {} distinct '{group}' values (max {max_distinct})",
+                                groups_present.len()
+                            ),
+                        });
+                    }
                 }
             }
         }

@@ -614,6 +614,24 @@ pub enum ConstraintSpec {
         #[serde(default)]
         soft: bool,
     },
+    /// Caps the number of distinct unit `group` values (e.g. tenants, services) that may share
+    /// a single target, scope item, or target label value. Unlike `Capacity` or `Quota`, a second
+    /// unit of a group already present in the scope costs 0 distinct groups.
+    MaxDistinctGroups {
+        /// Unit group key (`groups[key]`, or `labels[key]` if absent from `groups`).
+        group: String,
+        #[serde(default)]
+        where_unit: Vec<UnitExpr>,
+        /// Optional target scope key (e.g. `"rack"`). If both `scope` and `on_target_label`
+        /// are omitted, the cap applies per individual target.
+        #[serde(default)]
+        scope: Option<String>,
+        /// Optional target label key (e.g. `"zone"`).
+        #[serde(default)]
+        on_target_label: Option<String>,
+        /// Maximum distinct group values allowed per target/scope (`>= 1`).
+        max_distinct: usize,
+    },
 }
 
 /// Cap on total resource demand moved across already-assigned units in a single solve.
@@ -646,8 +664,10 @@ pub enum BalanceFormula {
     Max,
 }
 
-/// Tiered optimization objective. Lower `priority` tiers always win lexicographically;
-/// `weight` trades off goals within the same priority tier.
+/// Tiered optimization objective. Lower `priority` tiers always win strictly lexicographically:
+/// a goal in a lower-priority tier only breaks ties in higher-priority tiers, so tuning its
+/// `weight` has zero effect whenever a higher-priority tier differs. To trade off two goals
+/// continuously, place them in the same priority tier with relative `weight`s.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct GoalSpec {
     #[serde(default)]

@@ -1851,5 +1851,486 @@ fn inverted_quota_index_handles_per_target_and_global_target_quotas() {
     assert_eq!(sol.assignments.len(), 400);
 }
 
+#[test]
+fn split_path_enforces_spread_colocate_depend_and_verifier_catches_illegal_splits() {
+    use balancer::verifier::{verify_independent_full, SplitPart};
+    use balancer::{ConstraintSpec, LocalSearchEngine, SolveMode};
+    use std::collections::BTreeMap;
+
+    // 1. Spread (max_per_target=1) + splittable unit + existing atomic unit in same group:
+    //    t0 already holds atomic unit `u_atom` (group=svc:A). Splittable `u_big` (group=svc:A)
+    //    must NOT place a split part on t0, and must split across t1 and t2 instead.
+    let spread_prob = Problem::builder()
+        .mode(SolveMode::PlacePending)
+        .target("t0")
+        .capacity([("gbps", 100.0)])
+        .done()
+        .target("t1")
+        .capacity([("gbps", 60.0)])
+        .done()
+        .target("t2")
+        .capacity([("gbps", 60.0)])
+        .done()
+        .unit("u_atom")
+        .demand([("gbps", 10.0)])
+        .group("svc", "A")
+        .assigned("t0")
+        .pinned(true)
+        .done()
+        .unit("u_big")
+        .demand([("gbps", 90.0)])
+        .group("svc", "A")
+        .splittable(true)
+        .done()
+        .capacity_limit("gbps", 1.0)
+        .spread_per_target("svc", 1)
+        .build();
+
+    for engine in [
+        Box::new(GreedyEngine) as Box<dyn Solver>,
+        Box::new(LocalSearchEngine),
+    ] {
+        let sol = engine.solve(&spread_prob, Budget::millis(1000)).unwrap();
+        assert_eq!(sol.status, SolveStatus::Feasible);
+        assert!(sol.violations.is_empty(), "violations: {:?}", sol.violations);
+        let parts = sol
+            .split_assignments
+            .get("u_big")
+            .expect("u_big should be split");
+        assert!(
+            parts.iter().all(|p| p.target != "t0"),
+            "split part illegally landed on t0: {parts:?}"
+        );
+    }
+
+    // Independent verifier must catch a hand-crafted illegal split violating Spread.
+    let mut bad_assign = BTreeMap::new();
+    bad_assign.insert("u_atom".to_string(), "t0".to_string());
+    let mut bad_splits = BTreeMap::new();
+    bad_splits.insert(
+        "u_big".to_string(),
+        vec![
+            SplitPart {
+                target: "t0".to_string(),
+                fraction: 0.5,
+            },
+            SplitPart {
+                target: "t1".to_string(),
+                fraction: 0.5,
+            },
+        ],
+    );
+    let spread_viols = verify_independent_full(&spread_prob, &bad_assign, &bad_splits);
+    assert!(
+        spread_viols.iter().any(|v| v.kind == "spread"),
+        "verifier failed to catch split Spread violation: {spread_viols:?}"
+    );
+
+    // 2. Scope-level Colocate: `u_anchor` is pinned in rack r1; `u_big` must split ONLY
+    //    across targets inside rack r1 (t0, t1), never spilling into rack r2 (t2).
+    let colocate_prob = Problem::builder()
+        .mode(SolveMode::PlacePending)
+        .target("t0")
+        .capacity([("gbps", 60.0)])
+        .scope("rack", "r1")
+        .done()
+        .target("t1")
+        .capacity([("gbps", 60.0)])
+        .scope("rack", "r1")
+        .done()
+        .target("t2")
+        .capacity([("gbps", 100.0)])
+        .scope("rack", "r2")
+        .done()
+        .unit("u_anchor")
+        .demand([("gbps", 10.0)])
+        .group("job", "J1")
+        .assigned("t0")
+        .pinned(true)
+        .done()
+        .unit("u_big")
+        .demand([("gbps", 80.0)])
+        .group("job", "J1")
+        .splittable(true)
+        .done()
+        .capacity_limit("gbps", 1.0)
+        .constraint(ConstraintSpec::Colocate {
+            group: Some("job".to_string()),
+            where_unit: vec![],
+            scope: Some("rack".to_string()),
+            on_target_label: None,
+        })
+        .build();
+
+    let sol = GreedyEngine
+        .solve(&colocate_prob, Budget::millis(1000))
+        .unwrap();
+    assert_eq!(sol.status, SolveStatus::Feasible);
+    assert!(sol.violations.is_empty(), "violations: {:?}", sol.violations);
+    let parts = sol.split_assignments.get("u_big").unwrap();
+    assert!(parts.iter().all(|p| p.target == "t0" || p.target == "t1"));
+
+    // Independent verifier must catch a split that crosses Colocate scopes.
+    let mut bad_coloc_assign = BTreeMap::new();
+    bad_coloc_assign.insert("u_anchor".to_string(), "t0".to_string());
+    let mut bad_coloc_splits = BTreeMap::new();
+    bad_coloc_splits.insert(
+        "u_big".to_string(),
+        vec![
+            SplitPart {
+                target: "t1".to_string(),
+                fraction: 0.5,
+            },
+            SplitPart {
+                target: "t2".to_string(),
+                fraction: 0.5,
+            },
+        ],
+    );
+    let coloc_viols =
+        verify_independent_full(&colocate_prob, &bad_coloc_assign, &bad_coloc_splits);
+    assert!(
+        coloc_viols.iter().any(|v| v.kind == "colocate"),
+        "verifier failed to catch split Colocate violation: {coloc_viols:?}"
+    );
+
+    // 3. Depend: `app` depends on `db` in scope `zone`. `db` is pinned only in z1.
+    //    Splittable `app_big` must split inside z1 (t0, t1), never in z2 (t2).
+    let depend_prob = Problem::builder()
+        .mode(SolveMode::PlacePending)
+        .target("t0")
+        .capacity([("gbps", 60.0)])
+        .scope("zone", "z1")
+        .done()
+        .target("t1")
+        .capacity([("gbps", 60.0)])
+        .scope("zone", "z1")
+        .done()
+        .target("t2")
+        .capacity([("gbps", 100.0)])
+        .scope("zone", "z2")
+        .done()
+        .unit("db1")
+        .demand([("gbps", 10.0)])
+        .group("role", "db")
+        .assigned("t0")
+        .pinned(true)
+        .done()
+        .unit("app_big")
+        .demand([("gbps", 80.0)])
+        .group("role", "app")
+        .splittable(true)
+        .done()
+        .capacity_limit("gbps", 1.0)
+        .constraint(ConstraintSpec::Depend {
+            group: "role".to_string(),
+            scope: "zone".to_string(),
+            dependencies: vec![("app".to_string(), "db".to_string())],
+        })
+        .build();
+
+    let sol = GreedyEngine
+        .solve(&depend_prob, Budget::millis(1000))
+        .unwrap();
+    assert_eq!(sol.status, SolveStatus::Feasible);
+    assert!(sol.violations.is_empty(), "violations: {:?}", sol.violations);
+    let parts = sol.split_assignments.get("app_big").unwrap();
+    assert!(parts.iter().all(|p| p.target == "t0" || p.target == "t1"));
+
+    let mut bad_dep_assign = BTreeMap::new();
+    bad_dep_assign.insert("db1".to_string(), "t0".to_string());
+    let mut bad_dep_splits = BTreeMap::new();
+    bad_dep_splits.insert(
+        "app_big".to_string(),
+        vec![
+            SplitPart {
+                target: "t1".to_string(),
+                fraction: 0.5,
+            },
+            SplitPart {
+                target: "t2".to_string(),
+                fraction: 0.5,
+            },
+        ],
+    );
+    let dep_viols = verify_independent_full(&depend_prob, &bad_dep_assign, &bad_dep_splits);
+    assert!(
+        dep_viols.iter().any(|v| v.kind == "depend"),
+        "verifier failed to catch split Depend violation: {dep_viols:?}"
+    );
+}
+
+#[test]
+fn atomic_placement_respects_existing_split_occupancies() {
+    use balancer::{GoalSpec, LocalSearchEngine, SolveMode};
+
+    // `u_big` (priority 10, demand 90) is placed FIRST and splits across t0 and t1.
+    // `u_small` (priority 1, demand 10, atomic, same group svc=A) is placed SECOND.
+    // With `spread_per_target("svc", 1)`, `u_small` MUST see that `u_big` already occupies
+    // both t0 and t1, so `u_small` MUST land on t2 (never t0 or t1).
+    let problem = Problem::builder()
+        .mode(SolveMode::PlacePending)
+        .target("t0")
+        .capacity([("gbps", 60.0)])
+        .done()
+        .target("t1")
+        .capacity([("gbps", 60.0)])
+        .done()
+        .target("t2")
+        .capacity([("gbps", 30.0)])
+        .done()
+        .unit("u_big")
+        .demand([("gbps", 90.0)])
+        .group("svc", "A")
+        .priority(10)
+        .splittable(true)
+        .done()
+        .unit("u_small")
+        .demand([("gbps", 10.0)])
+        .group("svc", "A")
+        .priority(1)
+        .prefer_target("t0", 100.0)
+        .prefer_target("t1", 90.0)
+        .done()
+        .capacity_limit("gbps", 1.0)
+        .spread_per_target("svc", 1)
+        .goal(GoalSpec::affinity().priority(0))
+        .build();
+
+    for engine in [
+        Box::new(GreedyEngine) as Box<dyn Solver>,
+        Box::new(LocalSearchEngine),
+    ] {
+        let sol = engine.solve(&problem, Budget::millis(1000)).unwrap();
+        assert_eq!(sol.status, SolveStatus::Feasible);
+        assert!(sol.violations.is_empty(), "violations: {:?}", sol.violations);
+        assert_eq!(
+            sol.assignments.get("u_small").map(String::as_str),
+            Some("t2"),
+            "atomic u_small ignored split occupancy on t0/t1: {:?}",
+            sol.assignments
+        );
+    }
+}
+
+#[test]
+fn split_search_finds_non_prefix_compatible_subset() {
+    use balancer::{ConstraintSpec, GoalSpec, LocalSearchEngine, SolveMode};
+
+    // Customer repro 2.1(4):
+    // t0 (rack r1, cap 60) and t1 (rack r1, cap 60) have highest affinity for `u_big`,
+    // while t2 (rack r2, cap 60) has lowest affinity.
+    // `Spread { scope: "rack", max_per_scope: 1 }` forbids placing 2 parts in r1, so the ranked
+    // prefix `[t0, t1]` is illegal, whereas the non-prefix subset `{t0, t2}` is legal and feasible.
+    let problem = Problem::builder()
+        .mode(SolveMode::PlacePending)
+        .target("t0")
+        .capacity([("gbps", 60.0)])
+        .scope("rack", "r1")
+        .done()
+        .target("t1")
+        .capacity([("gbps", 60.0)])
+        .scope("rack", "r1")
+        .done()
+        .target("t2")
+        .capacity([("gbps", 60.0)])
+        .scope("rack", "r2")
+        .done()
+        .unit("u_big")
+        .demand([("gbps", 90.0)])
+        .group("svc", "A")
+        .splittable(true)
+        .prefer_target("t0", 100.0)
+        .prefer_target("t1", 90.0)
+        .prefer_target("t2", 10.0)
+        .done()
+        .capacity_limit("gbps", 1.0)
+        .constraint(ConstraintSpec::Spread {
+            group: Some("svc".to_string()),
+            where_unit: vec![],
+            max_per_target: None,
+            scope: Some("rack".to_string()),
+            on_target_label: None,
+            max_per_scope: Some(1),
+            min_scopes: None,
+        })
+        .goal(GoalSpec::affinity().priority(0))
+        .build();
+
+    for engine in [
+        Box::new(GreedyEngine) as Box<dyn Solver>,
+        Box::new(LocalSearchEngine),
+    ] {
+        let sol = engine.solve(&problem, Budget::millis(1000)).unwrap();
+        assert_eq!(
+            sol.status,
+            SolveStatus::Feasible,
+            "feasible non-prefix split was reported {:?}",
+            sol.status
+        );
+        assert!(sol.violations.is_empty(), "violations: {:?}", sol.violations);
+        let parts = sol
+            .split_assignments
+            .get("u_big")
+            .expect("u_big must be split");
+        assert_eq!(parts.len(), 2);
+        let has_r1 = parts.iter().any(|p| p.target == "t0" || p.target == "t1");
+        let has_r2 = parts.iter().any(|p| p.target == "t2");
+        assert!(has_r1 && has_r2, "expected one part per rack: {parts:?}");
+    }
+}
+
+#[test]
+fn max_distinct_groups_per_target_and_per_scope_atomic_and_split() {
+    use balancer::verifier::{verify_independent_full, SplitPart};
+    use balancer::{CompiledModel, GoalSpec, LocalSearchEngine, SolveMode};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    // 2 racks (r1 has t0, t1; r2 has t2, t3), max 2 distinct tenants per rack.
+    // 3 units of tenant A + 3 units of tenant B + 2 units of tenant C + 1 splittable unit of tenant D.
+    // All 3 units of A and all 3 units of B can share r1 (2nd/3rd units of an existing tenant
+    // add 0 distinct groups!), while C and D share r2.
+    let mut b = Problem::builder()
+        .mode(SolveMode::PlacePending)
+        .target("t0")
+        .capacity([("gbps", 100.0)])
+        .scope("rack", "r1")
+        .done()
+        .target("t1")
+        .capacity([("gbps", 100.0)])
+        .scope("rack", "r1")
+        .done()
+        .target("t2")
+        .capacity([("gbps", 60.0)])
+        .scope("rack", "r2")
+        .done()
+        .target("t3")
+        .capacity([("gbps", 60.0)])
+        .scope("rack", "r2")
+        .done();
+
+    for i in 0..3 {
+        b = b
+            .unit(format!("a{i}"))
+            .demand([("gbps", 20.0)])
+            .group("tenant", "A")
+            .priority(10)
+            .prefer_target("t0", 10.0)
+            .done();
+        b = b
+            .unit(format!("b{i}"))
+            .demand([("gbps", 20.0)])
+            .group("tenant", "B")
+            .priority(10)
+            .prefer_target("t0", 10.0)
+            .done();
+    }
+    for i in 0..2 {
+        b = b
+            .unit(format!("c{i}"))
+            .demand([("gbps", 10.0)])
+            .group("tenant", "C")
+            .priority(5)
+            .prefer_target("t0", 10.0)
+            .done();
+    }
+    // Splittable unit of tenant D (demand 80 > cap 60 on t2/t3, so it MUST split across t2+t3
+    // in r2 — it cannot use r1 because r1 already has tenants A and B).
+    let problem = b
+        .unit("d_big")
+        .demand([("gbps", 80.0)])
+        .group("tenant", "D")
+        .priority(1)
+        .splittable(true)
+        .prefer_target("t0", 100.0)
+        .done()
+        .capacity_limit("gbps", 1.0)
+        .max_distinct_groups_per_scope("tenant", "rack", 2)
+        .goal(GoalSpec::affinity().priority(0))
+        .goal(GoalSpec::balance("gbps", BalanceFormula::Squares).priority(1))
+        .build();
+
+    for engine in [
+        Box::new(GreedyEngine) as Box<dyn Solver>,
+        Box::new(LocalSearchEngine),
+    ] {
+        let sol = engine.solve(&problem, Budget::millis(1000)).unwrap();
+        assert_eq!(
+            sol.status,
+            SolveStatus::Feasible,
+            "unassigned={:?}, violations={:?}, assignments={:?}, splits={:?}",
+            sol.unassigned,
+            sol.violations,
+            sol.assignments,
+            sol.split_assignments
+        );
+        assert!(sol.violations.is_empty(), "violations: {:?}", sol.violations);
+        assert!(sol.split_assignments.contains_key("d_big"));
+
+        // Brute-force check distinct tenants per rack across atomic + split occupancies.
+        let mut by_rack: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        for (u, t) in &sol.assignments {
+            let rack = problem.targets[t].scopes["rack"].as_str();
+            let ten = problem.units[u].groups["tenant"].as_str();
+            by_rack.entry(rack).or_default().insert(ten);
+        }
+        for (u, parts) in &sol.split_assignments {
+            let ten = problem.units[u].groups["tenant"].as_str();
+            for p in parts {
+                let rack = problem.targets[&p.target].scopes["rack"].as_str();
+                by_rack.entry(rack).or_default().insert(ten);
+            }
+        }
+        for (rack, tenants) in &by_rack {
+            assert!(
+                tenants.len() <= 2,
+                "rack {rack} has {} distinct tenants: {tenants:?}",
+                tenants.len()
+            );
+        }
+    }
+
+    // Verifier must catch a hand-crafted split putting tenant D into rack r1 alongside A and B.
+    let mut bad_assign = BTreeMap::new();
+    bad_assign.insert("a0".to_string(), "t0".to_string());
+    bad_assign.insert("b0".to_string(), "t1".to_string());
+    let mut bad_splits = BTreeMap::new();
+    bad_splits.insert(
+        "d_big".to_string(),
+        vec![
+            SplitPart {
+                target: "t0".to_string(),
+                fraction: 0.5,
+            },
+            SplitPart {
+                target: "t2".to_string(),
+                fraction: 0.5,
+            },
+        ],
+    );
+    let mdg_viols = verify_independent_full(&problem, &bad_assign, &bad_splits);
+    assert!(
+        mdg_viols
+            .iter()
+            .any(|v| v.kind == "max_distinct_groups"),
+        "verifier failed to catch split MaxDistinctGroups violation: {mdg_viols:?}"
+    );
+
+    // Compile-time validation: max_distinct = 0 must be rejected.
+    let bad_zero = Problem::builder()
+        .mode(SolveMode::PlacePending)
+        .target("t0")
+        .capacity([("gbps", 100.0)])
+        .done()
+        .unit("u0")
+        .demand([("gbps", 10.0)])
+        .group("tenant", "A")
+        .done()
+        .max_distinct_groups_per_target("tenant", 0)
+        .build();
+    assert!(CompiledModel::compile(bad_zero).is_err());
+}
+
+
 
 

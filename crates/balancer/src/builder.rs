@@ -244,6 +244,35 @@ impl ProblemBuilder {
         })
     }
 
+    pub fn max_distinct_groups_per_target(
+        self,
+        group: impl Into<String>,
+        max_distinct: usize,
+    ) -> Self {
+        self.constraint(ConstraintSpec::MaxDistinctGroups {
+            group: group.into(),
+            where_unit: Vec::new(),
+            scope: None,
+            on_target_label: None,
+            max_distinct,
+        })
+    }
+
+    pub fn max_distinct_groups_per_scope(
+        self,
+        group: impl Into<String>,
+        scope: impl Into<String>,
+        max_distinct: usize,
+    ) -> Self {
+        self.constraint(ConstraintSpec::MaxDistinctGroups {
+            group: group.into(),
+            where_unit: Vec::new(),
+            scope: Some(scope.into()),
+            on_target_label: None,
+            max_distinct,
+        })
+    }
+
     pub fn drain(self, targets: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.constraint(ConstraintSpec::Drain {
             targets: targets.into_iter().map(Into::into).collect(),

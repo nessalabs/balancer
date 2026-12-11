@@ -208,6 +208,19 @@ pub enum CompiledConstraint {
         limit: f64,
         soft: bool,
     },
+    /// O(1) incremental cap on distinct unit group values per target/scope/label.
+    MaxDistinctGroups {
+        distinct_idx: usize,
+        group_key: String,
+        loc_name: String,
+        /// Per-unit dense group ID (`None` if unit doesn't match `where_unit` or lacks `group`).
+        unit_group_id: Vec<Option<usize>>,
+        /// Per-target dense location/scope ID (`None` if target lacks `scope`/`on_target_label`).
+        target_loc_id: Vec<Option<usize>>,
+        num_groups: usize,
+        num_locs: usize,
+        max_distinct: usize,
+    },
 }
 
 /// Compiled splitting rules for a `splittable` unit.
@@ -344,6 +357,8 @@ pub struct CompiledModel {
     pub churn_constraints: Vec<usize>,
     /// Table lengths `num_groups * num_scopes` for each compiled `Depend` constraint.
     pub depend_table_sizes: Vec<usize>,
+    /// `(num_locs, num_groups)` for each compiled `MaxDistinctGroups` constraint.
+    pub distinct_group_table_sizes: Vec<(usize, usize)>,
     pub has_non_separable_goals: bool,
     pub has_pack_goal: bool,
     pub has_fixed_cost_goal: bool,
@@ -812,6 +827,7 @@ impl CompiledModel {
         let mut quota_unit_mask_cache: HashMap<String, Vec<bool>> = HashMap::new();
         let mut quota_target_mask_cache: HashMap<String, Vec<bool>> = HashMap::new();
         let mut depend_table_sizes: Vec<usize> = Vec::new();
+        let mut distinct_group_table_sizes: Vec<(usize, usize)> = Vec::new();
         for c in &problem.constraints {
             match c {
                 ConstraintSpec::Capacity {
@@ -1230,6 +1246,86 @@ impl CompiledModel {
                         soft: *soft,
                     });
                 }
+                ConstraintSpec::MaxDistinctGroups {
+                    group,
+                    where_unit,
+                    scope,
+                    on_target_label,
+                    max_distinct,
+                } => {
+                    if *max_distinct == 0 {
+                        return Err(CompileError::InvalidConstraint {
+                            kind: "max_distinct_groups",
+                            detail: "max_distinct must be >= 1".to_string(),
+                        });
+                    }
+                    let mut group_to_id: HashMap<String, usize> = HashMap::new();
+                    let mut unit_group_id: Vec<Option<usize>> = Vec::with_capacity(num_units);
+                    for (u_name, u_spec) in unit_names.iter().zip(unit_specs.iter()) {
+                        if !where_unit.iter().all(|e| e.matches(u_name, u_spec)) {
+                            unit_group_id.push(None);
+                            continue;
+                        }
+                        let g_val = u_spec
+                            .groups
+                            .get(group)
+                            .cloned()
+                            .or_else(|| u_spec.labels.get(group).map(ToString::to_string));
+                        match g_val {
+                            Some(val) => {
+                                let next_id = group_to_id.len();
+                                let id = *group_to_id.entry(val).or_insert(next_id);
+                                unit_group_id.push(Some(id));
+                            }
+                            None => unit_group_id.push(None),
+                        }
+                    }
+                    let num_groups = group_to_id.len();
+
+                    let (loc_name, target_loc_id, num_locs) = if on_target_label.is_some()
+                        || scope.is_some()
+                    {
+                        let (loc_key, locs) = build_target_locations(scope, on_target_label);
+                        let mut loc_to_id: HashMap<String, usize> = HashMap::new();
+                        let mut ids: Vec<Option<usize>> = Vec::with_capacity(num_targets);
+                        for loc_opt in locs {
+                            match loc_opt {
+                                Some(val) => {
+                                    let next_id = loc_to_id.len();
+                                    let id = *loc_to_id.entry(val).or_insert(next_id);
+                                    ids.push(Some(id));
+                                }
+                                None => ids.push(None),
+                            }
+                        }
+                        let n_locs = loc_to_id.len();
+                        (
+                            loc_key.unwrap_or_else(|| "scope".to_string()),
+                            ids,
+                            n_locs,
+                        )
+                    } else {
+                        // Per-target distinct-group cap: each target is its own location.
+                        (
+                            "target".to_string(),
+                            (0..num_targets).map(Some).collect(),
+                            num_targets,
+                        )
+                    };
+
+                    let distinct_idx = distinct_group_table_sizes.len();
+                    distinct_group_table_sizes.push((num_locs, num_groups));
+                    constraints.push(CompiledConstraint::MaxDistinctGroups {
+                        distinct_idx,
+                        group_key: group.clone(),
+                        loc_name,
+                        unit_group_id,
+                        target_loc_id,
+                        num_groups,
+                        num_locs,
+                        max_distinct: *max_distinct,
+                    });
+                }
             }
         }
 
@@ -1591,6 +1687,7 @@ impl CompiledModel {
             non_quota_constraints,
             churn_constraints,
             depend_table_sizes,
+            distinct_group_table_sizes,
             has_non_separable_goals,
             has_pack_goal,
             has_fixed_cost_goal,
@@ -1856,6 +1953,10 @@ pub struct AssignmentState {
     pub quota_used: Vec<f64>,
     /// Per `Depend` constraint: flat `[group_id * num_scopes + scope_id]` active unit counts.
     pub depend_counts: Vec<Vec<u32>>,
+    /// Per `MaxDistinctGroups` constraint: flat `[loc_id * num_groups + group_id]` occupancy counts.
+    pub distinct_group_counts: Vec<Vec<u32>>,
+    /// Per `MaxDistinctGroups` constraint: `[loc_id]` count of distinct active groups.
+    pub distinct_groups_in_scope: Vec<Vec<usize>>,
     pub total_moves: usize,
     pub outgoing_moves: Vec<usize>,
     pub incoming_moves: Vec<usize>,
@@ -1900,12 +2001,43 @@ impl AssignmentState {
                 .iter()
                 .map(|&sz| vec![0u32; sz])
                 .collect(),
+            distinct_group_counts: model
+                .distinct_group_table_sizes
+                .iter()
+                .map(|&(nl, ng)| vec![0u32; nl * ng])
+                .collect(),
+            distinct_groups_in_scope: model
+                .distinct_group_table_sizes
+                .iter()
+                .map(|&(nl, _)| vec![0usize; nl])
+                .collect(),
             total_moves: 0,
             outgoing_moves: vec![0; model.num_targets()],
             incoming_moves: vec![0; model.num_targets()],
             moved_resource: vec![0.0; nr],
             separable_scores,
         }
+    }
+
+    /// Visits every target currently occupied by unit `u` (atomic placement or split parts).
+    /// Zero overhead when no units are split (`self.unit_splits.is_empty()`).
+    #[inline]
+    pub fn for_each_unit_target(&self, u: usize, mut f: impl FnMut(usize)) {
+        if let Some(t) = self.unit_to_target[u] {
+            f(t);
+        } else if !self.unit_splits.is_empty()
+            && let Some(parts) = self.unit_splits.get(&u)
+        {
+            for &(t, _) in parts {
+                f(t);
+            }
+        }
+    }
+
+    #[inline]
+    fn is_unit_placed(&self, u: usize) -> bool {
+        self.unit_to_target[u].is_some()
+            || (!self.unit_splits.is_empty() && self.unit_splits.contains_key(&u))
     }
 
     #[inline]
@@ -2146,19 +2278,61 @@ impl AssignmentState {
                 self.quota_used[quota_idx] += inc;
             });
         }
-        if !model.depend_table_sizes.is_empty() {
-            for &ci in &model.non_quota_constraints {
-                if let CompiledConstraint::Depend {
+        if !model.depend_table_sizes.is_empty() || !model.distinct_group_table_sizes.is_empty() {
+            self.update_depend_and_distinct(model, u, t, true);
+        }
+    }
+
+    #[inline]
+    fn update_depend_and_distinct(
+        &mut self,
+        model: &CompiledModel,
+        u: usize,
+        t: usize,
+        add: bool,
+    ) {
+        for &ci in &model.non_quota_constraints {
+            match &model.constraints[ci] {
+                CompiledConstraint::Depend {
                     depend_idx,
                     unit_group_id,
                     target_scope_id,
                     num_scopes,
                     ..
-                } = &model.constraints[ci]
-                    && let (Some(g), Some(s)) = (unit_group_id[u], target_scope_id[t])
-                {
-                    self.depend_counts[*depend_idx][g * *num_scopes + s] += 1;
+                } => {
+                    if let (Some(g), Some(s)) = (unit_group_id[u], target_scope_id[t]) {
+                        let slot = &mut self.depend_counts[*depend_idx][g * *num_scopes + s];
+                        if add {
+                            *slot += 1;
+                        } else {
+                            *slot -= 1;
+                        }
+                    }
                 }
+                CompiledConstraint::MaxDistinctGroups {
+                    distinct_idx,
+                    unit_group_id,
+                    target_loc_id,
+                    num_groups,
+                    ..
+                } => {
+                    if let (Some(g), Some(loc)) = (unit_group_id[u], target_loc_id[t]) {
+                        let slot = &mut self.distinct_group_counts[*distinct_idx]
+                            [loc * *num_groups + g];
+                        if add {
+                            if *slot == 0 {
+                                self.distinct_groups_in_scope[*distinct_idx][loc] += 1;
+                            }
+                            *slot += 1;
+                        } else {
+                            *slot -= 1;
+                            if *slot == 0 {
+                                self.distinct_groups_in_scope[*distinct_idx][loc] -= 1;
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -2192,6 +2366,10 @@ impl AssignmentState {
                     };
                     self.quota_used[quota_idx] += inc;
                 });
+            }
+            if !model.depend_table_sizes.is_empty() || !model.distinct_group_table_sizes.is_empty()
+            {
+                self.update_depend_and_distinct(model, u, t, true);
             }
         }
 
@@ -2261,10 +2439,271 @@ impl AssignmentState {
         max_f.clamp(0.0, 1.0)
     }
 
+    /// Checks whether a single fractional part of splittable unit `u` on target `t` respects all
+    /// hard placement constraints (`Spread`, `Colocate`, `Depend`, `MaxDistinctGroups`) against
+    /// currently placed (atomic + split) units.
+    #[inline]
+    fn fast_can_place_split_part(&self, model: &CompiledModel, u: usize, t: usize) -> bool {
+        for &ci in &model.non_quota_constraints {
+            match &model.constraints[ci] {
+                CompiledConstraint::Spread {
+                    unit_bucket_id,
+                    bucket_units,
+                    max_per_target,
+                    location_key,
+                    target_location_id,
+                    max_per_scope,
+                    min_scopes,
+                    ..
+                } => {
+                    let Some(bid) = unit_bucket_id[u] else {
+                        continue;
+                    };
+                    let members = &bucket_units[bid];
+                    if let Some(max_t) = max_per_target {
+                        let mut existing = 0usize;
+                        for &other_u in members {
+                            self.for_each_unit_target(other_u, |ot| {
+                                if ot == t {
+                                    existing += 1;
+                                }
+                            });
+                            if existing + 1 > *max_t {
+                                return false;
+                            }
+                        }
+                    }
+                    if let (Some(_), Some(max_s)) = (location_key, max_per_scope)
+                        && let Some(loc_id) = target_location_id[t]
+                    {
+                        let mut existing = 0usize;
+                        for &other_u in members {
+                            self.for_each_unit_target(other_u, |ot| {
+                                if target_location_id[ot] == Some(loc_id) {
+                                    existing += 1;
+                                }
+                            });
+                            if existing + 1 > *max_s {
+                                return false;
+                            }
+                        }
+                    }
+                    if let Some(min_s) = min_scopes
+                        && *min_s > 1
+                        && target_location_id[t].is_none()
+                    {
+                        return false;
+                    }
+                }
+                CompiledConstraint::Colocate {
+                    unit_bucket_id,
+                    bucket_units,
+                    location_key,
+                    target_location_id,
+                    ..
+                } => {
+                    let Some(bid) = unit_bucket_id[u] else {
+                        continue;
+                    };
+                    // Target-level colocate requires all parts on a single target, so splitting
+                    // across >= 2 distinct targets is always illegal for a unit in this bucket.
+                    if location_key.is_none() {
+                        return false;
+                    }
+                    if target_location_id[t].is_none() {
+                        return false;
+                    }
+                    let mut ok = true;
+                    for &other_u in &bucket_units[bid] {
+                        self.for_each_unit_target(other_u, |other_t| {
+                            if target_location_id[t] != target_location_id[other_t] {
+                                ok = false;
+                            }
+                        });
+                        if !ok {
+                            return false;
+                        }
+                    }
+                }
+                CompiledConstraint::Depend {
+                    depend_idx,
+                    unit_group_id,
+                    target_scope_id,
+                    num_scopes,
+                    deps_of,
+                    ..
+                } => {
+                    if let Some(g) = unit_group_id[u]
+                        && !deps_of[g].is_empty()
+                    {
+                        let Some(s) = target_scope_id[t] else {
+                            return false;
+                        };
+                        let counts = &self.depend_counts[*depend_idx];
+                        for &dep_g in &deps_of[g] {
+                            if counts[dep_g * *num_scopes + s] == 0 {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                CompiledConstraint::MaxDistinctGroups {
+                    distinct_idx,
+                    unit_group_id,
+                    target_loc_id,
+                    num_groups,
+                    max_distinct,
+                    ..
+                } => {
+                    if let (Some(g), Some(loc)) = (unit_group_id[u], target_loc_id[t])
+                        && self.distinct_group_counts[*distinct_idx][loc * *num_groups + g] == 0
+                        && self.distinct_groups_in_scope[*distinct_idx][loc] + 1 > *max_distinct
+                    {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+
+    /// Checks whether adding `cand_t` to `picked_targets` for the same splittable unit `u`
+    /// remains mutually compatible under `Spread.max_per_scope` and scope-level `Colocate`.
+    /// (Assumes each target already passed [`Self::fast_can_place_split_part`].)
+    #[inline]
+    fn split_target_compatible_with_picked(
+        &self,
+        model: &CompiledModel,
+        u: usize,
+        cand_t: usize,
+        picked_targets: &[usize],
+    ) -> bool {
+        if picked_targets.is_empty() {
+            return true;
+        }
+        for &ci in &model.non_quota_constraints {
+            match &model.constraints[ci] {
+                CompiledConstraint::Colocate {
+                    unit_bucket_id,
+                    location_key,
+                    target_location_id,
+                    ..
+                } => {
+                    if unit_bucket_id[u].is_some()
+                        && location_key.is_some()
+                        && target_location_id[cand_t] != target_location_id[picked_targets[0]]
+                    {
+                        return false;
+                    }
+                }
+                CompiledConstraint::Spread {
+                    unit_bucket_id,
+                    bucket_units,
+                    location_key,
+                    target_location_id,
+                    max_per_scope,
+                    ..
+                } => {
+                    if let (Some(bid), Some(_), Some(max_s)) =
+                        (unit_bucket_id[u], location_key, max_per_scope)
+                        && let Some(loc_id) = target_location_id[cand_t]
+                    {
+                        let picked_in_loc = picked_targets
+                            .iter()
+                            .filter(|&&pt| target_location_id[pt] == Some(loc_id))
+                            .count();
+                        if picked_in_loc > 0 {
+                            let mut existing = 0usize;
+                            for &other_u in &bucket_units[bid] {
+                                self.for_each_unit_target(other_u, |ot| {
+                                    if target_location_id[ot] == Some(loc_id) {
+                                        existing += 1;
+                                    }
+                                });
+                            }
+                            if existing + picked_in_loc + 1 > *max_s {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+
+    /// Checks `Spread.min_scopes` for a complete candidate split target set `picked_targets` of `u`.
+    fn split_set_satisfies_min_scopes(
+        &self,
+        model: &CompiledModel,
+        u: usize,
+        picked_targets: &[usize],
+    ) -> bool {
+        for &ci in &model.non_quota_constraints {
+            if let CompiledConstraint::Spread {
+                unit_bucket_id,
+                bucket_units,
+                target_location_id,
+                min_scopes: Some(min_s),
+                ..
+            } = &model.constraints[ci]
+                && *min_s > 1
+                && let Some(bid) = unit_bucket_id[u]
+            {
+                let mut seen_locs: [usize; 16] = [usize::MAX; 16];
+                let mut distinct = 0usize;
+                let mut extra_locs: Vec<usize> = Vec::new();
+                let mut push_loc = |lid: usize| {
+                    let already = if distinct <= 16 {
+                        seen_locs[..distinct].contains(&lid)
+                    } else {
+                        seen_locs.contains(&lid) || extra_locs.contains(&lid)
+                    };
+                    if !already {
+                        if distinct < 16 {
+                            seen_locs[distinct] = lid;
+                        } else {
+                            extra_locs.push(lid);
+                        }
+                        distinct += 1;
+                    }
+                };
+                for &pt in picked_targets {
+                    if let Some(lid) = target_location_id[pt] {
+                        push_loc(lid);
+                    }
+                }
+                let mut remaining_unplaced = 0usize;
+                for &other_u in &bucket_units[bid] {
+                    if other_u == u {
+                        continue;
+                    }
+                    if self.is_unit_placed(other_u) {
+                        self.for_each_unit_target(other_u, |ot| {
+                            if let Some(lid) = target_location_id[ot] {
+                                push_loc(lid);
+                            }
+                        });
+                    } else {
+                        remaining_unplaced += 1;
+                    }
+                }
+                if distinct + remaining_unplaced < *min_s {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// Finds the best feasible split of splittable unit `u` across `2..=max_parts` targets
     /// using balanced water-filling (or integer-tick water-filling when `quantum_denominator`
     /// is set) without mutating state. Respects `max_moved_resource` churn floors upfront by
-    /// pinning the unit's initial target with `min_stay_frac` when needed.
+    /// pinning the unit's initial target with `min_stay_frac` when needed, enforces all
+    /// placement constraints (`Spread`, `Colocate`, `Depend`, `MaxDistinctGroups`), and
+    /// searches non-prefix compatible subsets without cloning candidate score vectors.
     /// Returns `Some((parts, tier_deltas))`.
     pub fn find_best_split(&self, model: &CompiledModel, u: usize) -> Option<SplitCandidate> {
         if !model.splittable[u] {
@@ -2278,6 +2717,40 @@ impl AssignmentState {
             return None;
         }
         let same_label = sp.and_then(|s| s.same_label.as_deref());
+
+        // Check whether `u` participates in any constraint that can create pairwise conflicts
+        // between its own split parts (`Spread` with `max_per_scope`/`min_scopes` or `Colocate`).
+        let mut has_part_conflicts = false;
+        let mut has_min_scopes = false;
+        for &ci in &model.non_quota_constraints {
+            match &model.constraints[ci] {
+                CompiledConstraint::Spread {
+                    unit_bucket_id,
+                    max_per_scope,
+                    min_scopes,
+                    ..
+                } if unit_bucket_id[u].is_some() => {
+                    if max_per_scope.is_some() {
+                        has_part_conflicts = true;
+                    }
+                    if min_scopes.is_some_and(|m| m > 1) {
+                        has_min_scopes = true;
+                    }
+                }
+                CompiledConstraint::Colocate {
+                    unit_bucket_id,
+                    location_key,
+                    ..
+                } if unit_bucket_id[u].is_some() => {
+                    if location_key.is_none() {
+                        // Target-level Colocate forbids splitting across >= 2 distinct targets.
+                        return None;
+                    }
+                    has_part_conflicts = true;
+                }
+                _ => {}
+            }
+        }
 
         // Check move-count limits and compute the minimum fraction that must remain on `init_t`
         // to satisfy every `max_moved_resource` churn budget.
@@ -2338,7 +2811,7 @@ impl AssignmentState {
         let mut best_score: Option<Vec<f64>> = None;
 
         for targets in cohorts.values() {
-            // Compute max feasible fraction per target and filter by `min_f` (and quantum floor).
+            // Compute max feasible fraction per target and filter by placement constraints & `min_f`.
             let min_cand_cap = match quantum_denom {
                 Some(q) => min_f.max(1.0 / (q as f64)),
                 None => min_f.max(1e-9),
@@ -2347,6 +2820,9 @@ impl AssignmentState {
             for &t in targets {
                 let mf = self.max_feasible_fraction(model, u, t);
                 if mf + EPSILON < min_cand_cap {
+                    continue;
+                }
+                if !self.fast_can_place_split_part(model, u, t) {
                     continue;
                 }
                 let mut d = vec![0.0; nt];
@@ -2401,28 +2877,95 @@ impl AssignmentState {
                 continue;
             }
 
-            let try_allocate =
-                |cands: &[(usize, f64, Vec<f64>)], upper_k: usize| -> Option<Vec<(usize, f64)>> {
-                    for k in 2..=upper_k {
-                        let caps: Vec<f64> = cands[..k].iter().map(|c| c.1).collect();
-                        let mut floors = vec![min_f; k];
-                        if pin_init {
-                            floors[0] = init_floor;
-                        }
-                        if let Some(fracs) = allocate_split_fractions(&caps, &floors, quantum_denom)
+            // Zero-clone index-based allocator: picks compatible candidate indices without
+            // copying `cands` or its score vectors.
+            let try_allocate = |cands: &[(usize, f64, Vec<f64>)],
+                                upper_k: usize|
+             -> Option<Vec<(usize, f64)>> {
+                let mut picked_idx: Vec<usize> = Vec::with_capacity(upper_k);
+                let mut picked_targets: Vec<usize> = Vec::with_capacity(upper_k);
+                let mut caps: Vec<f64> = Vec::with_capacity(upper_k);
+                let mut floors: Vec<f64> = Vec::with_capacity(upper_k);
+
+                let try_from_indices = |indices: &[usize],
+                                        targets_buf: &[usize],
+                                        caps: &mut Vec<f64>,
+                                        floors: &mut Vec<f64>|
+                 -> Option<Vec<(usize, f64)>> {
+                    let lim = indices.len().min(upper_k);
+                    for k in 2..=lim {
+                        if has_min_scopes
+                            && !self.split_set_satisfies_min_scopes(model, u, &targets_buf[..k])
                         {
+                            continue;
+                        }
+                        caps.clear();
+                        floors.clear();
+                        for (pos, &ci) in indices[..k].iter().enumerate() {
+                            caps.push(cands[ci].1);
+                            floors.push(if pin_init && pos == 0 {
+                                init_floor
+                            } else {
+                                min_f
+                            });
+                        }
+                        if let Some(fracs) = allocate_split_fractions(caps, floors, quantum_denom) {
                             return Some(
-                                (0..k).map(|i| (cands[i].0, fracs[i])).collect(),
+                                indices[..k]
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(pos, &ci)| (cands[ci].0, fracs[pos]))
+                                    .collect(),
                             );
                         }
                     }
                     None
                 };
 
+                if !has_part_conflicts {
+                    // Fast path: no pairwise part conflicts; pure index range 0..upper_k.
+                    for (i, cand) in cands.iter().enumerate().take(upper_k) {
+                        picked_idx.push(i);
+                        picked_targets.push(cand.0);
+                    }
+                    return try_from_indices(&picked_idx, &picked_targets, &mut caps, &mut floors);
+                }
+
+                // General path: greedily assemble mutually compatible non-prefix index subsets.
+                let start_limit = if pin_init { 1 } else { cands.len().min(32) };
+                for start in 0..start_limit {
+                    picked_idx.clear();
+                    picked_targets.clear();
+                    picked_idx.push(start);
+                    picked_targets.push(cands[start].0);
+                    for (idx, cand) in cands.iter().enumerate().skip(start + 1) {
+                        if picked_idx.len() >= upper_k {
+                            break;
+                        }
+                        if self.split_target_compatible_with_picked(
+                            model,
+                            u,
+                            cand.0,
+                            &picked_targets,
+                        ) {
+                            picked_idx.push(idx);
+                            picked_targets.push(cand.0);
+                        }
+                    }
+                    if picked_idx.len() >= 2
+                        && let Some(parts) =
+                            try_from_indices(&picked_idx, &picked_targets, &mut caps, &mut floors)
+                    {
+                        return Some(parts);
+                    }
+                }
+                None
+            };
+
             let mut chosen = try_allocate(&cands, upper_k);
 
-            // Fallback: if score-sorted top-k didn't have enough capacity, sort by descending `mf`
-            // (keeping `init_t` pinned at index 0 when required by churn).
+            // Fallback: if score-sorted order didn't yield a feasible subset, sort by descending
+            // `mf` (keeping `init_t` pinned at index 0 when required by churn).
             if chosen.is_none() {
                 if pin_init {
                     cands[1..].sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -2555,20 +3098,8 @@ impl AssignmentState {
                 self.quota_used[quota_idx] -= dec;
             });
         }
-        if !model.depend_table_sizes.is_empty() {
-            for &ci in &model.non_quota_constraints {
-                if let CompiledConstraint::Depend {
-                    depend_idx,
-                    unit_group_id,
-                    target_scope_id,
-                    num_scopes,
-                    ..
-                } = &model.constraints[ci]
-                    && let (Some(g), Some(s)) = (unit_group_id[u], target_scope_id[t])
-                {
-                    self.depend_counts[*depend_idx][g * *num_scopes + s] -= 1;
-                }
-            }
+        if !model.depend_table_sizes.is_empty() || !model.distinct_group_table_sizes.is_empty() {
+            self.update_depend_and_distinct(model, u, t, false);
         }
 
         self.add_separable_deltas(model, u, t, -1.0);
@@ -2693,11 +3224,13 @@ impl AssignmentState {
                     if let Some(max_t) = max_per_target {
                         let mut existing = 0usize;
                         for &other_u in members {
-                            if self.unit_to_target[other_u] == Some(t) {
-                                existing += 1;
-                                if existing + 1 > *max_t {
-                                    return false;
+                            self.for_each_unit_target(other_u, |ot| {
+                                if ot == t {
+                                    existing += 1;
                                 }
+                            });
+                            if existing + 1 > *max_t {
+                                return false;
                             }
                         }
                     }
@@ -2706,13 +3239,13 @@ impl AssignmentState {
                     {
                         let mut existing = 0usize;
                         for &other_u in members {
-                            if let Some(ot) = self.unit_to_target[other_u]
-                                && target_location_id[ot] == Some(loc_id)
-                            {
-                                existing += 1;
-                                if existing + 1 > *max_s {
-                                    return false;
+                            self.for_each_unit_target(other_u, |ot| {
+                                if target_location_id[ot] == Some(loc_id) {
+                                    existing += 1;
                                 }
+                            });
+                            if existing + 1 > *max_s {
+                                return false;
                             }
                         }
                     }
@@ -2731,22 +3264,24 @@ impl AssignmentState {
                             if other_u == u {
                                 continue;
                             }
-                            if let Some(ot) = self.unit_to_target[other_u] {
-                                if let Some(lid) = target_location_id[ot] {
-                                    let already = if distinct <= 16 {
-                                        seen_locs[..distinct].contains(&lid)
-                                    } else {
-                                        seen_locs.contains(&lid) || extra_locs.contains(&lid)
-                                    };
-                                    if !already {
-                                        if distinct < 16 {
-                                            seen_locs[distinct] = lid;
+                            if self.is_unit_placed(other_u) {
+                                self.for_each_unit_target(other_u, |ot| {
+                                    if let Some(lid) = target_location_id[ot] {
+                                        let already = if distinct <= 16 {
+                                            seen_locs[..distinct].contains(&lid)
                                         } else {
-                                            extra_locs.push(lid);
+                                            seen_locs.contains(&lid) || extra_locs.contains(&lid)
+                                        };
+                                        if !already {
+                                            if distinct < 16 {
+                                                seen_locs[distinct] = lid;
+                                            } else {
+                                                extra_locs.push(lid);
+                                            }
+                                            distinct += 1;
                                         }
-                                        distinct += 1;
                                     }
-                                }
+                                });
                             } else {
                                 remaining_unplaced += 1;
                             }
@@ -2769,15 +3304,18 @@ impl AssignmentState {
                     if location_key.is_some() && target_location_id[t].is_none() {
                         return false;
                     }
+                    let mut ok = true;
                     for &other_u in &bucket_units[bid] {
-                        let Some(other_t) = self.unit_to_target[other_u] else {
-                            continue;
-                        };
-                        if location_key.is_some() {
-                            if target_location_id[t] != target_location_id[other_t] {
-                                return false;
+                        self.for_each_unit_target(other_u, |other_t| {
+                            if location_key.is_some() {
+                                if target_location_id[t] != target_location_id[other_t] {
+                                    ok = false;
+                                }
+                            } else if other_t != t {
+                                ok = false;
                             }
-                        } else if other_t != t {
+                        });
+                        if !ok {
                             return false;
                         }
                     }
@@ -2803,6 +3341,21 @@ impl AssignmentState {
                                 return false;
                             }
                         }
+                    }
+                }
+                CompiledConstraint::MaxDistinctGroups {
+                    distinct_idx,
+                    unit_group_id,
+                    target_loc_id,
+                    num_groups,
+                    max_distinct,
+                    ..
+                } => {
+                    if let (Some(g), Some(loc)) = (unit_group_id[u], target_loc_id[t])
+                        && self.distinct_group_counts[*distinct_idx][loc * *num_groups + g] == 0
+                        && self.distinct_groups_in_scope[*distinct_idx][loc] + 1 > *max_distinct
+                    {
+                        return false;
                     }
                 }
                 CompiledConstraint::Drain { .. } => {}
@@ -2989,10 +3542,14 @@ impl AssignmentState {
                     };
                     let members = &bucket_units[bid];
                     if let Some(max_t) = max_per_target {
-                        let existing = members
-                            .iter()
-                            .filter(|&&other_u| self.unit_to_target[other_u] == Some(t))
-                            .count();
+                        let mut existing = 0usize;
+                        for &other_u in members {
+                            self.for_each_unit_target(other_u, |ot| {
+                                if ot == t {
+                                    existing += 1;
+                                }
+                            });
+                        }
                         if existing + 1 > *max_t {
                             reasons.push(format!(
                                 "spread exceeded ({label}={bucket}): {} > max_per_target {max_t}",
@@ -3004,13 +3561,14 @@ impl AssignmentState {
                         && let Some(ref loc_val) = target_location[t]
                         && let Some(loc_id) = target_location_id[t]
                     {
-                        let existing = members
-                            .iter()
-                            .filter(|&&other_u| {
-                                self.unit_to_target[other_u]
-                                    .is_some_and(|ot| target_location_id[ot] == Some(loc_id))
-                            })
-                            .count();
+                        let mut existing = 0usize;
+                        for &other_u in members {
+                            self.for_each_unit_target(other_u, |ot| {
+                                if target_location_id[ot] == Some(loc_id) {
+                                    existing += 1;
+                                }
+                            });
+                        }
                         if existing + 1 > *max_s {
                             reasons.push(format!(
                                 "scope spread exceeded ({label}={bucket} in {loc_key}={loc_val}): {} > max_per_scope {max_s}",
@@ -3034,10 +3592,12 @@ impl AssignmentState {
                                     if other_u == u {
                                         continue;
                                     }
-                                    if let Some(ot) = self.unit_to_target[other_u] {
-                                        if let Some(lid) = target_location_id[ot] {
-                                            seen.insert(lid);
-                                        }
+                                    if self.is_unit_placed(other_u) {
+                                        self.for_each_unit_target(other_u, |ot| {
+                                            if let Some(lid) = target_location_id[ot] {
+                                                seen.insert(lid);
+                                            }
+                                        });
                                     } else {
                                         remaining_unplaced += 1;
                                     }
@@ -3055,11 +3615,16 @@ impl AssignmentState {
                 CompiledConstraint::Colocate {
                     label,
                     unit_bucket,
+                    unit_bucket_id,
+                    bucket_units,
                     location_key,
                     target_location,
                     ..
                 } => {
                     let Some(ref bucket) = unit_bucket[u] else {
+                        continue;
+                    };
+                    let Some(bid) = unit_bucket_id[u] else {
                         continue;
                     };
                     if let Some(loc_key) = location_key
@@ -3070,26 +3635,29 @@ impl AssignmentState {
                         ));
                         continue;
                     }
-                    for (other_u, assigned) in self.unit_to_target.iter().enumerate() {
-                        let Some(other_t) = *assigned else {
-                            continue;
-                        };
-                        if unit_bucket[other_u].as_deref() != Some(bucket.as_str()) {
-                            continue;
-                        }
-                        if let Some(loc_key) = location_key {
-                            if target_location[t] != target_location[other_t] {
-                                reasons.push(format!(
-                                    "colocate violated ({label}={bucket} must share {loc_key} {:?} with '{}')",
-                                    target_location[other_t], model.unit_names[other_u]
-                                ));
-                                break;
+                    let mut violated = false;
+                    for &other_u in &bucket_units[bid] {
+                        self.for_each_unit_target(other_u, |other_t| {
+                            if violated {
+                                return;
                             }
-                        } else if other_t != t {
-                            reasons.push(format!(
-                                "colocate violated ({label}={bucket} must share target '{}' with '{}')",
-                                model.target_names[other_t], model.unit_names[other_u]
-                            ));
+                            if let Some(loc_key) = location_key {
+                                if target_location[t] != target_location[other_t] {
+                                    reasons.push(format!(
+                                        "colocate violated ({label}={bucket} must share {loc_key} {:?} with '{}')",
+                                        target_location[other_t], model.unit_names[other_u]
+                                    ));
+                                    violated = true;
+                                }
+                            } else if other_t != t {
+                                reasons.push(format!(
+                                    "colocate violated ({label}={bucket} must share target '{}' with '{}')",
+                                    model.target_names[other_t], model.unit_names[other_u]
+                                ));
+                                violated = true;
+                            }
+                        });
+                        if violated {
                             break;
                         }
                     }
@@ -3123,6 +3691,27 @@ impl AssignmentState {
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+                CompiledConstraint::MaxDistinctGroups {
+                    distinct_idx,
+                    group_key,
+                    loc_name,
+                    unit_group_id,
+                    target_loc_id,
+                    num_groups,
+                    max_distinct,
+                    ..
+                } => {
+                    if let (Some(g), Some(loc)) = (unit_group_id[u], target_loc_id[t])
+                        && self.distinct_group_counts[*distinct_idx][loc * *num_groups + g] == 0
+                    {
+                        let new_distinct = self.distinct_groups_in_scope[*distinct_idx][loc] + 1;
+                        if new_distinct > *max_distinct {
+                            reasons.push(format!(
+                                "max_distinct_groups exceeded ({group_key} in {loc_name}): {new_distinct} > max_distinct {max_distinct}"
+                            ));
                         }
                     }
                 }
@@ -3323,6 +3912,17 @@ impl AssignmentState {
                     ..
                 } if self.quota_used[*quota_idx] > *limit + EPSILON => {
                     v += self.quota_used[*quota_idx] - *limit;
+                }
+                CompiledConstraint::MaxDistinctGroups {
+                    distinct_idx,
+                    max_distinct,
+                    ..
+                } => {
+                    for &cnt in &self.distinct_groups_in_scope[*distinct_idx] {
+                        if cnt > *max_distinct {
+                            v += ((cnt - *max_distinct) as f64) * 100.0;
+                        }
+                    }
                 }
                 _ => {}
             }
