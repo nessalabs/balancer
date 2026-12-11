@@ -1,7 +1,7 @@
 use crate::compiled::{AssignmentState, CompiledModel, TieredScore, EPSILON};
-use crate::model::{ConstraintSpec, Problem};
+use crate::model::{ConstraintSpec, LabelOp, LabelValue, Problem};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Honest, independently verified status of a solver run.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -527,6 +527,15 @@ pub fn verify_independent_full(
             occupancies.push((u_name.as_str(), part.target.as_str()));
         }
     }
+
+    struct HardQuotaRef<'a> {
+        where_unit: &'a [crate::model::UnitExpr],
+        where_target: &'a [crate::model::LabelExpr],
+        resource: &'a str,
+        max_absolute: Option<f64>,
+        max_share: Option<f64>,
+    }
+    let mut hard_quotas: Vec<HardQuotaRef<'_>> = Vec::new();
 
     for constraint in &problem.constraints {
         match constraint {
@@ -1110,79 +1119,13 @@ pub fn verify_independent_full(
                 max_share,
                 soft,
             } => {
-                if *soft {
-                    continue;
-                }
-                let mut used = 0.0;
-                for (u_name, t_name) in assignments {
-                    if let (Some(u_spec), Some(t_spec)) =
-                        (problem.units.get(u_name), problem.targets.get(t_name))
-                        && where_unit.iter().all(|e| e.matches(u_name, u_spec))
-                        && where_target.iter().all(|e| e.matches(&t_spec.labels))
-                    {
-                        used += if resource == "units" {
-                            1.0
-                        } else {
-                            u_spec
-                                .target_demand
-                                .get(t_name)
-                                .and_then(|m| m.get(resource))
-                                .or_else(|| u_spec.demand.get(resource))
-                                .copied()
-                                .unwrap_or(0.0)
-                        };
-                    }
-                }
-                for (u_name, parts) in split_assignments {
-                    if let Some(u_spec) = problem.units.get(u_name)
-                        && where_unit.iter().all(|e| e.matches(u_name, u_spec))
-                    {
-                        for part in parts {
-                            if let Some(t_spec) = problem.targets.get(&part.target)
-                                && where_target.iter().all(|e| e.matches(&t_spec.labels))
-                            {
-                                used += if resource == "units" {
-                                    part.fraction
-                                } else {
-                                    u_spec
-                                        .target_demand
-                                        .get(&part.target)
-                                        .and_then(|m| m.get(resource))
-                                        .or_else(|| u_spec.demand.get(resource))
-                                        .copied()
-                                        .unwrap_or(0.0)
-                                        * part.fraction
-                                };
-                            }
-                        }
-                    }
-                }
-                let mut limit = f64::INFINITY;
-                if let Some(a) = max_absolute {
-                    limit = limit.min(*a);
-                }
-                if let Some(s) = max_share {
-                    let pool_total: f64 = problem
-                        .targets
-                        .iter()
-                        .filter(|(t_name, t_spec)| {
-                            !drained_targets.contains(t_name.as_str())
-                                && where_target.iter().all(|e| e.matches(&t_spec.labels))
-                        })
-                        .map(|(_, t_spec)| {
-                            if resource == "units" {
-                                1.0
-                            } else {
-                                t_spec.capacity.get(resource).copied().unwrap_or(0.0)
-                            }
-                        })
-                        .sum();
-                    limit = limit.min(pool_total * s);
-                }
-                if used > limit + EPSILON {
-                    violations.push(ConstraintViolation {
-                        kind: "quota".to_string(),
-                        detail: format!("quota({resource}) exceeded: {used:.2} > {limit:.2}"),
+                if !*soft {
+                    hard_quotas.push(HardQuotaRef {
+                        where_unit: where_unit.as_slice(),
+                        where_target: where_target.as_slice(),
+                        resource: resource.as_str(),
+                        max_absolute: *max_absolute,
+                        max_share: *max_share,
                     });
                 }
             }
@@ -1243,6 +1186,152 @@ pub fn verify_independent_full(
                         });
                     }
                 }
+            }
+        }
+    }
+
+    if !hard_quotas.is_empty() {
+        // Invert hard-quota accumulation: register each quota under at most one exact String/Bool
+        // `LabelOp::Eq` target predicate (if present) so each placed assignment visits only its
+        // matching quotas instead of scanning O(Q * U) BTreeMap lookups.
+        let mut str_q_idx: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
+        let mut bool_q_idx: HashMap<(&str, bool), Vec<usize>> = HashMap::new();
+        let mut unindexed_q: Vec<usize> = Vec::new();
+        for (qi, hq) in hard_quotas.iter().enumerate() {
+            let mut indexed = false;
+            for expr in hq.where_target {
+                if expr.op != LabelOp::Eq {
+                    continue;
+                }
+                match expr.value.as_ref() {
+                    Some(LabelValue::String(s)) => {
+                        str_q_idx
+                            .entry((expr.label.as_str(), s.as_str()))
+                            .or_default()
+                            .push(qi);
+                        indexed = true;
+                        break;
+                    }
+                    Some(LabelValue::Bool(b)) => {
+                        bool_q_idx
+                            .entry((expr.label.as_str(), *b))
+                            .or_default()
+                            .push(qi);
+                        indexed = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if !indexed {
+                unindexed_q.push(qi);
+            }
+        }
+
+        let mut quota_used = vec![0.0_f64; hard_quotas.len()];
+        let mut apply_entry = |u_name: &str,
+                               u_spec: &crate::model::UnitSpec,
+                               t_name: &str,
+                               t_spec: &crate::model::TargetSpec,
+                               frac: f64| {
+            let mut check_qi = |qi: usize| {
+                let hq = &hard_quotas[qi];
+                if hq.where_unit.iter().all(|e| e.matches(u_name, u_spec))
+                    && hq.where_target.iter().all(|e| e.matches(&t_spec.labels))
+                {
+                    let inc = if hq.resource == "units" {
+                        frac
+                    } else {
+                        u_spec
+                            .target_demand
+                            .get(t_name)
+                            .and_then(|m| m.get(hq.resource))
+                            .or_else(|| u_spec.demand.get(hq.resource))
+                            .copied()
+                            .unwrap_or(0.0)
+                            * frac
+                    };
+                    quota_used[qi] += inc;
+                }
+            };
+            for &qi in &unindexed_q {
+                check_qi(qi);
+            }
+            if !str_q_idx.is_empty() || !bool_q_idx.is_empty() {
+                for (k, v) in &t_spec.labels {
+                    match v {
+                        LabelValue::String(s) => {
+                            if let Some(list) = str_q_idx.get(&(k.as_str(), s.as_str())) {
+                                for &qi in list {
+                                    check_qi(qi);
+                                }
+                            }
+                        }
+                        LabelValue::Bool(b) => {
+                            if let Some(list) = bool_q_idx.get(&(k.as_str(), *b)) {
+                                for &qi in list {
+                                    check_qi(qi);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        };
+
+        for (u_name, t_name) in assignments {
+            if let (Some(u_spec), Some(t_spec)) =
+                (problem.units.get(u_name), problem.targets.get(t_name))
+            {
+                apply_entry(u_name.as_str(), u_spec, t_name.as_str(), t_spec, 1.0);
+            }
+        }
+        for (u_name, parts) in split_assignments {
+            if let Some(u_spec) = problem.units.get(u_name) {
+                for part in parts {
+                    if let Some(t_spec) = problem.targets.get(&part.target) {
+                        apply_entry(
+                            u_name.as_str(),
+                            u_spec,
+                            part.target.as_str(),
+                            t_spec,
+                            part.fraction,
+                        );
+                    }
+                }
+            }
+        }
+
+        for (qi, hq) in hard_quotas.iter().enumerate() {
+            let mut limit = f64::INFINITY;
+            if let Some(a) = hq.max_absolute {
+                limit = limit.min(a);
+            }
+            if let Some(s) = hq.max_share {
+                let pool_total: f64 = problem
+                    .targets
+                    .iter()
+                    .filter(|(t_name, t_spec)| {
+                        !drained_targets.contains(t_name.as_str())
+                            && hq.where_target.iter().all(|e| e.matches(&t_spec.labels))
+                    })
+                    .map(|(_, t_spec)| {
+                        if hq.resource == "units" {
+                            1.0
+                        } else {
+                            t_spec.capacity.get(hq.resource).copied().unwrap_or(0.0)
+                        }
+                    })
+                    .sum();
+                limit = limit.min(pool_total * s);
+            }
+            let used = quota_used[qi];
+            if used > limit + EPSILON {
+                violations.push(ConstraintViolation {
+                    kind: "quota".to_string(),
+                    detail: format!("quota({}) exceeded: {used:.2} > {limit:.2}", hq.resource),
+                });
             }
         }
     }

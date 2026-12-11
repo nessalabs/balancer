@@ -2956,6 +2956,225 @@ fn split_path_enforces_incoming_moves_and_scoped_capacity() {
     }
 }
 
+#[test]
+fn coupled_hard_quota_splits_continuous_and_quantum_denominator() {
+    use balancer::{ConstraintSpec, GoalSpec, LabelExpr, LocalSearchEngine, SolveMode};
+
+    // 1. 3-target overlapping hard quotas (Stage 2b simplex counterexample):
+    //    Unit demand = 100. Targets t0, t1, t2 each have cap 100.
+    //    Hard quota Q_a on {t0, t1}: max 60 (f0 + f1 <= 0.6).
+    //    Hard quota Q_b on {t1, t2}: max 60 (f1 + f2 <= 0.6).
+    //    No single target fits 100 (since t0,t1 <= 60 and t1,t2 <= 60).
+    //    Independent water-filling allocates (1/3, 1/3, 1/3) -> Q_a = 66.7 > 60 (rejected).
+    //    Monotone coupled water-filling stalls at (0.3, 0.3, 0.3) sum 0.9 < 1.0.
+    //    Coupled simplex finds a feasible split (e.g. f0 + f1 <= 0.6, f1 + f2 <= 0.6, sum = 1.0).
+    let make_coupled_3 = |quantum_denominator: Option<u32>| {
+        let mut ub = Problem::builder()
+            .mode(SolveMode::PlacePending)
+            .target("t0")
+            .capacity([("gbps", 100.0)])
+            .label("qa", true)
+            .done()
+            .target("t1")
+            .capacity([("gbps", 100.0)])
+            .label("qa", true)
+            .label("qb", true)
+            .done()
+            .target("t2")
+            .capacity([("gbps", 100.0)])
+            .label("qb", true)
+            .done()
+            .unit("u_flow")
+            .demand([("gbps", 100.0)])
+            .split_max_parts(3);
+        if let Some(q) = quantum_denominator {
+            ub = ub.split_quantum_denominator(q);
+        }
+        ub.done()
+            .capacity_limit("gbps", 1.0)
+            .constraint(ConstraintSpec::Quota {
+                where_unit: vec![],
+                where_target: vec![LabelExpr::eq("qa", true)],
+                resource: "gbps".to_string(),
+                max_absolute: Some(60.0),
+                max_share: None,
+                soft: false,
+            })
+            .constraint(ConstraintSpec::Quota {
+                where_unit: vec![],
+                where_target: vec![LabelExpr::eq("qb", true)],
+                resource: "gbps".to_string(),
+                max_absolute: Some(60.0),
+                max_share: None,
+                soft: false,
+            })
+            .goal(GoalSpec::balance("gbps", BalanceFormula::Squares).priority(0))
+            .build()
+    };
+
+    // Continuous coupled split
+    let cont_prob = make_coupled_3(None);
+    for engine in [
+        Box::new(GreedyEngine) as Box<dyn Solver>,
+        Box::new(LocalSearchEngine),
+    ] {
+        let sol = engine.solve(&cont_prob, Budget::millis(1000)).unwrap();
+        assert_eq!(sol.status, SolveStatus::Feasible);
+        assert!(sol.violations.is_empty(), "violations: {:?}", sol.violations);
+        let parts = sol
+            .split_assignments
+            .get("u_flow")
+            .expect("u_flow must be split");
+        assert!(parts.len() >= 2);
+        let sum_f: f64 = parts.iter().map(|p| p.fraction).sum();
+        assert!((sum_f - 1.0).abs() < 1e-6);
+    }
+
+    // Discrete quantum_denominator = 10 coupled split (exact multiples of 1/10)
+    let disc_prob = make_coupled_3(Some(10));
+    for engine in [
+        Box::new(GreedyEngine) as Box<dyn Solver>,
+        Box::new(LocalSearchEngine),
+    ] {
+        let sol = engine.solve(&disc_prob, Budget::millis(1000)).unwrap();
+        assert_eq!(sol.status, SolveStatus::Feasible);
+        assert!(sol.violations.is_empty(), "violations: {:?}", sol.violations);
+        let parts = sol
+            .split_assignments
+            .get("u_flow")
+            .expect("u_flow must be split");
+        assert!(parts.len() >= 2);
+        let mut ticks = 0i64;
+        for p in parts {
+            let scaled = p.fraction * 10.0;
+            assert!(
+                (scaled - scaled.round()).abs() < 1e-9,
+                "fraction {} is not a multiple of 1/10",
+                p.fraction
+            );
+            ticks += scaled.round() as i64;
+        }
+        assert_eq!(ticks, 10);
+    }
+
+    // 2. Non-prefix coupled pair fallback (`max_parts = 2`, `min_fraction = 0.4`):
+    //    t0 and t1 have highest affinity but share hard quota `qa <= 60` (cannot sum to 100).
+    //    t2 is third in score order and disjoint from `qa`, so pair (t0, t2) is feasible!
+    let pair_prob = Problem::builder()
+        .mode(SolveMode::PlacePending)
+        .target("t0")
+        .capacity([("gbps", 60.0)])
+        .label("qa", true)
+        .done()
+        .target("t1")
+        .capacity([("gbps", 60.0)])
+        .label("qa", true)
+        .done()
+        .target("t2")
+        .capacity([("gbps", 60.0)])
+        .done()
+        .unit("u_pair")
+        .demand([("gbps", 100.0)])
+        .split_max_parts(2)
+        .split_min_fraction(0.4)
+        .split_quantum_denominator(10)
+        .prefer_target("t0", 100.0)
+        .prefer_target("t1", 90.0)
+        .prefer_target("t2", 10.0)
+        .done()
+        .capacity_limit("gbps", 1.0)
+        .constraint(ConstraintSpec::Quota {
+            where_unit: vec![],
+            where_target: vec![LabelExpr::eq("qa", true)],
+            resource: "gbps".to_string(),
+            max_absolute: Some(60.0),
+            max_share: None,
+            soft: false,
+        })
+        .goal(GoalSpec::affinity().priority(0))
+        .build();
+
+    let sol = GreedyEngine.solve(&pair_prob, Budget::millis(1000)).unwrap();
+    assert_eq!(sol.status, SolveStatus::Feasible);
+    assert!(sol.violations.is_empty(), "violations: {:?}", sol.violations);
+    let parts = sol.split_assignments.get("u_pair").unwrap();
+    assert_eq!(parts.len(), 2);
+    assert!(parts.iter().any(|p| p.target == "t2"));
+}
+
+#[test]
+fn local_search_phase_a_unfreezes_split_units_to_reach_feasibility() {
+    use balancer::{ConstraintSpec, GoalSpec, LabelExpr, LocalSearchEngine, SolveMode};
+
+    // u1 (demand 100, splittable) is placed first by Greedy and prefers splitting 50/50 across
+    // (t0, t1) to stay under the soft quota of 60 on each link (zero soft overage).
+    // That leaves only 50 remaining on link0 (hard cap 100) and 50 on link1 (hard cap 100).
+    // u2 (demand 90, atomic, requires link0) then fails to fit on t0 (needs 90, only 50 left)!
+    // Phase A must unfreeze u1 from its split and coalesce u1 onto t1 (100 <= 100) so u2 fits
+    // on t0 (90 <= 100), achieving full Feasibility with zero violations.
+    let prob = Problem::builder()
+        .mode(SolveMode::PlacePending)
+        .target("t0")
+        .capacity([("gbps", 100.0)])
+        .label("link0", true)
+        .done()
+        .target("t1")
+        .capacity([("gbps", 100.0)])
+        .label("link1", true)
+        .done()
+        .unit("u1")
+        .demand([("gbps", 100.0)])
+        .splittable(true)
+        .done()
+        .unit("u2")
+        .demand([("gbps", 90.0)])
+        .require(LabelExpr::eq("link0", true))
+        .done()
+        .capacity_limit("gbps", 1.0)
+        .constraint(ConstraintSpec::Quota {
+            where_unit: vec![],
+            where_target: vec![LabelExpr::eq("link0", true)],
+            resource: "gbps".to_string(),
+            max_absolute: Some(100.0),
+            max_share: None,
+            soft: false,
+        })
+        .constraint(ConstraintSpec::Quota {
+            where_unit: vec![],
+            where_target: vec![LabelExpr::eq("link1", true)],
+            resource: "gbps".to_string(),
+            max_absolute: Some(100.0),
+            max_share: None,
+            soft: false,
+        })
+        .constraint(ConstraintSpec::Quota {
+            where_unit: vec![],
+            where_target: vec![LabelExpr::eq("link0", true)],
+            resource: "gbps".to_string(),
+            max_absolute: Some(60.0),
+            max_share: None,
+            soft: true,
+        })
+        .constraint(ConstraintSpec::Quota {
+            where_unit: vec![],
+            where_target: vec![LabelExpr::eq("link1", true)],
+            resource: "gbps".to_string(),
+            max_absolute: Some(60.0),
+            max_share: None,
+            soft: true,
+        })
+        .goal(GoalSpec::quota_overage().priority(0))
+        .build();
+
+    let sol = LocalSearchEngine
+        .solve(&prob, Budget::millis(1000))
+        .unwrap();
+    assert_eq!(sol.status, SolveStatus::Feasible);
+    assert!(sol.violations.is_empty(), "violations: {:?}", sol.violations);
+    assert_eq!(sol.assignments.get("u2").map(String::as_str), Some("t0"));
+    assert_eq!(sol.assignments.get("u1").map(String::as_str), Some("t1"));
+}
+
 
 
 

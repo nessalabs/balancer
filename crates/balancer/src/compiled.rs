@@ -335,6 +335,7 @@ pub struct CompiledModel {
     pub unit_split: Vec<Option<CompiledSplitSpec>>,
     pub unit_priority: Vec<i32>,
     pub drained: Vec<bool>,
+    pub has_drained_targets: bool,
     pub target_labels: Vec<BTreeMap<String, LabelValue>>,
     pub target_scopes: Vec<BTreeMap<String, String>>,
     pub unit_groups: Vec<BTreeMap<String, String>>,
@@ -350,6 +351,9 @@ pub struct CompiledModel {
     pub constraints: Vec<CompiledConstraint>,
     pub num_quotas: usize,
     pub has_hard_quotas: bool,
+    pub has_scoped_capacity: bool,
+    /// Indices into `constraints` of all hard (`!soft`) `Quota` constraints.
+    pub hard_quota_constraints: Vec<usize>,
     /// Inverted index: `quotas_by_target[t]` holds indices into `constraints` for every `Quota`
     /// whose `target_mask[t]` is true.
     pub quotas_by_target: Vec<Vec<usize>>,
@@ -371,6 +375,8 @@ pub struct CompiledModel {
     pub has_non_separable_goals: bool,
     pub has_pack_goal: bool,
     pub has_fixed_cost_goal: bool,
+    /// True only when every compiled goal is guaranteed to produce non-negative tier scores.
+    pub all_goals_non_negative: bool,
     pub tier_priorities: Vec<u32>,
     pub goals: Vec<CompiledGoal>,
     pub damping_min_improvement: f64,
@@ -1389,11 +1395,17 @@ impl CompiledModel {
         }
 
         // Deduplicate static eligibility signatures (eliminates N x M String/Vec explosion).
+        // Lazily build an inverted index for exact String/Bool `LabelOp::Eq` predicates so
+        // per-unit unique predicates (e.g. flow-specific candidate pools) resolve in O(pool)
+        // instead of O(U * T), while preserving ascending `t_idx` order and exact `LabelExpr::matches`
+        // semantics for numeric/list values.
         let mut sig_to_group: HashMap<String, usize> = HashMap::new();
         let mut elig_groups: Vec<Vec<usize>> = Vec::new();
         let mut elig_group_requires: Vec<Vec<LabelExpr>> = Vec::new();
         let mut unit_elig_group = Vec::with_capacity(num_units);
         let mut empty_group_idx: Option<usize> = None;
+        let mut str_eq_index: Option<HashMap<(&str, &str), Vec<usize>>> = None;
+        let mut bool_eq_index: Option<HashMap<(&str, bool), Vec<usize>>> = None;
 
         for reqs in &effective_requires {
             if reqs.is_empty() {
@@ -1415,13 +1427,97 @@ impl CompiledModel {
                 existing
             } else {
                 let idx = elig_groups.len();
-                let mut elig = Vec::new();
-                for (t_idx, t_spec) in target_specs.iter().enumerate() {
-                    if drained[t_idx] {
+                for expr in reqs {
+                    if expr.op != LabelOp::Eq {
                         continue;
                     }
-                    if reqs.iter().all(|expr| expr.matches(&t_spec.labels)) {
-                        elig.push(t_idx);
+                    match expr.value.as_ref() {
+                        Some(LabelValue::String(_)) if str_eq_index.is_none() => {
+                            let mut m: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
+                            for (t_idx, t_spec) in target_specs.iter().enumerate() {
+                                if drained[t_idx] {
+                                    continue;
+                                }
+                                for (k, v) in &t_spec.labels {
+                                    if let LabelValue::String(vs) = v {
+                                        m.entry((k.as_str(), vs.as_str())).or_default().push(t_idx);
+                                    }
+                                }
+                            }
+                            str_eq_index = Some(m);
+                        }
+                        Some(LabelValue::Bool(_)) if bool_eq_index.is_none() => {
+                            let mut m: HashMap<(&str, bool), Vec<usize>> = HashMap::new();
+                            for (t_idx, t_spec) in target_specs.iter().enumerate() {
+                                if drained[t_idx] {
+                                    continue;
+                                }
+                                for (k, v) in &t_spec.labels {
+                                    if let LabelValue::Bool(vb) = v {
+                                        m.entry((k.as_str(), *vb)).or_default().push(t_idx);
+                                    }
+                                }
+                            }
+                            bool_eq_index = Some(m);
+                        }
+                        _ => {}
+                    }
+                }
+                let mut shortest_posting: Option<&[usize]> = None;
+                let mut empty_hit = false;
+                for expr in reqs {
+                    if expr.op != LabelOp::Eq {
+                        continue;
+                    }
+                    match expr.value.as_ref() {
+                        Some(LabelValue::String(s)) => {
+                            let idx_map = str_eq_index.as_ref().unwrap();
+                            match idx_map.get(&(expr.label.as_str(), s.as_str())) {
+                                Some(list) => {
+                                    if shortest_posting.is_none_or(|cur| list.len() < cur.len()) {
+                                        shortest_posting = Some(list.as_slice());
+                                    }
+                                }
+                                None => {
+                                    empty_hit = true;
+                                    break;
+                                }
+                            }
+                        }
+                        Some(LabelValue::Bool(b)) => {
+                            let idx_map = bool_eq_index.as_ref().unwrap();
+                            match idx_map.get(&(expr.label.as_str(), *b)) {
+                                Some(list) => {
+                                    if shortest_posting.is_none_or(|cur| list.len() < cur.len()) {
+                                        shortest_posting = Some(list.as_slice());
+                                    }
+                                }
+                                None => {
+                                    empty_hit = true;
+                                    break;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let mut elig = Vec::new();
+                if !empty_hit {
+                    if let Some(posting) = shortest_posting {
+                        for &t_idx in posting {
+                            if reqs.iter().all(|expr| expr.matches(&target_specs[t_idx].labels)) {
+                                elig.push(t_idx);
+                            }
+                        }
+                    } else {
+                        for (t_idx, t_spec) in target_specs.iter().enumerate() {
+                            if drained[t_idx] {
+                                continue;
+                            }
+                            if reqs.iter().all(|expr| expr.matches(&t_spec.labels)) {
+                                elig.push(t_idx);
+                            }
+                        }
                     }
                 }
                 elig_groups.push(elig);
@@ -1642,6 +1738,16 @@ impl CompiledModel {
         let has_fixed_cost_goal = goals
             .iter()
             .any(|g| matches!(g.kind, CompiledGoalKind::FixedCost));
+        let all_goals_non_negative = goals.iter().all(|g| match g.kind {
+            CompiledGoalKind::Affinity => false,
+            CompiledGoalKind::Balance {
+                formula: BalanceFormula::Concentrate,
+                ..
+            } => false,
+            CompiledGoalKind::FixedCost => target_fixed_cost.iter().all(|&c| c >= 0.0),
+            _ => true,
+        });
+        let has_drained_targets = drained.iter().any(|&d| d);
 
         let mode = problem.mode;
         // Build inverted indices for O(min(|Q_u|, |Q_t|)) quota lookup and O(1) non-quota scans.
@@ -1652,8 +1758,10 @@ impl CompiledModel {
         };
         let mut non_quota_constraints: Vec<usize> = Vec::new();
         let mut churn_constraints: Vec<usize> = Vec::new();
+        let mut hard_quota_constraints: Vec<usize> = Vec::new();
         let mut total_unit_quota_entries: usize = 0;
         let mut has_hard_quotas = false;
+        let mut has_scoped_capacity = false;
 
         for (ci, c) in constraints.iter().enumerate() {
             match c {
@@ -1665,6 +1773,7 @@ impl CompiledModel {
                 } => {
                     if !*soft {
                         has_hard_quotas = true;
+                        hard_quota_constraints.push(ci);
                     }
                     for (t, &hit) in target_mask.iter().enumerate() {
                         if hit {
@@ -1672,6 +1781,12 @@ impl CompiledModel {
                         }
                     }
                     total_unit_quota_entries += unit_mask.iter().filter(|&&b| b).count();
+                }
+                CompiledConstraint::Capacity { scope_key, .. } => {
+                    if scope_key.is_some() {
+                        has_scoped_capacity = true;
+                    }
+                    non_quota_constraints.push(ci);
                 }
                 CompiledConstraint::MaxChurn { .. } => {
                     non_quota_constraints.push(ci);
@@ -1730,6 +1845,7 @@ impl CompiledModel {
             unit_split,
             unit_priority,
             drained,
+            has_drained_targets,
             target_labels,
             target_scopes,
             unit_groups,
@@ -1740,6 +1856,8 @@ impl CompiledModel {
             constraints,
             num_quotas,
             has_hard_quotas,
+            has_scoped_capacity,
+            hard_quota_constraints,
             quotas_by_target,
             quotas_by_unit,
             has_quotas_by_unit,
@@ -1751,6 +1869,7 @@ impl CompiledModel {
             has_non_separable_goals,
             has_pack_goal,
             has_fixed_cost_goal,
+            all_goals_non_negative,
             tier_priorities,
             goals,
             damping_min_improvement,
@@ -3216,6 +3335,8 @@ impl AssignmentState {
                 continue;
             }
 
+            let may_have_coupled = model.has_hard_quotas || model.has_scoped_capacity;
+
             // Zero-clone index-based allocator: picks compatible candidate indices without
             // copying `cands` or its score vectors.
             let try_allocate = |cands: &[(usize, f64, Vec<f64>)],
@@ -3225,11 +3346,14 @@ impl AssignmentState {
                 let mut picked_targets: Vec<usize> = Vec::with_capacity(upper_k);
                 let mut caps: Vec<f64> = Vec::with_capacity(upper_k);
                 let mut floors: Vec<f64> = Vec::with_capacity(upper_k);
+                let mut rows_a: Vec<f64> = Vec::new();
+                let mut rows_b: Vec<f64> = Vec::new();
+                let mut pruned_targets: Vec<usize> = Vec::new();
 
-                let try_from_indices = |indices: &[usize],
-                                        targets_buf: &[usize],
-                                        caps: &mut Vec<f64>,
-                                        floors: &mut Vec<f64>|
+                let mut try_from_indices = |indices: &[usize],
+                                            targets_buf: &[usize],
+                                            caps: &mut Vec<f64>,
+                                            floors: &mut Vec<f64>|
                  -> Option<Vec<(usize, f64)>> {
                     let lim = indices.len().min(upper_k);
                     for k in 2..=lim {
@@ -3248,14 +3372,49 @@ impl AssignmentState {
                                 min_f
                             });
                         }
-                        if let Some(fracs) = allocate_split_fractions(caps, floors, quantum_denom) {
-                            return Some(
-                                indices[..k]
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(pos, &ci)| (cands[ci].0, fracs[pos]))
-                                    .collect(),
+                        let fracs_opt = if may_have_coupled {
+                            self.collect_coupled_rows(
+                                model,
+                                u,
+                                &targets_buf[..k],
+                                &mut rows_a,
+                                &mut rows_b,
                             );
+                            if rows_b.is_empty() {
+                                allocate_split_fractions(caps, floors, quantum_denom)
+                            } else {
+                                allocate_split_fractions_coupled(
+                                    caps,
+                                    floors,
+                                    &rows_a,
+                                    &rows_b,
+                                    quantum_denom,
+                                )
+                            }
+                        } else {
+                            allocate_split_fractions(caps, floors, quantum_denom)
+                        };
+                        if let Some(fracs) = fracs_opt {
+                            let mut parts: Vec<(usize, f64)> = Vec::with_capacity(k);
+                            let mut sum_kept = 0.0;
+                            for (pos, &ci) in indices[..k].iter().enumerate() {
+                                let f = fracs[pos];
+                                if f > EPSILON {
+                                    parts.push((cands[ci].0, f));
+                                    sum_kept += f;
+                                }
+                            }
+                            if parts.len() < 2 || (sum_kept - 1.0).abs() > 1e-6 {
+                                continue;
+                            }
+                            if parts.len() < k && has_min_scopes {
+                                pruned_targets.clear();
+                                pruned_targets.extend(parts.iter().map(|&(t, _)| t));
+                                if !self.split_set_satisfies_min_scopes(model, u, &pruned_targets) {
+                                    continue;
+                                }
+                            }
+                            return Some(parts);
                         }
                     }
                     None
@@ -3267,7 +3426,75 @@ impl AssignmentState {
                         picked_idx.push(i);
                         picked_targets.push(cand.0);
                     }
-                    return try_from_indices(&picked_idx, &picked_targets, &mut caps, &mut floors);
+                    if let Some(parts) =
+                        try_from_indices(&picked_idx, &picked_targets, &mut caps, &mut floors)
+                    {
+                        return Some(parts);
+                    }
+                    if !may_have_coupled {
+                        return None;
+                    }
+                    // Coupled fallback: probe non-prefix pairs when early targets share a tight
+                    // hard quota or scoped capacity.
+                    if pin_init {
+                        let second_limit = cands.len().min(32);
+                        for second in 1..second_limit {
+                            picked_idx.clear();
+                            picked_targets.clear();
+                            picked_idx.push(0);
+                            picked_targets.push(cands[0].0);
+                            picked_idx.push(second);
+                            picked_targets.push(cands[second].0);
+                            for idx in (second + 1..cands.len()).chain(1..second) {
+                                if picked_idx.len() >= upper_k {
+                                    break;
+                                }
+                                picked_idx.push(idx);
+                                picked_targets.push(cands[idx].0);
+                            }
+                            if let Some(parts) = try_from_indices(
+                                &picked_idx,
+                                &picked_targets,
+                                &mut caps,
+                                &mut floors,
+                            ) {
+                                return Some(parts);
+                            }
+                        }
+                    } else {
+                        let pair_limit = cands.len().min(16);
+                        for i in 0..pair_limit {
+                            for j in (i + 1)..pair_limit {
+                                if i == 0 && j == 1 {
+                                    continue;
+                                }
+                                picked_idx.clear();
+                                picked_targets.clear();
+                                picked_idx.push(i);
+                                picked_targets.push(cands[i].0);
+                                picked_idx.push(j);
+                                picked_targets.push(cands[j].0);
+                                for (idx, cand) in cands.iter().enumerate() {
+                                    if picked_idx.len() >= upper_k {
+                                        break;
+                                    }
+                                    if idx != i && idx != j {
+                                        picked_idx.push(idx);
+                                        picked_targets.push(cand.0);
+                                    }
+                                }
+                                if let Some(parts) = try_from_indices(
+                                    &picked_idx,
+                                    &picked_targets,
+                                    &mut caps,
+                                    &mut floors,
+                                ) {
+                                    return Some(parts);
+                                }
+                            }
+                        }
+                    }
+                    return None;
                 }
 
                 // General path: greedily assemble mutually compatible non-prefix index subsets,
@@ -4346,16 +4573,18 @@ impl AssignmentState {
     pub fn violation_score(&self, model: &CompiledModel) -> f64 {
         let mut v = 0.0;
         let nr = model.num_resources();
-        for (t, &is_drained) in model.drained.iter().enumerate() {
-            if is_drained && self.target_unit_count[t] > 0 {
-                v += (self.target_unit_count[t] as f64) * 100.0;
+        if model.has_drained_targets {
+            for (t, &is_drained) in model.drained.iter().enumerate() {
+                if is_drained && self.target_unit_count[t] > 0 {
+                    v += (self.target_unit_count[t] as f64) * 100.0;
+                }
             }
         }
         if self.colocate_violation_units > 0 || self.colocate_missing_agreed > 0 {
             v += ((self.colocate_violation_units + self.colocate_missing_agreed) as f64) * 100.0;
         }
-        for c in &model.constraints {
-            match c {
+        for &ci in &model.non_quota_constraints {
+            match &model.constraints[ci] {
                 CompiledConstraint::Capacity {
                     resource_idx,
                     scope_key,
@@ -4377,14 +4606,6 @@ impl AssignmentState {
                             }
                         }
                     }
-                }
-                CompiledConstraint::Quota {
-                    quota_idx,
-                    limit,
-                    soft: false,
-                    ..
-                } if self.quota_used[*quota_idx] > *limit + EPSILON => {
-                    v += self.quota_used[*quota_idx] - *limit;
                 }
                 CompiledConstraint::MaxDistinctGroups {
                     distinct_idx,
@@ -4427,7 +4648,221 @@ impl AssignmentState {
                 _ => {}
             }
         }
+        for &ci in &model.hard_quota_constraints {
+            if let CompiledConstraint::Quota {
+                quota_idx, limit, ..
+            } = &model.constraints[ci]
+                && self.quota_used[*quota_idx] > *limit + EPSILON
+            {
+                v += self.quota_used[*quota_idx] - *limit;
+            }
+        }
         v
+    }
+
+    /// Exact incremental change in [`Self::violation_score`] from placing currently-unplaced unit
+    /// `u` atomically on target `t`, valid when all constraints are unscoped `Capacity`, `Quota`,
+    /// or `Drain` (i.e. no `Colocate` / `MaxDistinctGroups`). Runs in `O(nr + |Q(u, t)|)`.
+    #[inline]
+    pub fn delta_violation_place(&self, model: &CompiledModel, u: usize, t: usize) -> f64 {
+        let mut dv = 0.0;
+        let nr = model.num_resources();
+        if model.has_drained_targets && model.drained[t] {
+            dv += 100.0;
+        }
+        for &ci in &model.non_quota_constraints {
+            if let CompiledConstraint::Capacity {
+                resource_idx,
+                scope_key,
+                transient,
+                target_limits,
+                ..
+            } = &model.constraints[ci]
+                && scope_key.is_none()
+            {
+                let dem = model.demand_on(u, t, *resource_idx);
+                if dem > 0.0 {
+                    let slot = t * nr + *resource_idx;
+                    let lim = target_limits[t];
+                    let old_u = self.target_used[slot];
+                    let new_u = old_u + dem;
+                    let old_ex = if old_u > lim + EPSILON {
+                        old_u - lim
+                    } else {
+                        0.0
+                    };
+                    let new_ex = if new_u > lim + EPSILON {
+                        new_u - lim
+                    } else {
+                        0.0
+                    };
+                    dv += new_ex - old_ex;
+                    if *transient && model.initial_assignment[u] != Some(t) {
+                        let old_tr = model.target_transient_base[slot]
+                            + self.target_transient_incoming[slot];
+                        let new_tr = old_tr + dem;
+                        let old_tr_ex = if old_tr > lim + EPSILON {
+                            old_tr - lim
+                        } else {
+                            0.0
+                        };
+                        let new_tr_ex = if new_tr > lim + EPSILON {
+                            new_tr - lim
+                        } else {
+                            0.0
+                        };
+                        dv += new_tr_ex - old_tr_ex;
+                    }
+                }
+            }
+        }
+        if model.has_hard_quotas {
+            model.for_each_matching_quota(u, t, |quota_idx, resource_idx, limit, soft| {
+                if !soft {
+                    let inc = match resource_idx {
+                        Some(ri) => model.demand_on(u, t, ri),
+                        None => 1.0,
+                    };
+                    if inc > 0.0 {
+                        let old_q = self.quota_used[quota_idx];
+                        let new_q = old_q + inc;
+                        let old_ex = if old_q > limit + EPSILON {
+                            old_q - limit
+                        } else {
+                            0.0
+                        };
+                        let new_ex = if new_q > limit + EPSILON {
+                            new_q - limit
+                        } else {
+                            0.0
+                        };
+                        dv += new_ex - old_ex;
+                    }
+                }
+            });
+        }
+        dv
+    }
+
+    /// Collects linear coupling rows `sum_j a_{m,j} * f_j <= b_m` for hard `Quota` and scoped
+    /// `Capacity` constraints that touch at least 2 targets in `targets`. Single-target rows are
+    /// skipped because they are already folded into `max_feasible_fraction`.
+    fn collect_coupled_rows(
+        &self,
+        model: &CompiledModel,
+        u: usize,
+        targets: &[usize],
+        rows_a: &mut Vec<f64>,
+        rows_b: &mut Vec<f64>,
+    ) {
+        rows_a.clear();
+        rows_b.clear();
+        let k = targets.len();
+        if k < 2 {
+            return;
+        }
+        if model.has_hard_quotas {
+            let mut hits: Vec<(usize, f64, usize, f64)> = Vec::new();
+            for (j, &t) in targets.iter().enumerate() {
+                model.for_each_matching_quota(u, t, |quota_idx, resource_idx, limit, soft| {
+                    if !soft {
+                        let inc = match resource_idx {
+                            Some(ri) => model.demand_on(u, t, ri),
+                            None => 1.0,
+                        };
+                        if inc > 0.0 {
+                            hits.push((quota_idx, limit, j, inc));
+                        }
+                    }
+                });
+            }
+            if hits.len() >= 2 {
+                hits.sort_unstable_by_key(|h| h.0);
+                let mut i = 0;
+                while i < hits.len() {
+                    let qid = hits[i].0;
+                    let lim = hits[i].1;
+                    let mut end = i + 1;
+                    while end < hits.len() && hits[end].0 == qid {
+                        end += 1;
+                    }
+                    if end - i >= 2 {
+                        let start = rows_a.len();
+                        rows_a.resize(start + k, 0.0);
+                        for &(_, _, j, inc) in &hits[i..end] {
+                            rows_a[start + j] += inc;
+                        }
+                        rows_b.push((lim - self.quota_used[qid]).max(0.0));
+                    }
+                    i = end;
+                }
+            }
+        }
+        if model.has_scoped_capacity {
+            let nr = model.num_resources();
+            for &ci in &model.non_quota_constraints {
+                if let CompiledConstraint::Capacity {
+                    resource_idx,
+                    max_utilization,
+                    max_absolute,
+                    scope_key: Some(s_key),
+                    ..
+                } = &model.constraints[ci]
+                {
+                    let mut sh: Vec<(&str, usize, f64)> = Vec::new();
+                    for (j, &t) in targets.iter().enumerate() {
+                        if let Some(s_val) = model.target_scopes[t].get(s_key) {
+                            let dem = model.demand_on(u, t, *resource_idx);
+                            if dem > 0.0 {
+                                sh.push((s_val.as_str(), j, dem));
+                            }
+                        }
+                    }
+                    if sh.len() < 2 {
+                        continue;
+                    }
+                    sh.sort_unstable_by_key(|x| x.0);
+                    let mut i = 0;
+                    while i < sh.len() {
+                        let s_val = sh[i].0;
+                        let mut end = i + 1;
+                        while end < sh.len() && sh[end].0 == s_val {
+                            end += 1;
+                        }
+                        if end - i >= 2 {
+                            let mut scope_used = 0.0;
+                            let mut scope_cap = 0.0;
+                            for other_t in 0..model.num_targets() {
+                                if model.target_scopes[other_t]
+                                    .get(s_key)
+                                    .map(String::as_str)
+                                    == Some(s_val)
+                                {
+                                    scope_used += self.target_used[other_t * nr + *resource_idx];
+                                    scope_cap += model.target_capacity[other_t * nr + *resource_idx];
+                                }
+                            }
+                            let mut lim = f64::INFINITY;
+                            if let Some(max_u) = max_utilization {
+                                lim = lim.min(scope_cap * max_u);
+                            }
+                            if let Some(max_a) = max_absolute {
+                                lim = lim.min(*max_a);
+                            }
+                            if lim.is_finite() {
+                                let start = rows_a.len();
+                                rows_a.resize(start + k, 0.0);
+                                for &(_, j, dem) in &sh[i..end] {
+                                    rows_a[start + j] += dem;
+                                }
+                                rows_b.push((lim - scope_used).max(0.0));
+                            }
+                        }
+                        i = end;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -4596,4 +5031,657 @@ fn allocate_split_fractions(
     }
     Some(fracs)
 }
+
+/// Allocates split fractions summing to `1.0` across `k` targets subject to both per-target
+/// `floors[i] <= frac[i] <= caps[i]` and coupled linear constraints `sum_j a_{m,j} frac[j] <= b_m`
+/// (stored as flat `rows_a` of length `M * k` and `rows_b` of length `M`, with `a_{m,j} >= 0`).
+/// Supports both continuous fractions (`quantum_denominator == None`) and exact integer-tick
+/// fractions `ticks[i] / Q` (`quantum_denominator == Some(Q)`).
+fn allocate_split_fractions_coupled(
+    caps: &[f64],
+    floors: &[f64],
+    rows_a: &[f64],
+    rows_b: &[f64],
+    quantum_denominator: Option<u32>,
+) -> Option<Vec<f64>> {
+    let k = caps.len();
+    let num_rows = rows_b.len();
+    if k < 2 || floors.len() != k || rows_a.len() != num_rows * k {
+        return None;
+    }
+
+    // Exact O(M) 1D polytope solver for k == 2 (continuous and discrete Q).
+    if k == 2 {
+        let mut lo_f = floors[0].max(1.0 - caps[1]).max(0.0);
+        let mut hi_f = caps[0].min(1.0 - floors[1]).min(1.0);
+        for m in 0..num_rows {
+            let a0 = rows_a[m * 2];
+            let a1 = rows_a[m * 2 + 1];
+            let b = rows_b[m];
+            let diff = a0 - a1;
+            if diff > EPSILON {
+                hi_f = hi_f.min((b - a1) / diff);
+            } else if diff < -EPSILON {
+                lo_f = lo_f.max((a1 - b) / (-diff));
+            } else if a0 > b + EPSILON {
+                return None;
+            }
+        }
+        if lo_f > hi_f + EPSILON {
+            return None;
+        }
+        if let Some(q) = quantum_denominator {
+            if q < 2 {
+                return None;
+            }
+            let qf = q as f64;
+            let q_u64 = q as u64;
+            let lo0 = (floors[0] * qf - EPSILON).ceil().max(1.0) as u64;
+            let hi0 = (caps[0] * qf + EPSILON).floor().max(0.0) as u64;
+            let lo1 = (floors[1] * qf - EPSILON).ceil().max(1.0) as u64;
+            let hi1 = (caps[1] * qf + EPSILON).floor().max(0.0) as u64;
+            if lo0 > hi0 || lo1 > hi1 {
+                return None;
+            }
+            let l_q = ((lo_f * qf - EPSILON).ceil().max(1.0) as u64)
+                .max(lo0)
+                .max(q_u64.saturating_sub(hi1));
+            let u_q = ((hi_f * qf + EPSILON).floor().max(0.0) as u64)
+                .min(q_u64 - 1)
+                .min(hi0)
+                .min(q_u64.saturating_sub(lo1));
+            if l_q > u_q {
+                return None;
+            }
+            let check_ticks = |n0: u64| -> bool {
+                let n1 = q_u64 - n0;
+                if n0 < lo0 || n0 > hi0 || n1 < lo1 || n1 > hi1 {
+                    return false;
+                }
+                let f0 = (n0 as f64) / qf;
+                let f1 = (n1 as f64) / qf;
+                (0..num_rows).all(|m| rows_a[m * 2] * f0 + rows_a[m * 2 + 1] * f1 <= rows_b[m] + EPSILON)
+            };
+            let target = (q_u64 / 2).clamp(l_q, u_q);
+            let chosen_n0 = if check_ticks(target) {
+                Some(target)
+            } else if target > l_q && check_ticks(target - 1) {
+                Some(target - 1)
+            } else if target < u_q && check_ticks(target + 1) {
+                Some(target + 1)
+            } else {
+                None
+            }?;
+            let n1 = q_u64 - chosen_n0;
+            return Some(vec![(chosen_n0 as f64) / qf, (n1 as f64) / qf]);
+        }
+
+        let f0 = if lo_f > hi_f {
+            ((lo_f + hi_f) * 0.5).clamp(0.0, 1.0)
+        } else {
+            0.5_f64.clamp(lo_f, hi_f)
+        };
+        let f1 = 1.0 - f0;
+        if f0 <= EPSILON || f1 <= EPSILON {
+            return None;
+        }
+        if f0 + EPSILON < floors[0]
+            || f0 > caps[0] + EPSILON
+            || f1 + EPSILON < floors[1]
+            || f1 > caps[1] + EPSILON
+        {
+            return None;
+        }
+        for m in 0..num_rows {
+            if rows_a[m * 2] * f0 + rows_a[m * 2 + 1] * f1 > rows_b[m] + EPSILON {
+                return None;
+            }
+        }
+        return Some(vec![f0, f1]);
+    }
+
+    if let Some(q) = quantum_denominator {
+        allocate_split_fractions_coupled_discrete(caps, floors, rows_a, rows_b, q)
+    } else {
+        allocate_split_fractions_coupled_continuous(caps, floors, rows_a, rows_b)
+    }
+}
+
+/// Continuous coupled-quota split allocator for `k >= 3`: coupled water-filling followed by an
+/// exact small primal simplex fallback (Bland's rule, bounded dimensions) blended with the
+/// water-filled point for interior balance.
+fn allocate_split_fractions_coupled_continuous(
+    caps: &[f64],
+    floors: &[f64],
+    rows_a: &[f64],
+    rows_b: &[f64],
+) -> Option<Vec<f64>> {
+    let k = caps.len();
+    let num_rows = rows_b.len();
+
+    let mut sum_floor = 0.0;
+    let mut sum_cap = 0.0;
+    let mut u_box = vec![0.0; k];
+    for j in 0..k {
+        if floors[j] > caps[j] + EPSILON {
+            return None;
+        }
+        u_box[j] = (caps[j] - floors[j]).max(0.0);
+        sum_floor += floors[j];
+        sum_cap += caps[j];
+    }
+    if sum_floor > 1.0 + EPSILON || sum_cap + EPSILON < 1.0 {
+        return None;
+    }
+    let r_total = (1.0 - sum_floor).max(0.0);
+
+    let mut r_rhs = vec![0.0; num_rows];
+    for m in 0..num_rows {
+        let mut base = 0.0;
+        for j in 0..k {
+            base += rows_a[m * k + j] * floors[j];
+        }
+        if base > rows_b[m] + EPSILON {
+            return None;
+        }
+        r_rhs[m] = (rows_b[m] - base).max(0.0);
+    }
+
+    // Stage 2a: Coupled water-filling.
+    let mut y = vec![0.0; k];
+    let mut rem_b = r_rhs.clone();
+    let mut delta = r_total;
+    let mut active: Vec<usize> = (0..k).collect();
+    let mut slacks = vec![0.0; k];
+
+    for _ in 0..(k + num_rows + 4) {
+        if delta <= 1e-12 || active.is_empty() {
+            break;
+        }
+        // Compute effective slack and drop saturated indices BEFORE step calculation (prevents 0/0).
+        let mut next_active = Vec::with_capacity(active.len());
+        let mut sum_d = 0.0;
+        for &j in &active {
+            let mut s = (u_box[j] - y[j]).max(0.0);
+            for m in 0..num_rows {
+                let a = rows_a[m * k + j];
+                if a > EPSILON {
+                    s = s.min(rem_b[m].max(0.0) / a);
+                }
+            }
+            if s > EPSILON {
+                slacks[j] = s;
+                sum_d += s;
+                next_active.push(j);
+            } else {
+                slacks[j] = 0.0;
+            }
+        }
+        active = next_active;
+        if active.is_empty() || sum_d <= EPSILON {
+            break;
+        }
+
+        let mut theta = delta / sum_d;
+        for &j in &active {
+            theta = theta.min((u_box[j] - y[j]).max(0.0) / slacks[j]);
+        }
+        for m in 0..num_rows {
+            let mut ad = 0.0;
+            for &j in &active {
+                ad += rows_a[m * k + j] * slacks[j];
+            }
+            if ad > EPSILON {
+                theta = theta.min(rem_b[m].max(0.0) / ad);
+            }
+        }
+        if theta <= 1e-15 {
+            break;
+        }
+        for &j in &active {
+            y[j] += theta * slacks[j];
+        }
+        delta = (delta - theta * sum_d).max(0.0);
+        for m in 0..num_rows {
+            let mut ad = 0.0;
+            for &j in &active {
+                ad += rows_a[m * k + j] * slacks[j];
+            }
+            rem_b[m] = (rem_b[m] - theta * ad).max(0.0);
+        }
+    }
+
+    // Stage 2b: Exact small primal simplex fallback if coupled water-filling left a deficit.
+    if delta > EPSILON {
+        if k > 32 || num_rows > 64 {
+            return None;
+        }
+        let y_star = simplex_max_sum(k, rows_a, &r_rhs, &u_box)?;
+        let z_star: f64 = y_star.iter().sum();
+        if z_star + EPSILON < r_total {
+            return None;
+        }
+        let sum_wf: f64 = y.iter().sum();
+        let denom = z_star - sum_wf;
+        if denom > 1e-15 {
+            let lambda = ((r_total - sum_wf) / denom).clamp(0.0, 1.0);
+            for j in 0..k {
+                y[j] = (1.0 - lambda) * y[j] + lambda * y_star[j];
+            }
+        } else {
+            y = y_star;
+        }
+    }
+
+    let mut fracs = vec![0.0; k];
+    let mut sum_f = 0.0;
+    for j in 0..k {
+        let f = floors[j] + y[j];
+        if f + EPSILON < floors[j] || f > caps[j] + EPSILON {
+            return None;
+        }
+        fracs[j] = if f <= EPSILON { 0.0 } else { f };
+        sum_f += fracs[j];
+    }
+    if (sum_f - 1.0).abs() > 1e-6 {
+        return None;
+    }
+    for m in 0..num_rows {
+        let mut lhs = 0.0;
+        for j in 0..k {
+            lhs += rows_a[m * k + j] * fracs[j];
+        }
+        if lhs > rows_b[m] + EPSILON {
+            return None;
+        }
+    }
+    Some(fracs)
+}
+
+/// Exact small primal simplex solver (Bland's rule, zero Phase-I since `y = 0` is primal feasible)
+/// for `max sum_{j=0}^{k-1} y_j` subject to `A y <= r`, `0 <= y <= u`.
+fn simplex_max_sum(k: usize, rows_a: &[f64], r_rhs: &[f64], u_box: &[f64]) -> Option<Vec<f64>> {
+    let m = r_rhs.len();
+    let p = m + k;
+    let mut tab = vec![0.0_f64; p * k];
+    let mut rhs = vec![0.0_f64; p];
+    let mut obj = vec![1.0_f64; k];
+    let mut basis: Vec<usize> = (k..(k + p)).collect();
+    let mut nonbasis: Vec<usize> = (0..k).collect();
+
+    for i in 0..m {
+        for j in 0..k {
+            tab[i * k + j] = rows_a[i * k + j];
+        }
+        rhs[i] = r_rhs[i].max(0.0);
+    }
+    for j in 0..k {
+        tab[(m + j) * k + j] = 1.0;
+        rhs[m + j] = u_box[j].max(0.0);
+    }
+
+    let max_pivots = 4 * (m + k).max(1);
+    for _ in 0..max_pivots {
+        // Bland's rule: entering column with obj[c] > 1e-11 and smallest variable index.
+        let mut enter_col: Option<usize> = None;
+        let mut enter_var = usize::MAX;
+        for c in 0..k {
+            if obj[c] > 1e-11 && nonbasis[c] < enter_var {
+                enter_var = nonbasis[c];
+                enter_col = Some(c);
+            }
+        }
+        let Some(q) = enter_col else {
+            break;
+        };
+
+        // Bland's rule: leaving row minimizing rhs[i] / tab[i, q], ties broken by basis[i].
+        let mut leave_row: Option<usize> = None;
+        let mut best_ratio = f64::INFINITY;
+        let mut leave_var = usize::MAX;
+        for i in 0..p {
+            let a = tab[i * k + q];
+            if a > 1e-11 {
+                let ratio = rhs[i].max(0.0) / a;
+                if ratio < best_ratio - 1e-12
+                    || ((ratio - best_ratio).abs() <= 1e-12 && basis[i] < leave_var)
+                {
+                    best_ratio = ratio;
+                    leave_var = basis[i];
+                    leave_row = Some(i);
+                }
+            }
+        }
+        let piv_row = leave_row?;
+
+        // Dictionary pivot on (piv_row, q).
+        let inv_piv = 1.0 / tab[piv_row * k + q];
+        rhs[piv_row] *= inv_piv;
+        for c in 0..k {
+            if c == q {
+                tab[piv_row * k + c] = inv_piv;
+            } else {
+                tab[piv_row * k + c] *= inv_piv;
+            }
+        }
+        for i in 0..p {
+            if i == piv_row {
+                continue;
+            }
+            let factor = tab[i * k + q];
+            if factor.abs() <= 1e-15 {
+                continue;
+            }
+            rhs[i] -= factor * rhs[piv_row];
+            for c in 0..k {
+                if c == q {
+                    tab[i * k + c] = -factor * inv_piv;
+                } else {
+                    tab[i * k + c] -= factor * tab[piv_row * k + c];
+                }
+            }
+        }
+        let obj_factor = obj[q];
+        if obj_factor.abs() > 1e-15 {
+            for c in 0..k {
+                if c == q {
+                    obj[c] = -obj_factor * inv_piv;
+                } else {
+                    obj[c] -= obj_factor * tab[piv_row * k + c];
+                }
+            }
+        }
+        std::mem::swap(&mut basis[piv_row], &mut nonbasis[q]);
+    }
+
+    let mut y_star = vec![0.0; k];
+    for i in 0..p {
+        if basis[i] < k {
+            y_star[basis[i]] = rhs[i].max(0.0);
+        }
+    }
+    Some(y_star)
+}
+
+/// Discrete integer-tick (`quantum_denominator = Some(q)`) coupled-quota allocator for `k >= 3`.
+fn allocate_split_fractions_coupled_discrete(
+    caps: &[f64],
+    floors: &[f64],
+    rows_a: &[f64],
+    rows_b: &[f64],
+    q: u32,
+) -> Option<Vec<f64>> {
+    if q < 2 {
+        return None;
+    }
+    let k = caps.len();
+    let num_rows = rows_b.len();
+    let qf = q as f64;
+    let q_u64 = q as u64;
+
+    let mut lo = vec![0u64; k];
+    let mut hi = vec![0u64; k];
+    for j in 0..k {
+        lo[j] = (floors[j] * qf - EPSILON).ceil().max(1.0) as u64;
+        hi[j] = (caps[j] * qf + EPSILON).floor().max(0.0) as u64;
+        if lo[j] > hi[j] {
+            return None;
+        }
+    }
+    let sum_lo: u64 = lo.iter().sum();
+    let sum_hi: u64 = hi.iter().sum();
+    if sum_lo > q_u64 || sum_hi < q_u64 {
+        return None;
+    }
+
+    let mut rem_b = vec![0.0; num_rows];
+    for m in 0..num_rows {
+        let mut base = 0.0;
+        for j in 0..k {
+            base += rows_a[m * k + j] * ((lo[j] as f64) / qf);
+        }
+        if base > rows_b[m] + EPSILON {
+            return None;
+        }
+        rem_b[m] = (rows_b[m] - base).max(0.0);
+    }
+
+    let can_add_one = |ticks: &[u64], j: usize, rem_b: &[f64]| -> bool {
+        if ticks[j] >= hi[j] {
+            return false;
+        }
+        (0..num_rows).all(|m| rows_a[m * k + j] / qf <= rem_b[m] + EPSILON)
+    };
+
+    // Stage 3a: Integer-tick coupled water-filling.
+    let mut ticks = lo.clone();
+    let mut rem = q_u64 - sum_lo;
+    let mut eff_slack = vec![0u64; k];
+    let mut add_vec = vec![0u64; k];
+    let mut remainders: Vec<(f64, usize)> = Vec::with_capacity(k);
+
+    while rem > 0 {
+        let mut total_s: u64 = 0;
+        for j in 0..k {
+            let mut s = hi[j] - ticks[j];
+            if s > 0 {
+                for m in 0..num_rows {
+                    let a = rows_a[m * k + j];
+                    if a > EPSILON {
+                        let max_t = ((rem_b[m].max(0.0) + EPSILON) * qf / a).floor().max(0.0) as u64;
+                        s = s.min(max_t);
+                    }
+                }
+            }
+            eff_slack[j] = s;
+            total_s += s;
+        }
+        if total_s == 0 {
+            break;
+        }
+
+        remainders.clear();
+        let mut added_total = 0u64;
+        for j in 0..k {
+            if eff_slack[j] == 0 {
+                add_vec[j] = 0;
+                continue;
+            }
+            let exact = (rem as f64) * (eff_slack[j] as f64 / total_s as f64);
+            let add = (exact.floor() as u64).min(eff_slack[j]);
+            add_vec[j] = add;
+            added_total += add;
+            remainders.push((exact - (add as f64), j));
+        }
+
+        // Scale batch step down if coupled rows would overshoot.
+        if added_total > 0 {
+            let mut scale = 1.0_f64;
+            for m in 0..num_rows {
+                let mut lhs = 0.0;
+                for j in 0..k {
+                    lhs += rows_a[m * k + j] * ((add_vec[j] as f64) / qf);
+                }
+                if lhs > rem_b[m] + EPSILON {
+                    scale = scale.min(rem_b[m].max(0.0) / lhs);
+                }
+            }
+            if scale < 1.0 {
+                added_total = 0;
+                for add in &mut add_vec {
+                    *add = ((*add as f64) * scale).floor().max(0.0) as u64;
+                    added_total += *add;
+                }
+            }
+        }
+
+        if added_total > 0 {
+            for j in 0..k {
+                ticks[j] += add_vec[j];
+            }
+            for m in 0..num_rows {
+                let mut used = 0.0;
+                for j in 0..k {
+                    used += rows_a[m * k + j] * ((ticks[j] as f64) / qf);
+                }
+                rem_b[m] = (rows_b[m] - used).max(0.0);
+            }
+            rem -= added_total;
+        } else {
+            // Largest-remainder single-tick greedy step respecting coupled rows.
+            remainders.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            let mut placed_any = false;
+            for &(_, j) in &remainders {
+                if rem == 0 {
+                    break;
+                }
+                if can_add_one(&ticks, j, &rem_b) {
+                    ticks[j] += 1;
+                    for m in 0..num_rows {
+                        rem_b[m] = (rem_b[m] - rows_a[m * k + j] / qf).max(0.0);
+                    }
+                    rem -= 1;
+                    placed_any = true;
+                }
+            }
+            if !placed_any {
+                break;
+            }
+        }
+    }
+
+    // Stage 3b: Continuous LP + safe integer rounding fallback if Stage 3a left a deficit.
+    if rem > 0 {
+        let floors_q: Vec<f64> = lo.iter().map(|&v| (v as f64) / qf).collect();
+        let caps_q: Vec<f64> = hi.iter().map(|&v| (v as f64) / qf).collect();
+        let f_star = allocate_split_fractions_coupled_continuous(&caps_q, &floors_q, rows_a, rows_b)?;
+
+        let mut rounded = vec![0u64; k];
+        for j in 0..k {
+            rounded[j] = ((f_star[j] * qf).floor().max(0.0) as u64).clamp(lo[j], hi[j]);
+        }
+        let mut sum_r: u64 = rounded.iter().sum();
+        while sum_r > q_u64 {
+            let mut dec_j: Option<usize> = None;
+            let mut min_frac = f64::INFINITY;
+            for j in 0..k {
+                if rounded[j] > lo[j] {
+                    let frac = f_star[j] * qf - (rounded[j] as f64);
+                    if frac < min_frac {
+                        min_frac = frac;
+                        dec_j = Some(j);
+                    }
+                }
+            }
+            let j = dec_j?;
+            rounded[j] -= 1;
+            sum_r -= 1;
+        }
+
+        // Recompute exact remaining budgets for rounded ticks.
+        let mut rb = vec![0.0; num_rows];
+        for m in 0..num_rows {
+            let mut used = 0.0;
+            for j in 0..k {
+                used += rows_a[m * k + j] * ((rounded[j] as f64) / qf);
+            }
+            if used > rows_b[m] + EPSILON {
+                return None;
+            }
+            rb[m] = (rows_b[m] - used).max(0.0);
+        }
+
+        let mut deficit = q_u64 - sum_r;
+        if deficit > 0 {
+            let mut order: Vec<(f64, usize)> = (0..k)
+                .map(|j| (f_star[j] * qf - (rounded[j] as f64), j))
+                .collect();
+            order.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            for &(_, j) in &order {
+                if deficit == 0 {
+                    break;
+                }
+                if can_add_one(&rounded, j, &rb) {
+                    rounded[j] += 1;
+                    for m in 0..num_rows {
+                        rb[m] = (rb[m] - rows_a[m * k + j] / qf).max(0.0);
+                    }
+                    deficit -= 1;
+                }
+            }
+        }
+
+        // Bounded 1-for-2 tick exchange (+e_i + e_j - e_p) if deficit still remains.
+        if deficit > 0 && k <= 16 {
+            'exchange: while deficit > 0 {
+                for p in 0..k {
+                    if rounded[p] <= lo[p] {
+                        continue;
+                    }
+                    for i in 0..k {
+                        if i == p || rounded[i] >= hi[i] {
+                            continue;
+                        }
+                        for j in i..k {
+                            if j == p {
+                                continue;
+                            }
+                            let need_j = if i == j { 2 } else { 1 };
+                            if rounded[j] + need_j > hi[j] {
+                                continue;
+                            }
+                            let ok = (0..num_rows).all(|m| {
+                                let delta = (rows_a[m * k + i] + rows_a[m * k + j]
+                                    - rows_a[m * k + p])
+                                    / qf;
+                                delta <= rb[m] + EPSILON
+                            });
+                            if ok {
+                                rounded[p] -= 1;
+                                rounded[i] += 1;
+                                rounded[j] += 1;
+                                for m in 0..num_rows {
+                                    let delta = (rows_a[m * k + i] + rows_a[m * k + j]
+                                        - rows_a[m * k + p])
+                                        / qf;
+                                    rb[m] = (rb[m] - delta).max(0.0);
+                                }
+                                deficit -= 1;
+                                continue 'exchange;
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+        }
+
+        if deficit > 0 {
+            return None;
+        }
+        ticks = rounded;
+    }
+
+    // Final exact verification of tick sum, box bounds, and coupled rows.
+    let final_sum: u64 = ticks.iter().sum();
+    if final_sum != q_u64 {
+        return None;
+    }
+    for j in 0..k {
+        if ticks[j] < lo[j] || ticks[j] > hi[j] {
+            return None;
+        }
+    }
+    for m in 0..num_rows {
+        let mut used = 0.0;
+        for j in 0..k {
+            used += rows_a[m * k + j] * ((ticks[j] as f64) / qf);
+        }
+        if used > rows_b[m] + EPSILON {
+            return None;
+        }
+    }
+    Some(ticks.into_iter().map(|t| (t as f64) / qf).collect())
+}
+
 
