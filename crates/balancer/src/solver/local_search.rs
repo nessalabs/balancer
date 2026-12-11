@@ -1090,6 +1090,7 @@ impl LocalSearchEngine {
                 };
 
                 let mut trial = 0usize;
+                let mut tunnel_attempts = 0usize;
                 while stale_best < max_stale
                     && !time_exceeded(evaluations)
                     && !(model.all_goals_non_negative
@@ -1168,6 +1169,43 @@ impl LocalSearchEngine {
                             cache_dirty = true;
                             stale_best = 0;
                             // Polish customer assignments via 1-move + 2-swap on the next burst.
+                            continue;
+                        }
+                    }
+
+                    // Lagrangian Feasibility Tunneling (Strategic Oscillation + Dual Shadow Prices,
+                    // Yagiura-Ibaraki-Glover 2004): on tight capacity-constrained discrete problems,
+                    // temporarily relax capacity into per-(target,resource) dual prices lambda,
+                    // tunnel through thin infeasible barriers, and repair via subgradient dual ascent.
+                    if tunnel_attempts < 8
+                        && stale_best >= 12
+                        && trial.is_multiple_of(32)
+                        && movable.len() <= 2_000
+                        && !model.has_splittable_units
+                        && !model.has_hard_quotas
+                        && !model.has_scoped_capacity
+                        && model.depend_table_sizes.is_empty()
+                        && model.distinct_group_table_sizes.is_empty()
+                        && model.colocate_table_sizes.is_empty()
+                        && model.churn_constraints.is_empty()
+                    {
+                        tunnel_attempts += 1;
+                        if run_lagrangian_tunneling_pass(
+                            model,
+                            &mut state,
+                            &movable,
+                            &mut cur_score,
+                            &mut cand_score,
+                            &mut delta_buf,
+                            &mut global_best_score,
+                            &mut global_best_assign,
+                            &mut evaluations,
+                            &mut rng,
+                            &time_exceeded,
+                            tunnel_attempts,
+                        ) {
+                            cache_dirty = true;
+                            stale_best = 0;
                             continue;
                         }
                     }
@@ -3646,6 +3684,280 @@ fn run_bottleneck_ejection_chains(
         }
     }
 }
+
+/// Lagrangian Feasibility Tunneling (Strategic Oscillation + Dual Shadow Prices,
+/// Yagiura–Ibaraki–Glover 2004):
+///
+/// On tight pure-capacity discrete problems (GAP, Bin Packing, SSCFLP), feasible solutions often
+/// form disconnected islands under feasible 1-moves. This pass:
+/// 1. Relaxes unscoped `Capacity` into per-(target, resource) shadow prices $\lambda_{t,r} > 0$,
+///    minimizing $L(x, \lambda) = f_0(x) + \sum_{t,r} \lambda_{t,r} \max(0, \text{used}_{t,r} - \text{lim}_{t,r})$.
+/// 2. Tunnels briefly into the slightly-infeasible region (2 Lagrangian 1-move sweeps, plus a
+///    Lagrangian facility-close probe when `FixedCost` is active).
+/// 3. Repairs back to the feasible boundary via multiplicative subgradient dual ascent
+///    ($\lambda_{t,r} \leftarrow 2.0\,\lambda_{t,r}$ on overloaded slots) and reduced-cost
+///    ejections.
+/// 4. Commits if and only if the landed state is 100% feasible and strictly improves `cur_score`;
+///    otherwise restores the exact pre-tunnel feasible state.
+#[allow(clippy::too_many_arguments)]
+fn run_lagrangian_tunneling_pass(
+    model: &CompiledModel,
+    state: &mut AssignmentState,
+    movable: &[usize],
+    cur_score: &mut [f64],
+    cand_score: &mut [f64],
+    delta_buf: &mut [f64],
+    global_best_score: &mut [f64],
+    global_best_assign: &mut Vec<Option<usize>>,
+    evaluations: &mut u64,
+    rng: &mut SplitMix64,
+    time_exceeded: &impl Fn(u64) -> bool,
+    attempt: usize,
+) -> bool {
+    let nr = model.num_resources();
+    let nt = model.num_targets();
+    if nr == 0 || nt < 2 || cur_score.is_empty() || model.has_non_separable_goals {
+        return false;
+    }
+
+    // Verify every non-quota constraint is strictly unscoped non-transient `Capacity` or `Drain`
+    // so no `Spread`, `Colocate`, `Depend`, or `MaxChurn` rule can ever be bypassed.
+    let mut cap_lim = vec![f64::INFINITY; nt * nr];
+    let mut has_cap = false;
+    for &ci in &model.non_quota_constraints {
+        match &model.constraints[ci] {
+            crate::compiled::CompiledConstraint::Capacity {
+                resource_idx,
+                scope_key: None,
+                transient: false,
+                target_limits,
+                ..
+            } => {
+                has_cap = true;
+                for (t, &lim) in target_limits.iter().enumerate() {
+                    let slot = t * nr + *resource_idx;
+                    cap_lim[slot] = cap_lim[slot].min(lim);
+                }
+            }
+            crate::compiled::CompiledConstraint::Drain { .. } => {}
+            _ => return false,
+        }
+    }
+    if !has_cap {
+        return false;
+    }
+
+    // Bit-exact snapshot of pre-tunnel feasible state for guaranteed safe rollback.
+    let saved_state = state.clone();
+
+    // Scale-calibrate initial Lagrangian shadow prices from current tier-0 score & demand.
+    let mut total_dem = 0.0_f64;
+    for &u in movable {
+        total_dem += model.sort_demand(u);
+    }
+    let avg_cost = (cur_score[0].abs() / (movable.len() as f64).max(1.0)).max(1.0);
+    let avg_dem = (total_dem / (movable.len() as f64).max(1.0)).max(1e-6);
+    const SCALES: [f64; 4] = [0.25, 0.6, 1.1, 1.8];
+    let init_lambda = (avg_cost / avg_dem) * SCALES[attempt % SCALES.len()];
+    let mut lambda = vec![init_lambda; nt * nr];
+
+    let cap_excess = |st: &AssignmentState| -> f64 {
+        let mut ex = 0.0_f64;
+        for (slot, &lim) in cap_lim.iter().enumerate() {
+            if lim.is_finite() {
+                let ov = st.target_used[slot] - lim;
+                if ov > EPSILON {
+                    ex += ov;
+                }
+            }
+        }
+        ex
+    };
+
+    // Helper: evaluate exact Lagrangian delta of placing unplaced `u` onto `t` (vs. current state).
+    let lagrangian_place_cost = |st: &AssignmentState,
+                                 u: usize,
+                                 t: usize,
+                                 lam: &[f64],
+                                 dbuf: &mut [f64]|
+     -> f64 {
+        st.delta_place_separable(model, u, t, dbuf);
+        let mut pen = 0.0_f64;
+        for r in 0..nr {
+            let slot = t * nr + r;
+            let lim = cap_lim[slot];
+            if lim.is_finite() {
+                let d = model.demand_on(u, t, r);
+                if d > 0.0 {
+                    let cur = st.target_used[slot];
+                    let dex = (cur + d - lim).max(0.0) - (cur - lim).max(0.0);
+                    pen += lam[slot] * dex;
+                }
+            }
+        }
+        dbuf[0] + pen
+    };
+
+    // Optional FixedCost tunneling kick: close 1 random open target by dispersing its units to
+    // other currently-open targets under Lagrangian pricing (temporarily overflowing them).
+    if model.has_fixed_cost_goal && attempt.is_multiple_of(2) {
+        let open_targets: Vec<usize> = (0..nt)
+            .filter(|&t| !model.drained[t] && state.target_unit_count[t] > 0)
+            .collect();
+        if open_targets.len() >= 2 {
+            let t_close = open_targets[rng.range(open_targets.len())];
+            let victims: Vec<usize> = movable
+                .iter()
+                .copied()
+                .filter(|&u| state.unit_to_target[u] == Some(t_close))
+                .collect();
+            for &u in &victims {
+                if time_exceeded(*evaluations) {
+                    break;
+                }
+                state.unplace(model, u);
+                let mut best_t = None;
+                let mut best_c = f64::INFINITY;
+                for &t in model.eligible_targets_for(u) {
+                    if t == t_close || state.target_unit_count[t] == 0 {
+                        continue;
+                    }
+                    *evaluations += 1;
+                    let c = lagrangian_place_cost(state, u, t, &lambda, delta_buf);
+                    if c < best_c {
+                        best_c = c;
+                        best_t = Some(t);
+                    }
+                }
+                if let Some(bt) = best_t {
+                    state.place(model, u, bt);
+                } else {
+                    state.place(model, u, t_close);
+                }
+            }
+        }
+    }
+
+    // Phase 1: Tunnel into slightly-infeasible region (2 Lagrangian 1-move sweeps).
+    for _ in 0..2 {
+        if time_exceeded(*evaluations) {
+            break;
+        }
+        let mut changed = false;
+        for &u in movable {
+            if time_exceeded(*evaluations) {
+                break;
+            }
+            let Some(from_t) = state.unit_to_target[u] else {
+                continue;
+            };
+            let elig = model.eligible_targets_for(u);
+            if elig.len() < 2 {
+                continue;
+            }
+            state.unplace(model, u);
+            let cur_c = lagrangian_place_cost(state, u, from_t, &lambda, delta_buf);
+            let mut best_t = from_t;
+            let mut best_c = cur_c - 1e-9;
+            for &t in elig {
+                if t == from_t {
+                    continue;
+                }
+                *evaluations += 1;
+                let c = lagrangian_place_cost(state, u, t, &lambda, delta_buf);
+                if c < best_c {
+                    best_c = c;
+                    best_t = t;
+                }
+            }
+            state.place(model, u, best_t);
+            if best_t != from_t {
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Phase 2: Subgradient dual ascent + reduced-cost feasibility repair (up to 8 rounds).
+    let mut landed_feasible = cap_excess(state) <= EPSILON;
+    for _round in 0..8 {
+        if landed_feasible || time_exceeded(*evaluations) {
+            break;
+        }
+        // Multiplicative dual ascent on overloaded (target, resource) slots.
+        let mut target_over = vec![false; nt];
+        for (t, over_flag) in target_over.iter_mut().enumerate() {
+            for r in 0..nr {
+                let slot = t * nr + r;
+                if cap_lim[slot].is_finite() && state.target_used[slot] > cap_lim[slot] + EPSILON {
+                    lambda[slot] = (lambda[slot] * 2.0).min(1e12);
+                    *over_flag = true;
+                }
+            }
+        }
+
+        // Eject cheapest reduced-cost units off overloaded targets.
+        let mut any_moved = false;
+        for &u in movable {
+            if time_exceeded(*evaluations) {
+                break;
+            }
+            let Some(from_t) = state.unit_to_target[u] else {
+                continue;
+            };
+            if !target_over[from_t] {
+                continue;
+            }
+            state.unplace(model, u);
+            let cur_c = lagrangian_place_cost(state, u, from_t, &lambda, delta_buf);
+            let mut best_t = from_t;
+            let mut best_c = cur_c - 1e-9;
+            for &t in model.eligible_targets_for(u) {
+                if t == from_t {
+                    continue;
+                }
+                *evaluations += 1;
+                let c = lagrangian_place_cost(state, u, t, &lambda, delta_buf);
+                if c < best_c {
+                    best_c = c;
+                    best_t = t;
+                }
+            }
+            state.place(model, u, best_t);
+            if best_t != from_t {
+                any_moved = true;
+            }
+        }
+        landed_feasible = cap_excess(state) <= EPSILON;
+        if !any_moved && !landed_feasible {
+            // Escalate lambda faster if stuck on an overloaded target.
+            for slot in 0..(nt * nr) {
+                if cap_lim[slot].is_finite() && state.target_used[slot] > cap_lim[slot] + EPSILON {
+                    lambda[slot] = (lambda[slot] * 4.0).min(1e12);
+                }
+            }
+        }
+    }
+
+    if landed_feasible && state.violation_score(model) <= EPSILON {
+        state.evaluate_dense(model, cand_score);
+        if cmp_dense_lex(cand_score, cur_score) == Ordering::Less {
+            cur_score.copy_from_slice(cand_score);
+            if cmp_dense_lex(cur_score, global_best_score) == Ordering::Less {
+                global_best_score.copy_from_slice(cur_score);
+                global_best_assign.clone_from(&state.unit_to_target);
+            }
+            return true;
+        }
+    }
+
+    // Bit-exact safe rollback to pre-tunnel feasible state.
+    *state = saved_state;
+    false
+}
+
 
 
 

@@ -1496,6 +1496,10 @@ fn solve_ils_single(inst: &CvrpInstance, cfg: &HgsConfig, seed: u64) -> CvrpSolu
     let mut best_cost = state.total_cost;
     let mut cur_cost = state.total_cost;
 
+    // Diverse Elite Pool (K = 8) for Exact Bipartite-Component Pareto Sewing and Phase-2 restarts.
+    let mut elite: Vec<IlsState> = Vec::with_capacity(8);
+    elite.push(best_state.clone());
+
     let avg_route_len = ((n - 1) as f64
         / state.r_len.iter().filter(|&&l| l > 0).count().max(1) as f64)
         .max(2.0);
@@ -1516,6 +1520,35 @@ fn solve_ils_single(inst: &CvrpInstance, cfg: &HgsConfig, seed: u64) -> CvrpSolu
     let mut rem_stamp: u32 = 0;
     let mut route_seen: Vec<u32> = vec![0; state.r_head.len() + 128];
     let mut route_stamp: u32 = 0;
+    let mut touched_routes: Vec<usize> = Vec::with_capacity(64);
+    let mut swap_star_scratch = SwapStarScratch::new();
+
+    // Initial SWAP* pass across all active routes.
+    touched_routes.clear();
+    for (r, &len) in state.r_len.iter().enumerate() {
+        if len > 0 {
+            touched_routes.push(r);
+        }
+    }
+    if swap_star_touched(
+        inst,
+        &cache,
+        &mut state,
+        &touched_routes,
+        &mut undo,
+        &mut frontier,
+        &mut route_seen,
+        &mut route_stamp,
+        &mut swap_star_scratch,
+    ) {
+        local_search_dirty(inst, &cache, &mut state, &mut frontier, &mut undo, ls_gran);
+        if state.total_cost < best_cost {
+            best_cost = state.total_cost;
+            best_state = state.clone();
+            cur_cost = best_cost;
+            elite[0] = best_state.clone();
+        }
+    }
 
     let mut iterations: usize = 0;
     let mut no_improve: usize = 0;
@@ -1550,6 +1583,29 @@ fn solve_ils_single(inst: &CvrpInstance, cfg: &HgsConfig, seed: u64) -> CvrpSolu
 
         local_search_dirty(inst, &cache, &mut state, &mut frontier, &mut undo, ls_gran);
 
+        // Localized SWAP* on the small set of routes modified in this iteration (Vidal 2022).
+        if !undo.saved_meta.is_empty() && undo.saved_meta.len() <= 24 {
+            touched_routes.clear();
+            for &(r, _, _, _, _) in &undo.saved_meta {
+                if r < state.r_len.len() && state.r_len[r] > 0 {
+                    touched_routes.push(r);
+                }
+            }
+            if swap_star_touched(
+                inst,
+                &cache,
+                &mut state,
+                &touched_routes,
+                &mut undo,
+                &mut frontier,
+                &mut route_seen,
+                &mut route_stamp,
+                &mut swap_star_scratch,
+            ) {
+                local_search_dirty(inst, &cache, &mut state, &mut frontier, &mut undo, ls_gran);
+            }
+        }
+
         let new_cost = state.total_cost;
         let delta = new_cost - cur_cost;
 
@@ -1560,12 +1616,16 @@ fn solve_ils_single(inst: &CvrpInstance, cfg: &HgsConfig, seed: u64) -> CvrpSolu
             undo.commit();
             no_improve = 0;
             omega_f = (omega_f * 0.98).max(omega_min);
+            insert_elite(&mut elite, &best_state, 8);
         } else if delta <= 0 || (delta as f64) < -temp * rng.gen_f64().max(1e-12).ln() {
             cur_cost = new_cost;
             undo.commit();
             no_improve += 1;
             if delta == 0 {
                 omega_f = (omega_f * 1.02).min(omega_max);
+            }
+            if (new_cost - best_cost) as f64 <= (best_cost as f64) * 0.008 {
+                insert_elite(&mut elite, &state, 8);
             }
         } else {
             undo.rollback(inst, &cache, &mut state);
@@ -1575,14 +1635,45 @@ fn solve_ils_single(inst: &CvrpInstance, cfg: &HgsConfig, seed: u64) -> CvrpSolu
             }
         }
 
-        // Periodic exact bipartite-component recombination: harvest any disjoint spatial region
-        // where `state` improved over `best_state`, even when `state.total_cost > best_cost`!
-        if iterations.is_multiple_of(256)
-            && let Some(recombined) = recombine_bipartite(inst, &cache, &best_state, &state)
-        {
-            best_cost = recombined.total_cost;
-            best_state = recombined;
-            no_improve = 0;
+        // Periodic Exact Bipartite-Component Pareto Sewing across the Elite Pool:
+        // stitches the best disjoint spatial route clusters from `state` and every elite member
+        // in O(N * alpha(N)) time, then polishes with dirty LS.
+        if iterations.is_multiple_of(64) {
+            let mut stitched_best: Option<IlsState> = None;
+            let mut stitched_cost = best_cost;
+            if let Some(recombined) = recombine_bipartite(inst, &cache, &best_state, &state)
+                && recombined.total_cost < stitched_cost
+            {
+                stitched_cost = recombined.total_cost;
+                stitched_best = Some(recombined);
+            }
+            for e in &elite {
+                if let Some(recombined) = recombine_bipartite(inst, &cache, &best_state, e)
+                    && recombined.total_cost < stitched_cost
+                {
+                    stitched_cost = recombined.total_cost;
+                    stitched_best = Some(recombined);
+                }
+                if let Some(recombined) = recombine_bipartite(inst, &cache, e, &state)
+                    && recombined.total_cost < stitched_cost
+                {
+                    stitched_cost = recombined.total_cost;
+                    stitched_best = Some(recombined);
+                }
+            }
+            if let Some(mut winner) = stitched_best {
+                frontier.clear();
+                for u in 1..n {
+                    frontier.push(u);
+                }
+                local_search_dirty(inst, &cache, &mut winner, &mut frontier, &mut undo, ls_gran);
+                if winner.total_cost < best_cost {
+                    best_cost = winner.total_cost;
+                    best_state = winner;
+                    insert_elite(&mut elite, &best_state, 8);
+                    no_improve = 0;
+                }
+            }
         }
 
         if iterations.is_multiple_of(512) {
@@ -1593,13 +1684,20 @@ fn solve_ils_single(inst: &CvrpInstance, cfg: &HgsConfig, seed: u64) -> CvrpSolu
             if cur_cost < best_cost {
                 best_cost = cur_cost;
                 best_state = state.clone();
+                insert_elite(&mut elite, &best_state, 8);
                 no_improve = 0;
             }
         }
 
-        if no_improve >= 3500 {
-            state = best_state.clone();
-            cur_cost = best_cost;
+        if no_improve >= 1800 {
+            // AILS-II-style Phase-2 restart from a diverse elite member (or global best).
+            let pick = if elite.len() > 1 && rng.gen_range(3) != 0 {
+                &elite[rng.gen_range(elite.len())]
+            } else {
+                &best_state
+            };
+            state = pick.clone();
+            cur_cost = state.total_cost;
             no_improve = 0;
             omega_f = (omega_min + omega_max) * 0.5;
         }
@@ -1759,3 +1857,296 @@ fn recombine_bipartite(
         total_cost,
     })
 }
+
+/// Inserts `cand` into the diverse elite pool (max size `cap`), deduplicating by cost so every
+/// elite solution represents a distinct basin for Bipartite-Component Pareto Sewing.
+fn insert_elite(elite: &mut Vec<IlsState>, cand: &IlsState, cap: usize) {
+    if elite.iter().any(|e| e.total_cost == cand.total_cost) {
+        return;
+    }
+    if elite.len() < cap {
+        elite.push(cand.clone());
+        return;
+    }
+    let mut worst_idx = 0usize;
+    for i in 1..elite.len() {
+        if elite[i].total_cost > elite[worst_idx].total_cost {
+            worst_idx = i;
+        }
+    }
+    if cand.total_cost < elite[worst_idx].total_cost {
+        elite[worst_idx] = cand.clone();
+    }
+}
+
+/// Reusable scratch buffers for zero-allocation localized SWAP* (Vidal 2022).
+struct SwapStarScratch {
+    r1_nodes: Vec<usize>,
+    r2_nodes: Vec<usize>,
+    r1_rem: Vec<i32>,
+    r2_rem: Vec<i32>,
+    /// Top-3 cheapest insertion slots `(delta, after_node, next_node)` of each `u` in `r1` into `r2`.
+    ins_u_in_r2: Vec<[(i32, usize, usize); 3]>,
+    /// Top-3 cheapest insertion slots `(delta, after_node, next_node)` of each `v` in `r2` into `r1`.
+    ins_v_in_r1: Vec<[(i32, usize, usize); 3]>,
+    nbr_routes: Vec<usize>,
+}
+
+impl SwapStarScratch {
+    fn new() -> Self {
+        Self {
+            r1_nodes: Vec::with_capacity(64),
+            r2_nodes: Vec::with_capacity(64),
+            r1_rem: Vec::with_capacity(64),
+            r2_rem: Vec::with_capacity(64),
+            ins_u_in_r2: Vec::with_capacity(64),
+            ins_v_in_r1: Vec::with_capacity(64),
+            nbr_routes: Vec::with_capacity(64),
+        }
+    }
+}
+
+/// Localized SWAP* (Vidal 2022) on `touched_routes`:
+/// For each touched route `r1` and each spatially adjacent route `r2`, precomputes the top-3
+/// cheapest insertion slots of every `u in r1` into `r2` and every `v in r2` into `r1` in
+/// $O(|r_1| \cdot |r_2|)$ distance evaluations (exact, zero-allocation), then evaluates all
+/// capacity-feasible `(u, v)` best-position swaps in $O(1)$ per pair!
+#[allow(clippy::too_many_arguments)]
+fn swap_star_touched(
+    inst: &CvrpInstance,
+    cache: &SparseCache,
+    st: &mut IlsState,
+    touched_routes: &[usize],
+    undo: &mut UndoLog,
+    frontier: &mut DirtyFrontier,
+    route_seen: &mut Vec<u32>,
+    route_stamp: &mut u32,
+    sc: &mut SwapStarScratch,
+) -> bool {
+    let cap = inst.capacity;
+    let mut any_improved = false;
+
+    for &r1 in touched_routes {
+        if r1 >= st.r_len.len() || st.r_len[r1] == 0 || st.r_len[r1] > 48 {
+            continue;
+        }
+        // Discover spatially neighboring routes via correlated neighbors of nodes in `r1`.
+        if route_seen.len() < st.r_len.len() {
+            route_seen.resize(st.r_len.len(), 0);
+        }
+        *route_stamp = route_stamp.wrapping_add(1);
+        if *route_stamp == 0 {
+            route_seen.fill(0);
+            *route_stamp = 1;
+        }
+        let stamp = *route_stamp;
+        route_seen[r1] = stamp;
+        sc.nbr_routes.clear();
+
+        let mut cur = st.r_head[r1];
+        while cur != 0 {
+            for &nb in inst.correlated[cur].iter().take(12) {
+                let r2 = st.route_of[nb];
+                if r2 < st.r_len.len()
+                    && st.r_len[r2] > 0
+                    && st.r_len[r2] <= 48
+                    && route_seen[r2] != stamp
+                {
+                    route_seen[r2] = stamp;
+                    sc.nbr_routes.push(r2);
+                }
+            }
+            cur = st.next[cur];
+        }
+
+        let num_nbrs = sc.nbr_routes.len().min(10);
+        for ni in 0..num_nbrs {
+            if st.r_len[r1] == 0 {
+                break;
+            }
+            let r2 = sc.nbr_routes[ni];
+            if st.r_len[r2] == 0 {
+                continue;
+            }
+            if try_swap_star_pair(inst, cache, st, r1, r2, cap, undo, frontier, sc) {
+                any_improved = true;
+            }
+        }
+    }
+
+    any_improved
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_swap_star_pair(
+    inst: &CvrpInstance,
+    cache: &SparseCache,
+    st: &mut IlsState,
+    r1: usize,
+    r2: usize,
+    cap: i32,
+    undo: &mut UndoLog,
+    frontier: &mut DirtyFrontier,
+    sc: &mut SwapStarScratch,
+) -> bool {
+    const INF: i32 = i32::MAX / 4;
+
+    sc.r1_nodes.clear();
+    sc.r1_rem.clear();
+    let mut cur = st.r_head[r1];
+    while cur != 0 {
+        let pu = st.prev[cur];
+        let nu = st.next[cur];
+        let rem = cache.dist(inst, pu, nu) - st.d_prev[cur] - st.d_next[cur];
+        sc.r1_nodes.push(cur);
+        sc.r1_rem.push(rem);
+        cur = nu;
+    }
+
+    sc.r2_nodes.clear();
+    sc.r2_rem.clear();
+    cur = st.r_head[r2];
+    while cur != 0 {
+        let pv = st.prev[cur];
+        let nv = st.next[cur];
+        let rem = cache.dist(inst, pv, nv) - st.d_prev[cur] - st.d_next[cur];
+        sc.r2_nodes.push(cur);
+        sc.r2_rem.push(rem);
+        cur = nv;
+    }
+
+    let n1 = sc.r1_nodes.len();
+    let n2 = sc.r2_nodes.len();
+    if n1 == 0 || n2 == 0 {
+        return false;
+    }
+
+    let push_top3 = |slots: &mut [(i32, usize, usize); 3], delta: i32, a: usize, b: usize| {
+        if delta < slots[0].0 {
+            slots[2] = slots[1];
+            slots[1] = slots[0];
+            slots[0] = (delta, a, b);
+        } else if delta < slots[1].0 {
+            slots[2] = slots[1];
+            slots[1] = (delta, a, b);
+        } else if delta < slots[2].0 {
+            slots[2] = (delta, a, b);
+        }
+    };
+
+    // Precompute top-3 insertion slots of every u in r1 into r2.
+    sc.ins_u_in_r2.clear();
+    sc.ins_u_in_r2.resize(n1, [(INF, 0, 0); 3]);
+    for i in 0..n1 {
+        let u = sc.r1_nodes[i];
+        let slots = &mut sc.ins_u_in_r2[i];
+        let h2 = sc.r2_nodes[0];
+        let d0 = cache.dist(inst, 0, u) + cache.dist(inst, u, h2) - st.d_prev[h2];
+        push_top3(slots, d0, 0, h2);
+        for &a in &sc.r2_nodes {
+            let b = st.next[a];
+            let d = cache.dist(inst, a, u) + cache.dist(inst, u, b) - st.d_next[a];
+            push_top3(slots, d, a, b);
+        }
+    }
+
+    // Precompute top-3 insertion slots of every v in r2 into r1.
+    sc.ins_v_in_r1.clear();
+    sc.ins_v_in_r1.resize(n2, [(INF, 0, 0); 3]);
+    for j in 0..n2 {
+        let v = sc.r2_nodes[j];
+        let slots = &mut sc.ins_v_in_r1[j];
+        let h1 = sc.r1_nodes[0];
+        let d0 = cache.dist(inst, 0, v) + cache.dist(inst, v, h1) - st.d_prev[h1];
+        push_top3(slots, d0, 0, h1);
+        for &a in &sc.r1_nodes {
+            let b = st.next[a];
+            let d = cache.dist(inst, a, v) + cache.dist(inst, v, b) - st.d_next[a];
+            push_top3(slots, d, a, b);
+        }
+    }
+
+    let load1 = st.r_load[r1];
+    let load2 = st.r_load[r2];
+
+    let mut best_delta = 0i32;
+    let mut best_move: Option<(usize, usize, usize, usize)> = None;
+
+    for i in 0..n1 {
+        let u = sc.r1_nodes[i];
+        let du = inst.demands[u];
+        let rem_u = sc.r1_rem[i];
+        let pu = st.prev[u];
+        let nu = st.next[u];
+        let d_pu_nu = cache.dist(inst, pu, nu);
+
+        for j in 0..n2 {
+            let v = sc.r2_nodes[j];
+            let dv = inst.demands[v];
+            if load1 - du + dv > cap || load2 - dv + du > cap {
+                continue;
+            }
+            let rem_v = sc.r2_rem[j];
+
+            // Best insertion of u into r2 \ {v}: either non-adjacent top-3 slot or in-place of v.
+            let pv = st.prev[v];
+            let nv = st.next[v];
+            let d_pv_nv = cache.dist(inst, pv, nv);
+            let mut best_u_cost = cache.dist(inst, pv, u) + cache.dist(inst, u, nv) - d_pv_nv;
+            let mut best_u_after = pv;
+            for &(c, a, b) in &sc.ins_u_in_r2[i] {
+                if a != v && b != v {
+                    if c < best_u_cost {
+                        best_u_cost = c;
+                        best_u_after = a;
+                    }
+                    break;
+                }
+            }
+
+            // Best insertion of v into r1 \ {u}: either non-adjacent top-3 slot or in-place of u.
+            let mut best_v_cost = cache.dist(inst, pu, v) + cache.dist(inst, v, nu) - d_pu_nu;
+            let mut best_v_after = pu;
+            for &(c, a, b) in &sc.ins_v_in_r1[j] {
+                if a != u && b != u {
+                    if c < best_v_cost {
+                        best_v_cost = c;
+                        best_v_after = a;
+                    }
+                    break;
+                }
+            }
+
+            let total_delta = rem_u + rem_v + best_u_cost + best_v_cost;
+            if total_delta < best_delta {
+                best_delta = total_delta;
+                best_move = Some((u, v, best_u_after, best_v_after));
+            }
+        }
+    }
+
+    if let Some((u, v, after_u_in_r2, after_v_in_r1)) = best_move {
+        let (op_u, on_u, _) = st.remove_node(inst, cache, u, undo);
+        let (op_v, on_v, _) = st.remove_node(inst, cache, v, undo);
+        if op_u != 0 {
+            frontier.push(op_u);
+        }
+        if on_u != 0 {
+            frontier.push(on_u);
+        }
+        if op_v != 0 {
+            frontier.push(op_v);
+        }
+        if on_v != 0 {
+            frontier.push(on_v);
+        }
+        st.insert_after(inst, cache, u, r2, after_u_in_r2, undo);
+        st.insert_after(inst, cache, v, r1, after_v_in_r1, undo);
+        frontier.mark_neighborhood(st, u);
+        frontier.mark_neighborhood(st, v);
+        return true;
+    }
+
+    false
+}
+
