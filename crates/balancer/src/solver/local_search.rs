@@ -2,6 +2,7 @@ use crate::compiled::{
     cmp_dense_lex, AssignmentState, CompiledConstraint, CompiledModel, EPSILON,
 };
 use crate::model::SolveMode;
+use crate::solver::dual_field::{self, DualField};
 use crate::solver::greedy::GreedyEngine;
 use crate::solver::{Budget, SolveError, Solver};
 use crate::verifier::{
@@ -9,7 +10,7 @@ use crate::verifier::{
 };
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Incremental Local Search engine supporting:
 /// - **Tier `-1` violation descent** (repairs overloaded/draining initial states automatically),
@@ -33,6 +34,10 @@ impl SplitMix64 {
 
     fn range(&mut self, upper: usize) -> usize {
         (self.next_u64() as usize) % upper
+    }
+
+    fn next_f64(&mut self) -> f64 {
+        ((self.next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
     }
 }
 
@@ -1058,6 +1063,39 @@ impl LocalSearchEngine {
                 let mut global_best_assign = state.unit_to_target.clone();
                 let mut global_best_score = cur_score.clone();
 
+                // Online Proximal-Entropic Dual Field (L_tau(pi)): activates ONLY on discrete
+                // FixedCost or pure-capacity Affinity problems (0% overhead on Balance/Spread/stream).
+                let dual_field: Option<DualField> =
+                    if dual_field::is_eligible_for_dual_field(model, &movable) {
+                        let cap = budget
+                            .max_duration
+                            .map(|d| (d / 10).min(Duration::from_millis(60)))
+                            .unwrap_or(Duration::from_millis(40));
+                        dual_field::compute_dual_field(model, &state, &movable, cap)
+                    } else {
+                        None
+                    };
+
+                if let Some(ref df) = dual_field
+                    && !time_exceeded(evaluations)
+                {
+                    run_dual_field_multistart(
+                        model,
+                        &mut state,
+                        &movable,
+                        &is_movable,
+                        df,
+                        &mut cur_score,
+                        &mut cand_score,
+                        &mut delta_buf,
+                        &mut global_best_score,
+                        &mut global_best_assign,
+                        &mut evaluations,
+                        &mut rng,
+                        &time_exceeded,
+                    );
+                }
+
                 // Scale-invariant LAHC history ring buffer (Burke & Bykov 2017):
                 // single contiguous flat slab of length `lahc_len * num_tiers` (zero inner heap allocs).
                 let lahc_len = if movable.len() <= 10 {
@@ -1147,14 +1185,45 @@ impl LocalSearchEngine {
                         cache_dirty = false;
                     }
 
-                    // Facility-level VND (CloseTarget / OpenTarget / SwapTarget) + ILS perturbation
-                    // when `GoalKind::FixedCost` is active.
-                    if model.has_fixed_cost_goal && !trial.is_multiple_of(4) {
-                        let fc_improved = fixed_cost_vnd_pass(
+                    // Facility-level VND (CloseTarget / OpenTarget / SwapTarget) + Dual-Guided ILS
+                    // perturbation when `GoalKind::FixedCost` is active.
+                    if model.has_fixed_cost_goal
+                        && (dual_field.is_some() && !trial.is_multiple_of(8)
+                            || dual_field.is_none() && !trial.is_multiple_of(4))
+                    {
+                        if dual_field.is_some() && stale_best > 0 && stale_best.is_multiple_of(25) {
+                            restore_movable_snapshot(
+                                model,
+                                &mut state,
+                                &movable,
+                                &global_best_assign,
+                            );
+                            state.evaluate_dense(model, &mut cur_score);
+                            cache_dirty = true;
+                        }
+                        if cache_dirty {
+                            for v in &mut target_units {
+                                v.clear();
+                            }
+                            for &u in &movable {
+                                if let Some(t) = state.unit_to_target[u] {
+                                    target_units[t].push(u);
+                                }
+                            }
+                            cache_dirty = false;
+                        }
+                        let do_perturb = if dual_field.is_some() {
+                            true
+                        } else {
+                            stale_best >= 4 && trial % 4 == 3
+                        };
+                        let (fc_improved, fc_mutated) = fixed_cost_vnd_pass(
                             model,
                             &mut state,
+                            &movable,
                             &is_movable,
                             &target_units,
+                            dual_field.as_ref(),
                             &mut cur_score,
                             &mut cand_score,
                             &mut delta_buf,
@@ -1163,12 +1232,17 @@ impl LocalSearchEngine {
                             &mut evaluations,
                             &mut rng,
                             &time_exceeded,
-                            stale_best >= 4 && trial % 4 == 3,
+                            do_perturb,
                         );
-                        if fc_improved {
+                        if fc_mutated {
                             cache_dirty = true;
+                        }
+                        if fc_improved {
                             stale_best = 0;
                             // Polish customer assignments via 1-move + 2-swap on the next burst.
+                            continue;
+                        } else if dual_field.is_some() {
+                            stale_best += 1;
                             continue;
                         }
                     }
@@ -1924,7 +1998,356 @@ fn try_place_units_allowed(
     Some(placed)
 }
 
-/// Fast 1-move + 2-swap customer polish restricted to currently open targets.
+/// Samples one index from `weights` proportionally to its positive weight.
+fn weighted_sample_index(weights: &[f64], rng: &mut SplitMix64) -> usize {
+    let total: f64 = weights.iter().sum();
+    if total <= 0.0 || !total.is_finite() {
+        return rng.range(weights.len());
+    }
+    let mut r = rng.next_f64() * total;
+    for (idx, &w) in weights.iter().enumerate() {
+        r -= w;
+        if r <= 0.0 {
+            return idx;
+        }
+    }
+    weights.len() - 1
+}
+
+/// Attempts to assign all `movable` units onto `open_mask` targets using regret-per-demand
+/// ordering with optional capacity shadow prices `shadow_weight * lambda_t * demand(u)`.
+/// Enforces 100% hard feasibility via `state.fast_can_place` and `state.depend_all_ok`;
+/// on any failure, restores the exact previous assignment and returns `false`.
+#[allow(clippy::too_many_arguments)]
+fn try_assign_open_set(
+    model: &CompiledModel,
+    state: &mut AssignmentState,
+    movable: &[usize],
+    open_mask: &[bool],
+    shadow_prices: Option<&[f64]>,
+    shadow_weight: f64,
+    evaluations: &mut u64,
+) -> bool {
+    let m = model.num_targets();
+    let nr = model.num_resources();
+
+    // Fast global capacity pre-check (skip when target-dependent demands exist).
+    if model.unit_target_demand.is_none() {
+        for r in 0..nr {
+            let mut open_cap = 0.0_f64;
+            for t in 0..m {
+                if open_mask[t] && !model.drained[t] {
+                    open_cap += model.target_capacity[t * nr + r];
+                }
+            }
+            let mut total_dem = 0.0_f64;
+            for u in 0..model.num_units() {
+                total_dem += model.unit_demand[u * nr + r];
+            }
+            if open_cap + EPSILON < total_dem {
+                return false;
+            }
+        }
+    }
+
+    let open_list: Vec<usize> = (0..m)
+        .filter(|&t| open_mask[t] && !model.drained[t])
+        .collect();
+    if open_list.is_empty() {
+        return false;
+    }
+
+    let mut saved: Vec<(usize, Option<usize>)> = Vec::with_capacity(movable.len());
+    for &u in movable {
+        let prev = state.unit_to_target[u];
+        saved.push((u, prev));
+        if prev.is_some() {
+            state.unplace(model, u);
+        }
+    }
+
+    // Order movable units by descending (2nd-best eff_cost - 1st-best eff_cost) / demand.
+    let mut ordered: Vec<(f64, f64, usize)> = Vec::with_capacity(movable.len());
+    for &u in movable {
+        let dem = model.sort_demand(u).max(1e-6);
+        let mut best1 = f64::INFINITY;
+        let mut best2 = f64::INFINITY;
+        for &t in &open_list {
+            if !model.is_statically_eligible(u, t) {
+                continue;
+            }
+            let mut eff = -model.affinity_for(u, t);
+            if shadow_weight > 0.0
+                && let Some(lam) = shadow_prices
+            {
+                eff += shadow_weight * lam[t] * dem;
+            }
+            if eff < best1 {
+                best2 = best1;
+                best1 = eff;
+            } else if eff < best2 {
+                best2 = eff;
+            }
+        }
+        let regret = if best2.is_finite() {
+            (best2 - best1) / dem
+        } else {
+            f64::MAX
+        };
+        ordered.push((regret, dem, u));
+    }
+    ordered.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal))
+    });
+
+    let mut placed: Vec<usize> = Vec::with_capacity(movable.len());
+    for &(_, dem, u) in &ordered {
+        let mut best_t: Option<usize> = None;
+        let mut best_eff = f64::INFINITY;
+        for &t in &open_list {
+            if !model.is_statically_eligible(u, t) {
+                continue;
+            }
+            *evaluations += 1;
+            if !state.fast_can_place(model, u, t) {
+                continue;
+            }
+            let mut eff = -model.affinity_for(u, t);
+            if shadow_weight > 0.0
+                && let Some(lam) = shadow_prices
+            {
+                eff += shadow_weight * lam[t] * dem;
+            }
+            if eff < best_eff {
+                best_eff = eff;
+                best_t = Some(t);
+            }
+        }
+        if let Some(bt) = best_t {
+            state.place(model, u, bt);
+            placed.push(u);
+        } else {
+            for &pu in placed.iter().rev() {
+                state.unplace(model, pu);
+            }
+            for &(su, prev) in &saved {
+                if let Some(pt) = prev {
+                    state.place(model, su, pt);
+                }
+            }
+            return false;
+        }
+    }
+
+    if !state.depend_all_ok(model) {
+        for &pu in placed.iter().rev() {
+            state.unplace(model, pu);
+        }
+        for &(su, prev) in &saved {
+            if let Some(pt) = prev {
+                state.place(model, su, pt);
+            }
+        }
+        return false;
+    }
+
+    true
+}
+
+/// Restores `state` to a saved `unit_to_target` assignment snapshot for all `movable` units.
+fn restore_movable_snapshot(
+    model: &CompiledModel,
+    state: &mut AssignmentState,
+    movable: &[usize],
+    snapshot: &[Option<usize>],
+) {
+    for &u in movable {
+        if state.unit_to_target[u].is_some() {
+            state.unplace(model, u);
+        }
+    }
+    for &u in movable {
+        if let Some(t) = snapshot[u] {
+            state.place(model, u, t);
+        }
+    }
+}
+
+/// Dual-Guided Multi-Start Facility Seeding driven by the online Proximal-Entropic Dual Field
+/// $(y_i^*, \lambda_i^*)$. Samples top-$k$ prefix sets and Bernoulli draws from $y_i^*$,
+/// assigns customers via dual-guided regret ordering, polishes promising feasible states,
+/// and leaves `state` at the best verified solution found.
+#[allow(clippy::too_many_arguments)]
+fn run_dual_field_multistart(
+    model: &CompiledModel,
+    state: &mut AssignmentState,
+    movable: &[usize],
+    is_movable: &[bool],
+    df: &DualField,
+    cur_score: &mut [f64],
+    cand_score: &mut [f64],
+    delta_buf: &mut [f64],
+    global_best_score: &mut [f64],
+    global_best_assign: &mut Vec<Option<usize>>,
+    evaluations: &mut u64,
+    rng: &mut SplitMix64,
+    time_exceeded: &impl Fn(u64) -> bool,
+) {
+    let m = model.num_targets();
+    let nr = model.num_resources();
+
+    if !model.has_fixed_cost_goal {
+        // Pure-capacity Affinity (e.g. GAP): try shadow-price-guided regret assignment across all targets.
+        let open_mask: Vec<bool> = (0..m).map(|t| !model.drained[t]).collect();
+        for &sw in &[0.5_f64, 1.0_f64] {
+            if time_exceeded(*evaluations) {
+                break;
+            }
+            if try_assign_open_set(
+                model,
+                state,
+                movable,
+                &open_mask,
+                Some(&df.target_shadow_price),
+                sw,
+                evaluations,
+            ) {
+                state.evaluate_dense(model, cand_score);
+                polish_open_targets(
+                    model,
+                    state,
+                    is_movable,
+                    cand_score,
+                    cur_score,
+                    delta_buf,
+                    evaluations,
+                    time_exceeded,
+                );
+                if cmp_dense_lex(cand_score, global_best_score) == Ordering::Less {
+                    global_best_score.copy_from_slice(cand_score);
+                    global_best_assign.clone_from(&state.unit_to_target);
+                }
+            }
+        }
+        restore_movable_snapshot(model, state, movable, global_best_assign);
+        state.evaluate_dense(model, cur_score);
+        return;
+    }
+
+    // FixedCost + Affinity: sort non-drained targets by descending entropic marginal y_i^*.
+    let mut ranked: Vec<usize> = (0..m).filter(|&t| !model.drained[t]).collect();
+    ranked.sort_by(|&a, &b| {
+        df.target_marginal[b]
+            .partial_cmp(&df.target_marginal[a])
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| {
+                model.target_fixed_cost[a]
+                    .partial_cmp(&model.target_fixed_cost[b])
+                    .unwrap_or(Ordering::Equal)
+            })
+    });
+
+    let total_dem: Vec<f64> = (0..nr)
+        .map(|r| {
+            (0..model.num_units())
+                .map(|u| model.unit_demand[u * nr + r])
+                .sum()
+        })
+        .collect();
+
+    let n05 = ranked
+        .iter()
+        .filter(|&&t| df.target_marginal[t] > 0.5)
+        .count();
+    let n01 = ranked
+        .iter()
+        .filter(|&&t| df.target_marginal[t] > 0.05)
+        .count();
+
+    let mut candidates: Vec<(Vec<bool>, f64)> = Vec::new();
+    let k_lo = n05.saturating_sub(2).max(1);
+    let k_hi = (n01 + 6).min(ranked.len());
+    for k in k_lo..=k_hi {
+        let mut mask = vec![false; m];
+        for &t in &ranked[..k] {
+            mask[t] = true;
+        }
+        candidates.push((mask.clone(), 0.0));
+        candidates.push((mask, 0.5));
+    }
+
+    // Add 20 randomized Bernoulli draws from y_i^* (clamped to [0.02, 0.98]), topped up by y_i^*.
+    for sample_idx in 0..20 {
+        let mut mask = vec![false; m];
+        for &t in &ranked {
+            let p = df.target_marginal[t].clamp(0.02, 0.98);
+            if rng.next_f64() < p {
+                mask[t] = true;
+            }
+        }
+        if model.unit_target_demand.is_none() {
+            let slack_mult = 1.02 + 0.02 * (sample_idx % 4) as f64;
+            for &t in &ranked {
+                let enough = (0..nr).all(|r| {
+                    let cap_sum: f64 = (0..m)
+                        .filter(|&i| mask[i])
+                        .map(|i| model.target_capacity[i * nr + r])
+                        .sum();
+                    cap_sum >= total_dem[r] * slack_mult
+                });
+                if enough {
+                    break;
+                }
+                mask[t] = true;
+            }
+        }
+        let sw = if sample_idx % 2 == 0 { 0.0 } else { 0.5 };
+        candidates.push((mask, sw));
+    }
+
+    let mut scratch_score = vec![0.0_f64; model.num_tiers()];
+    for (mask, sw) in &candidates {
+        if time_exceeded(*evaluations) {
+            break;
+        }
+        if try_assign_open_set(
+            model,
+            state,
+            movable,
+            mask,
+            Some(&df.target_shadow_price),
+            *sw,
+            evaluations,
+        ) {
+            state.evaluate_dense(model, cand_score);
+            let promising = cmp_dense_lex(cand_score, global_best_score) == Ordering::Less
+                || (global_best_score[0] > 0.0 && cand_score[0] <= global_best_score[0] * 1.04);
+            if promising {
+                polish_open_targets(
+                    model,
+                    state,
+                    is_movable,
+                    cand_score,
+                    &mut scratch_score,
+                    delta_buf,
+                    evaluations,
+                    time_exceeded,
+                );
+            }
+            if cmp_dense_lex(cand_score, global_best_score) == Ordering::Less {
+                global_best_score.copy_from_slice(cand_score);
+                global_best_assign.clone_from(&state.unit_to_target);
+            }
+        }
+    }
+
+    restore_movable_snapshot(model, state, movable, global_best_assign);
+    state.evaluate_dense(model, cur_score);
+}
+
+/// Fast 1-move + bounded 2-swap customer polish restricted to currently open targets.
 /// Keeps the open-facility set fixed (never opens a closed target) while tightening customer
 /// assignments to a local optimum before the next facility-level move.
 #[allow(clippy::too_many_arguments)]
@@ -1947,7 +2370,7 @@ fn polish_open_targets(
         return;
     }
 
-    for _round in 0..3 {
+    for _round in 0..4 {
         let mut improved = false;
         // 1-move across currently open targets.
         for u in 0..model.num_units() {
@@ -1989,6 +2412,100 @@ fn polish_open_targets(
                 improved = true;
             }
         }
+
+        // Bounded 2-swap across open targets (resolves tight capacity exchanges where 1-move stalls).
+        if model.num_units() <= 600 && open_list.len() >= 2 && open_list.len() <= 40 {
+            let mut by_target: Vec<Vec<usize>> = vec![Vec::new(); m];
+            for u in 0..model.num_units() {
+                if is_movable[u]
+                    && let Some(t) = state.unit_to_target[u]
+                {
+                    by_target[t].push(u);
+                }
+            }
+            let pure_aff_fc = !model.has_non_separable_goals
+                && model.goals.iter().all(|g| {
+                    g.tier_idx != 0
+                        || matches!(
+                            g.kind,
+                            crate::compiled::CompiledGoalKind::Affinity
+                                | crate::compiled::CompiledGoalKind::FixedCost
+                        )
+                });
+            let mut top_t: Vec<(f64, usize)> = Vec::with_capacity(open_list.len());
+            for u1 in 0..model.num_units() {
+                if !is_movable[u1] || time_exceeded(*evaluations) {
+                    continue;
+                }
+                let Some(t1) = state.unit_to_target[u1] else {
+                    continue;
+                };
+                let aff11 = model.affinity_for(u1, t1);
+                top_t.clear();
+                for &t2 in &open_list {
+                    if t2 != t1 && model.is_statically_eligible(u1, t2) {
+                        top_t.push((model.affinity_for(u1, t2), t2));
+                    }
+                }
+                top_t.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal));
+                let mut swapped = false;
+                for &(aff12, t2) in top_t.iter().take(4) {
+                    for &u2 in &by_target[t2] {
+                        if state.unit_to_target[u2] != Some(t2)
+                            || !model.is_statically_eligible(u2, t1)
+                        {
+                            continue;
+                        }
+                        if pure_aff_fc {
+                            let aff22 = model.affinity_for(u2, t2);
+                            let aff21 = model.affinity_for(u2, t1);
+                            if (aff12 + aff21) <= (aff11 + aff22) + EPSILON {
+                                continue;
+                            }
+                        }
+                        *evaluations += 1;
+                        if !state.can_leave_scope(model, u1, t1, t2)
+                            || !state.can_leave_scope(model, u2, t2, t1)
+                        {
+                            continue;
+                        }
+                        state.unplace(model, u1);
+                        state.unplace(model, u2);
+                        let feasible = state.fast_can_place(model, u1, t2)
+                            && {
+                                state.place(model, u1, t2);
+                                let ok2 = state.fast_can_place(model, u2, t1);
+                                if !ok2 {
+                                    state.unplace(model, u1);
+                                }
+                                ok2
+                            };
+                        if feasible {
+                            state.place(model, u2, t1);
+                            let dep_ok =
+                                model.depend_table_sizes.is_empty() || state.depend_all_ok(model);
+                            if dep_ok {
+                                state.evaluate_dense(model, cand_score);
+                                if cmp_dense_lex(cand_score, cur_score) == Ordering::Less {
+                                    cur_score.copy_from_slice(cand_score);
+                                    improved = true;
+                                    swapped = true;
+                                    break;
+                                }
+                            }
+                            state.unplace(model, u2);
+                            state.unplace(model, u1);
+                        }
+                        state.place(model, u1, t1);
+                        state.place(model, u2, t2);
+                    }
+                    if swapped {
+                        break;
+                    }
+                }
+            }
+        }
+
         open_list.retain(|&t| state.target_unit_count[t] > 0);
         if !improved || open_list.len() <= 1 {
             break;
@@ -2040,13 +2557,16 @@ fn pull_units_into_target(
 }
 
 /// Runs one pass of generic facility-level VND (`CloseTarget`, `OpenTarget`, `SwapTarget`)
-/// and optional ILS perturbation for problems with `GoalKind::FixedCost`.
+/// and optional Dual-Guided ILS perturbation for problems with `GoalKind::FixedCost`.
+/// Returns `(improved_cur, state_mutated)`.
 #[allow(clippy::too_many_arguments)]
 fn fixed_cost_vnd_pass(
     model: &CompiledModel,
     state: &mut AssignmentState,
+    movable: &[usize],
     is_movable: &[bool],
     target_units: &[Vec<usize>],
+    dual_field: Option<&DualField>,
     cur_score: &mut [f64],
     cand_score: &mut [f64],
     delta_buf: &mut [f64],
@@ -2056,7 +2576,7 @@ fn fixed_cost_vnd_pass(
     rng: &mut SplitMix64,
     time_exceeded: &impl Fn(u64) -> bool,
     perturb: bool,
-) -> bool {
+) -> (bool, bool) {
     let m = model.num_targets();
     let mut open_targets = Vec::new();
     let mut closed_targets = Vec::new();
@@ -2073,13 +2593,28 @@ fn fixed_cost_vnd_pass(
         }
     }
 
+    // Order open targets by ascending dual marginal y_i^* (weakest closed first)
+    // and closed targets by descending y_i^* (strongest opened first).
+    if let Some(df) = dual_field {
+        open_targets.sort_by(|&a, &b| {
+            df.target_marginal[a]
+                .partial_cmp(&df.target_marginal[b])
+                .unwrap_or(Ordering::Equal)
+        });
+        closed_targets.sort_by(|&a, &b| {
+            df.target_marginal[b]
+                .partial_cmp(&df.target_marginal[a])
+                .unwrap_or(Ordering::Equal)
+        });
+    }
+
     let mut allowed = vec![false; m];
     let mut unit_buf: Vec<usize> = Vec::new();
 
     // 1. CloseTarget (Drop): try closing each open target and absorbing its units into other open targets.
     for &t_close in &open_targets {
         if time_exceeded(*evaluations) {
-            return false;
+            return (false, false);
         }
         allowed.fill(false);
         for t in 0..m {
@@ -2120,7 +2655,7 @@ fn fixed_cost_vnd_pass(
                         global_best_score.copy_from_slice(cur_score);
                         global_best_assign.clone_from(&state.unit_to_target);
                     }
-                    return true;
+                    return (true, true);
                 }
             }
             for &u in placed.iter().rev() {
@@ -2132,10 +2667,15 @@ fn fixed_cost_vnd_pass(
         }
     }
 
-    // 2. OpenTarget (Add): try opening each closed target and pulling highest gain/demand units into it.
-    for &t_open in &closed_targets {
+    // 2. OpenTarget (Add): try opening top closed targets and pulling highest gain/demand units into them.
+    let max_open_try = if dual_field.is_some() {
+        closed_targets.len().min(20)
+    } else {
+        closed_targets.len()
+    };
+    for &t_open in closed_targets.iter().take(max_open_try) {
         if time_exceeded(*evaluations) {
-            return false;
+            return (false, false);
         }
         let pulled = pull_units_into_target(model, state, t_open, is_movable, evaluations);
         if pulled.is_empty() {
@@ -2159,7 +2699,7 @@ fn fixed_cost_vnd_pass(
                     global_best_score.copy_from_slice(cur_score);
                     global_best_assign.clone_from(&state.unit_to_target);
                 }
-                return true;
+                return (true, true);
             }
         }
         for &(u, old_t) in pulled.iter().rev() {
@@ -2170,12 +2710,19 @@ fn fixed_cost_vnd_pass(
 
     // 3. SwapTarget (Interchange): close an open target `t_close` and open a closed target `t_open`.
     if !open_targets.is_empty() && !closed_targets.is_empty() {
-        // Shuffle open & closed order slightly so partial passes under tight budgets explore evenly.
-        let max_closed_per_open = closed_targets.len().min(32);
-        let open_start = rng.range(open_targets.len());
+        let max_closed_per_open = if dual_field.is_some() {
+            closed_targets.len().min(16)
+        } else {
+            closed_targets.len().min(32)
+        };
+        let open_start = if dual_field.is_some() {
+            0
+        } else {
+            rng.range(open_targets.len())
+        };
         for oi in 0..open_targets.len() {
             if time_exceeded(*evaluations) {
-                return false;
+                return (false, false);
             }
             let t_close = open_targets[(open_start + oi) % open_targets.len()];
             unit_buf.clear();
@@ -2187,15 +2734,20 @@ fn fixed_cost_vnd_pass(
                     .unwrap_or(Ordering::Equal)
             });
 
-            let closed_start = rng.range(closed_targets.len());
+            let closed_start = if dual_field.is_some() {
+                0
+            } else {
+                rng.range(closed_targets.len())
+            };
             for ci in 0..max_closed_per_open {
                 if time_exceeded(*evaluations) {
-                    return false;
+                    return (false, false);
                 }
                 let t_open = closed_targets[(closed_start + ci) % closed_targets.len()];
                 allowed.fill(false);
                 for t in 0..m {
-                    if t == t_open || (t != t_close && !model.drained[t] && state.target_unit_count[t] > 0)
+                    if t == t_open
+                        || (t != t_close && !model.drained[t] && state.target_unit_count[t] > 0)
                     {
                         allowed[t] = true;
                     }
@@ -2233,7 +2785,7 @@ fn fixed_cost_vnd_pass(
                                 global_best_score.copy_from_slice(cur_score);
                                 global_best_assign.clone_from(&state.unit_to_target);
                             }
-                            return true;
+                            return (true, true);
                         }
                     }
                     for &(u, old_t) in pulled.iter().rev() {
@@ -2251,9 +2803,100 @@ fn fixed_cost_vnd_pass(
         }
     }
 
-    // 4. ILS Perturbation: when stuck in a facility local minimum, perform a random feasible
-    // facility swap (close 1 open target, open 1-2 closed targets) to jump to a new basin.
+    // 4. Dual-Guided ILS Perturbation (or random fallback when DualField is absent).
     if perturb && !open_targets.is_empty() && !closed_targets.is_empty() {
+        if let Some(df) = dual_field {
+            let close_w: Vec<f64> = open_targets
+                .iter()
+                .map(|&t| (1.2 - df.target_marginal[t]).max(0.05))
+                .collect();
+            let open_w: Vec<f64> = closed_targets
+                .iter()
+                .map(|&t| (0.15 + df.target_marginal[t]).max(0.05))
+                .collect();
+            let cur_snapshot = state.unit_to_target.clone();
+            let temp = (cur_score[0].abs() * 0.002).max(1e-3);
+
+            for attempt in 0..16 {
+                if time_exceeded(*evaluations) {
+                    break;
+                }
+                allowed.fill(false);
+                for t in 0..m {
+                    if !model.drained[t] && state.target_unit_count[t] > 0 {
+                        allowed[t] = true;
+                    }
+                }
+
+                let r_move = rng.next_f64();
+                if r_move < 0.65 {
+                    let k_sw = if rng.next_f64() < 0.65 { 1 } else { 2 }
+                        .min(open_targets.len())
+                        .min(closed_targets.len());
+                    for _ in 0..k_sw {
+                        let tc = open_targets[weighted_sample_index(&close_w, rng)];
+                        let to = closed_targets[weighted_sample_index(&open_w, rng)];
+                        allowed[tc] = false;
+                        allowed[to] = true;
+                    }
+                } else if r_move < 0.85 {
+                    let tc = open_targets[weighted_sample_index(&close_w, rng)];
+                    allowed[tc] = false;
+                } else {
+                    let to = closed_targets[weighted_sample_index(&open_w, rng)];
+                    allowed[to] = true;
+                }
+
+                let sw = if attempt % 2 == 0 { 0.0 } else { 0.5 };
+                if !try_assign_open_set(
+                    model,
+                    state,
+                    movable,
+                    &allowed,
+                    Some(&df.target_shadow_price),
+                    sw,
+                    evaluations,
+                ) {
+                    continue;
+                }
+                state.evaluate_dense(model, cand_score);
+                let promising = cmp_dense_lex(cand_score, cur_score) == Ordering::Less
+                    || (cur_score[0] > 0.0 && cand_score[0] <= cur_score[0] * 1.035);
+                if promising {
+                    let mut scratch = vec![0.0_f64; model.num_tiers()];
+                    polish_open_targets(
+                        model,
+                        state,
+                        is_movable,
+                        cand_score,
+                        &mut scratch,
+                        delta_buf,
+                        evaluations,
+                        time_exceeded,
+                    );
+                }
+
+                let is_better = cmp_dense_lex(cand_score, cur_score) == Ordering::Less;
+                let accept_metropolis = !is_better
+                    && cand_score[0].is_finite()
+                    && cur_score[0].is_finite()
+                    && rng.next_f64() < (-((cand_score[0] - cur_score[0]).max(0.0)) / temp).exp();
+
+                if cmp_dense_lex(cand_score, global_best_score) == Ordering::Less {
+                    global_best_score.copy_from_slice(cand_score);
+                    global_best_assign.clone_from(&state.unit_to_target);
+                }
+
+                if is_better || accept_metropolis {
+                    cur_score.copy_from_slice(cand_score);
+                    return (is_better, true);
+                }
+                restore_movable_snapshot(model, state, movable, &cur_snapshot);
+            }
+            return (false, false);
+        }
+
+        // Fallback when DualField is unavailable: random feasible facility swap.
         for _ in 0..6 {
             let t_close = open_targets[rng.range(open_targets.len())];
             let t_open1 = closed_targets[rng.range(closed_targets.len())];
@@ -2304,7 +2947,7 @@ fn fixed_cost_vnd_pass(
                         global_best_score.copy_from_slice(cur_score);
                         global_best_assign.clone_from(&state.unit_to_target);
                     }
-                    return true;
+                    return (true, true);
                 }
                 for &(u, old_t) in pulled.iter().rev() {
                     state.unplace(model, u);
@@ -2320,7 +2963,7 @@ fn fixed_cost_vnd_pass(
         }
     }
 
-    false
+    (false, false)
 }
 
 /// Scale-invariant Shifted Log-Sum-Exp (Entropic Potential) Homotopy for

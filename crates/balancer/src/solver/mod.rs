@@ -1,3 +1,4 @@
+pub(crate) mod dual_field;
 pub mod exhaustive;
 pub mod greedy;
 pub mod local_search;

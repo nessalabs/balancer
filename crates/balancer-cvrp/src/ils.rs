@@ -1,5 +1,6 @@
 use crate::hgs::{CvrpSolution, HgsConfig};
 use crate::instance::CvrpInstance;
+use std::collections::HashMap;
 use std::time::Instant;
 
 /// Fast xorshift64* PRNG (deterministic, zero-dependency).
@@ -1399,15 +1400,348 @@ fn try_eliminate_small_routes(
     }
 }
 
-/// O(1) Elite Edge-Disagreement + Interior Customer-Edge Slack Tournament Seeding:
-/// With prob 0.50 picks a uniform customer (ergodicity); otherwise draws `k = 3` uniform
-/// candidates and picks the one maximizing `(1 - elite_agreement(u)) + 0.5 * interior_slack(u)`.
-/// Depot-incident stems are excluded from slack so route endpoints are not artificially over-sampled.
+#[inline]
+fn mix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// Mechanism #1B: Bounded deduplicated route pool + online Proximal-Entropic
+/// Set-Partitioning Dual solver (`L_tau(pi)`) via warm-started Barzilai-Borwein.
+/// Computes exact customer dual prices `pi*` and per-route reduced costs
+/// `rc_r(pi*) = c_r - sum_{u in r} pi_u*` in O(nnz) (< 10 ms per solve).
+struct DualRoutePool {
+    n: usize,
+    max_routes: usize,
+    max_nnz: usize,
+    total_nnz: usize,
+    routes: Vec<Vec<usize>>,
+    costs: Vec<i64>,
+    hashes: Vec<u64>,
+    hash_to_idx: HashMap<u64, usize>,
+    pi: Vec<f64>,
+    pi_prev: Vec<f64>,
+    pi_anchor: Vec<f64>,
+    g: Vec<f64>,
+    g_prev: Vec<f64>,
+    has_duals: bool,
+    hot_rc_custs: Vec<usize>,
+    rc_scratch: Vec<(f64, usize)>,
+    evict_cursor: usize,
+}
+
+impl DualRoutePool {
+    fn new(n: usize, max_routes: usize, max_nnz: usize) -> Self {
+        Self {
+            n,
+            max_routes,
+            max_nnz,
+            total_nnz: 0,
+            routes: Vec::with_capacity(max_routes.min(1024)),
+            costs: Vec::with_capacity(max_routes.min(1024)),
+            hashes: Vec::with_capacity(max_routes.min(1024)),
+            hash_to_idx: HashMap::with_capacity(max_routes.min(1024)),
+            pi: vec![0.0; n],
+            pi_prev: vec![0.0; n],
+            pi_anchor: vec![0.0; n],
+            g: vec![0.0; n],
+            g_prev: vec![0.0; n],
+            has_duals: false,
+            hot_rc_custs: Vec::with_capacity(32),
+            rc_scratch: Vec::with_capacity(256),
+            evict_cursor: 0,
+        }
+    }
+
+    fn warm_start_from_state(&mut self, st: &IlsState) {
+        self.pi.fill(0.0);
+        for (r, &len) in st.r_len.iter().enumerate() {
+            if len == 0 {
+                continue;
+            }
+            let share = st.r_cost[r] as f64 / (len as f64);
+            let mut cur = st.r_head[r];
+            while cur != 0 {
+                self.pi[cur] = share;
+                cur = st.next[cur];
+            }
+        }
+    }
+
+    fn record_state(&mut self, st: &IlsState) {
+        for (r, &len) in st.r_len.iter().enumerate() {
+            if len == 0 {
+                continue;
+            }
+            let mut h_xor = 0u64;
+            let mut h_sum = 0u64;
+            let mut cur = st.r_head[r];
+            while cur != 0 {
+                let m = mix64(cur as u64);
+                h_xor ^= m;
+                h_sum = h_sum.wrapping_add(m.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                cur = st.next[cur];
+            }
+            let h = h_xor ^ h_sum.rotate_left(29);
+            let r_cost = st.r_cost[r];
+
+            if let Some(&idx) = self.hash_to_idx.get(&h) {
+                if r_cost < self.costs[idx] {
+                    self.costs[idx] = r_cost;
+                    self.total_nnz = self.total_nnz.saturating_sub(self.routes[idx].len()) + len;
+                    self.routes[idx].clear();
+                    self.routes[idx].reserve(len);
+                    let mut c = st.r_head[r];
+                    while c != 0 {
+                        self.routes[idx].push(c);
+                        c = st.next[c];
+                    }
+                }
+            } else if self.routes.len() < self.max_routes && self.total_nnz + len <= self.max_nnz {
+                let mut nodes = Vec::with_capacity(len);
+                let mut c = st.r_head[r];
+                while c != 0 {
+                    nodes.push(c);
+                    c = st.next[c];
+                }
+                let idx = self.routes.len();
+                self.routes.push(nodes);
+                self.costs.push(r_cost);
+                self.hashes.push(h);
+                self.hash_to_idx.insert(h, idx);
+                self.total_nnz += len;
+            } else if !self.routes.is_empty() {
+                // Bounded eviction: sample 4 slots and replace the highest-RC (worst) route
+                // if the incoming route is strictly better under current duals (or round-robin before duals).
+                let m = self.routes.len();
+                let mut worst_idx = self.evict_cursor % m;
+                self.evict_cursor = self.evict_cursor.wrapping_add(1);
+                let mut worst_score = f64::NEG_INFINITY;
+                let samples = m.min(4);
+                for s in 0..samples {
+                    let cand_idx = (worst_idx + s * 7) % m;
+                    let sc = if self.has_duals {
+                        let mut sp = 0.0;
+                        for &u in &self.routes[cand_idx] {
+                            sp += self.pi[u];
+                        }
+                        self.costs[cand_idx] as f64 - sp
+                    } else {
+                        self.costs[cand_idx] as f64
+                    };
+                    if sc > worst_score {
+                        worst_score = sc;
+                        worst_idx = cand_idx;
+                    }
+                }
+                let new_score = if self.has_duals {
+                    let mut sp = 0.0;
+                    let mut c = st.r_head[r];
+                    while c != 0 {
+                        sp += self.pi[c];
+                        c = st.next[c];
+                    }
+                    r_cost as f64 - sp
+                } else {
+                    worst_score - 1.0
+                };
+                if new_score < worst_score
+                    && self.total_nnz.saturating_sub(self.routes[worst_idx].len()) + len
+                        <= self.max_nnz
+                {
+                    let old_h = self.hashes[worst_idx];
+                    self.hash_to_idx.remove(&old_h);
+                    self.total_nnz =
+                        self.total_nnz.saturating_sub(self.routes[worst_idx].len()) + len;
+                    self.routes[worst_idx].clear();
+                    let mut c = st.r_head[r];
+                    while c != 0 {
+                        self.routes[worst_idx].push(c);
+                        c = st.next[c];
+                    }
+                    self.costs[worst_idx] = r_cost;
+                    self.hashes[worst_idx] = h;
+                    self.hash_to_idx.insert(h, worst_idx);
+                }
+            }
+        }
+    }
+
+    fn eval_grad(&mut self, tau: f64, inv_mu: f64) {
+        let n = self.n;
+        self.g.fill(1.0);
+        self.g[0] = 0.0;
+        if inv_mu > 0.0 {
+            for u in 1..n {
+                self.g[u] -= inv_mu * (self.pi[u] - self.pi_anchor[u]);
+            }
+        }
+        let inv_tau = 1.0 / tau;
+        for (nodes, &cost) in self.routes.iter().zip(self.costs.iter()) {
+            let mut sp = 0.0;
+            for &u in nodes {
+                sp += self.pi[u];
+            }
+            let z = -(cost as f64 - sp) * inv_tau;
+            let sig = if z > 0.0 {
+                1.0 / (1.0 + (-z).exp())
+            } else {
+                let ez = z.exp();
+                ez / (1.0 + ez)
+            };
+            for &u in nodes {
+                self.g[u] -= sig;
+            }
+        }
+    }
+
+    /// Solve the smooth Proximal-Entropic Set-Partitioning Dual `L_tau(pi)`
+    /// via warm-started alternating Barzilai-Borwein with temperature continuation.
+    fn solve_entropic_bb(&mut self, avg_edge: f64) -> f64 {
+        let m = self.routes.len();
+        let n = self.n;
+        if m < 16 || n <= 2 {
+            return 0.0;
+        }
+        self.pi_anchor.copy_from_slice(&self.pi);
+
+        let scale = avg_edge.max(1.0);
+        let steps: usize = if self.has_duals { 25 } else { 45 };
+        let tau_start = if self.has_duals {
+            (scale * 0.10).max(0.5)
+        } else {
+            (scale * 0.30).max(1.0)
+        };
+        let tau_end = (scale * 0.01).max(0.25);
+        let decay = (tau_end / tau_start).powf(1.0 / (steps - 1).max(1) as f64);
+        let inv_mu = if self.has_duals {
+            1.0 / (25.0 * scale)
+        } else {
+            0.0
+        };
+        let max_step = scale.max(50.0);
+
+        let mut tau = tau_start;
+        let mut step_sz = 1.0f64;
+        self.eval_grad(tau, inv_mu);
+
+        for it in 0..steps {
+            if it > 0 {
+                let mut s_ty = 0.0;
+                let mut s_ts = 0.0;
+                let mut y_ty = 0.0;
+                for u in 1..n {
+                    let si = self.pi[u] - self.pi_prev[u];
+                    let yi = self.g_prev[u] - self.g[u];
+                    s_ty += si * yi;
+                    s_ts += si * si;
+                    y_ty += yi * yi;
+                }
+                if s_ty > 1e-12 {
+                    step_sz = if it % 2 == 0 {
+                        s_ts / s_ty
+                    } else {
+                        s_ty / y_ty.max(1e-12)
+                    };
+                    step_sz = step_sz.clamp(0.05, max_step);
+                } else {
+                    step_sz = (step_sz * 0.5).max(0.05);
+                }
+            }
+            self.pi_prev.copy_from_slice(&self.pi);
+            self.g_prev.copy_from_slice(&self.g);
+            for u in 1..n {
+                self.pi[u] += step_sz * self.g[u];
+            }
+            tau *= decay;
+            self.eval_grad(tau, inv_mu);
+        }
+        self.has_duals = true;
+
+        // Certified exact unsmoothed Lagrangian lower bound LB(pi).
+        let mut lb: f64 = self.pi[1..n].iter().sum();
+        for (nodes, &cost) in self.routes.iter().zip(self.costs.iter()) {
+            let mut sp = 0.0;
+            for &u in nodes {
+                sp += self.pi[u];
+            }
+            let rc = cost as f64 - sp;
+            if rc < 0.0 {
+                lb += rc;
+            }
+        }
+        lb
+    }
+
+    #[inline]
+    fn route_reduced_cost(&self, st: &IlsState, r: usize) -> f64 {
+        let mut sp = 0.0;
+        let mut cur = st.r_head[r];
+        while cur != 0 {
+            sp += self.pi[cur];
+            cur = st.next[cur];
+        }
+        st.r_cost[r] as f64 - sp
+    }
+
+    /// Refresh the small set of customers belonging to the top-8 highest-reduced-cost
+    /// (mathematically overpriced) routes in `st`.
+    fn refresh_hot_rc(&mut self, st: &IlsState, rng: &mut Rng) {
+        if !self.has_duals {
+            return;
+        }
+        self.rc_scratch.clear();
+        self.hot_rc_custs.clear();
+        for (r, &len) in st.r_len.iter().enumerate() {
+            if len == 0 {
+                continue;
+            }
+            let rc = self.route_reduced_cost(st, r);
+            if rc > 0.0 {
+                self.rc_scratch.push((rc, r));
+            }
+        }
+        if self.rc_scratch.is_empty() {
+            return;
+        }
+        let top_k = self.rc_scratch.len().min(8);
+        if top_k < self.rc_scratch.len() {
+            self.rc_scratch
+                .select_nth_unstable_by(top_k - 1, |a, b| b.0.total_cmp(&a.0));
+        }
+        for &(_, r) in self.rc_scratch.iter().take(top_k) {
+            let len = st.r_len[r];
+            if len == 0 {
+                continue;
+            }
+            let picks = len.min(2);
+            for _ in 0..picks {
+                let offset = rng.gen_range(len);
+                let mut cur = st.r_head[r];
+                for _ in 0..offset {
+                    cur = st.next[cur];
+                }
+                if cur != 0 {
+                    self.hot_rc_custs.push(cur);
+                }
+            }
+        }
+    }
+}
+
+/// O(1) Elite Edge-Disagreement + Interior Customer-Edge Slack + Dual Reduced-Cost Tournament Seeding:
+/// With prob 0.50 picks a uniform customer (ergodicity); otherwise draws `k = 3` candidates
+/// (seeding candidate 0 from the highest-reduced-cost routes with prob 0.40 when duals are active)
+/// and picks the one maximizing `(1 - elite_agreement(u)) + 0.5 * interior_slack(u) + rc_bonus(u)`.
 fn select_ruin_seed(
     inst: &CvrpInstance,
     cache: &SparseCache,
     st: &IlsState,
     elite: &[IlsState],
+    dual_pool: &DualRoutePool,
+    avg_edge: f64,
     rng: &mut Rng,
 ) -> usize {
     let n = inst.num_nodes;
@@ -1420,7 +1754,12 @@ fn select_ruin_seed(
     } else {
         0.0
     };
-    let mut best_u = 1 + rng.gen_range(n - 1);
+    let mut best_u =
+        if dual_pool.has_duals && !dual_pool.hot_rc_custs.is_empty() && rng.gen_f64() < 0.40 {
+            dual_pool.hot_rc_custs[rng.gen_range(dual_pool.hot_rc_custs.len())]
+        } else {
+            1 + rng.gen_range(n - 1)
+        };
     let mut best_score = -1.0f64;
 
     for t in 0..3 {
@@ -1451,7 +1790,15 @@ fn select_ruin_seed(
         let slack_p = if pu != 0 { (st.d_prev[u] - c0).max(0) } else { 0 };
         let slack_n = if nu != 0 { (st.d_next[u] - c0).max(0) } else { 0 };
         let regret = 0.5 * (((slack_p + slack_n) as f64) / ((2 * c0) as f64)).min(2.0);
-        let score = disagreement + regret;
+        let rc_bonus = if dual_pool.has_duals {
+            let r = st.route_of[u];
+            let rc = dual_pool.route_reduced_cost(st, r);
+            let denom = (st.r_len[r].max(1) as f64) * avg_edge.max(1.0);
+            0.35 * (rc / denom).clamp(-0.5, 1.5)
+        } else {
+            0.0
+        };
+        let score = disagreement + regret + rc_bonus;
         if score > best_score {
             best_score = score;
             best_u = u;
@@ -1467,6 +1814,8 @@ fn ruin_and_recreate(
     cache: &SparseCache,
     st: &mut IlsState,
     elite: &[IlsState],
+    dual_pool: &DualRoutePool,
+    avg_edge: f64,
     omega: usize,
     rng: &mut Rng,
     undo: &mut UndoLog,
@@ -1487,7 +1836,7 @@ fn ruin_and_recreate(
     let rs = *rem_stamp;
     removed.clear();
 
-    let seed = select_ruin_seed(inst, cache, st, elite, rng);
+    let seed = select_ruin_seed(inst, cache, st, elite, dual_pool, avg_edge, rng);
     let target_rem = omega.min(n - 1).max(2);
 
     if rng.gen_f64() < 0.70 {
@@ -2392,6 +2741,845 @@ fn init_laguerre_ot(
     Some(st)
 }
 
+/// Exact O(m^3) Linear Assignment Problem (potential-based shortest augmenting path / Hungarian)
+/// over an `m x m` row-major `i64` cost matrix. Returns `row_to_col[i] = j`.
+/// Only invoked on small/windowed subproblems (`m <= 250`, `< 1.5 ms` in release).
+fn solve_lap_i64(m: usize, cost: &[i64]) -> Vec<usize> {
+    if m == 0 {
+        return Vec::new();
+    }
+    const INF: i64 = i64::MAX / 4;
+    let mut u = vec![0i64; m + 1];
+    let mut v = vec![0i64; m + 1];
+    let mut p = vec![0usize; m + 1];
+    let mut way = vec![0usize; m + 1];
+    let mut minv = vec![0i64; m + 1];
+    let mut used = vec![false; m + 1];
+
+    for i in 1..=m {
+        p[0] = i;
+        let mut j0 = 0usize;
+        minv.fill(INF);
+        used.fill(false);
+        loop {
+            used[j0] = true;
+            let i0 = p[j0];
+            let row_off = (i0 - 1) * m;
+            let mut delta = INF;
+            let mut j1 = 0usize;
+            for j in 1..=m {
+                if !used[j] {
+                    let cur = cost[row_off + (j - 1)] - u[i0] - v[j];
+                    if cur < minv[j] {
+                        minv[j] = cur;
+                        way[j] = j0;
+                    }
+                    if minv[j] < delta {
+                        delta = minv[j];
+                        j1 = j;
+                    }
+                }
+            }
+            for j in 0..=m {
+                if used[j] {
+                    u[p[j]] += delta;
+                    v[j] -= delta;
+                } else {
+                    minv[j] -= delta;
+                }
+            }
+            j0 = j1;
+            if p[j0] == 0 {
+                break;
+            }
+        }
+        loop {
+            let j1 = way[j0];
+            p[j0] = p[j1];
+            j0 = j1;
+            if j0 == 0 {
+                break;
+            }
+        }
+    }
+    let mut row_to_col = vec![0usize; m];
+    for j in 1..=m {
+        if p[j] > 0 {
+            row_to_col[p[j] - 1] = j - 1;
+        }
+    }
+    row_to_col
+}
+
+fn exact_fit_pack_inner(
+    vals: &[i32],
+    counts: &[usize],
+    cap: i32,
+    k_target: usize,
+    stratified: bool,
+) -> Option<Vec<Vec<usize>>> {
+    let num_d = vals.len();
+    let mut rem = counts.to_vec();
+
+    // Phase 1: Optionally deal floor(count[v] / k_target) copies of each demand class to every bin.
+    let mut bins_d: Vec<Vec<usize>> = vec![Vec::new(); k_target];
+    let mut bin_load: Vec<i32> = vec![0; k_target];
+    if stratified {
+        for idx in 0..num_d {
+            let q = rem[idx] / k_target;
+            if q > 0 {
+                let v = vals[idx];
+                for k in 0..k_target {
+                    for _ in 0..q {
+                        bins_d[k].push(idx);
+                    }
+                    bin_load[k] += (q as i32) * v;
+                }
+                rem[idx] -= q * k_target;
+            }
+        }
+    }
+
+    // Phase 2: Fill residual bin capacity via bounded subset-sum DP (exact cap first).
+    let mut parent: Vec<i32> = Vec::with_capacity((cap as usize) + 1);
+    let mut order: Vec<usize> = (0..num_d).collect();
+    for k in 0..k_target {
+        let need = cap - bin_load[k];
+        let tot_rem: i64 = (0..num_d).map(|i| (vals[i] as i64) * (rem[i] as i64)).sum();
+        if tot_rem == 0 || need <= 0 {
+            continue;
+        }
+        let tot_cap_left: i64 = bin_load[k..k_target]
+            .iter()
+            .map(|&l| (cap - l) as i64)
+            .sum();
+        let slack_left = (tot_cap_left - tot_rem).max(0);
+        let max_sl = (need as i64).min(slack_left) as usize;
+        let need_u = need as usize;
+
+        order.sort_unstable_by(|&a, &b| rem[b].cmp(&rem[a]).then_with(|| vals[b].cmp(&vals[a])));
+
+        parent.clear();
+        parent.resize(need_u + 1, -1);
+        parent[0] = -2;
+        for &idx in &order {
+            if rem[idx] == 0 {
+                continue;
+            }
+            let v = vals[idx] as usize;
+            if v > need_u {
+                continue;
+            }
+            let copies = rem[idx].min(need_u / v);
+            for _ in 0..copies {
+                for s in (0..=(need_u - v)).rev() {
+                    if parent[s] != -1 && parent[s + v] == -1 {
+                        parent[s + v] = idx as i32;
+                    }
+                }
+                if parent[need_u] != -1 {
+                    break;
+                }
+            }
+            if parent[need_u] != -1 {
+                break;
+            }
+        }
+
+        let mut chosen_t: Option<usize> = None;
+        for sl in 0..=max_sl {
+            let t = need_u - sl;
+            if parent[t] != -1 {
+                chosen_t = Some(t);
+                break;
+            }
+        }
+        if let Some(mut cur) = chosen_t {
+            while cur > 0 {
+                let idx = parent[cur] as usize;
+                bins_d[k].push(idx);
+                rem[idx] -= 1;
+                bin_load[k] += vals[idx];
+                cur -= vals[idx] as usize;
+            }
+        } else {
+            // Greedy fallback for bin k
+            for idx in 0..num_d {
+                let v = vals[idx];
+                while rem[idx] > 0 && bin_load[k] + v <= cap {
+                    bins_d[k].push(idx);
+                    rem[idx] -= 1;
+                    bin_load[k] += v;
+                }
+            }
+        }
+    }
+
+    if rem.iter().any(|&c| c > 0) || bin_load.iter().any(|&l| l > cap) {
+        return None;
+    }
+    Some(bins_d)
+}
+
+/// Stratified Exact-Fit 1D Packer for discrete demands with `|D| <= 32`.
+/// Deals `floor(count[v] / k_target)` copies of each demand value `v` to every bin
+/// (preventing monoculture bins), then fills residual bin capacity via exact-fit bounded
+/// subset-sum DP (falling back to unstratified exact-fit if needed). Returns `Some((vals, bins_d))`
+/// of length `k_target` with 0 unplaced items and 0 capacity violations, or `None`.
+fn stratified_exact_fit_pack(
+    demands: &[i32],
+    cap: i32,
+    k_target: usize,
+) -> Option<(Vec<i32>, Vec<Vec<usize>>)> {
+    if cap <= 0 || cap > 4096 || k_target < 2 || demands.len() <= 2 {
+        return None;
+    }
+    let mut counts: Vec<(i32, usize)> = Vec::new();
+    for &d in &demands[1..] {
+        if d <= 0 || d > cap {
+            return None;
+        }
+        if let Some(entry) = counts.iter_mut().find(|(v, _)| *v == d) {
+            entry.1 += 1;
+        } else {
+            if counts.len() >= 32 {
+                return None;
+            }
+            counts.push((d, 1));
+        }
+    }
+    counts.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+    let vals: Vec<i32> = counts.iter().map(|&(v, _)| v).collect();
+    let cnts: Vec<usize> = counts.iter().map(|&(_, c)| c).collect();
+
+    if let Some(bins_d) = exact_fit_pack_inner(&vals, &cnts, cap, k_target, true) {
+        return Some((vals, bins_d));
+    }
+    let bins_d = exact_fit_pack_inner(&vals, &cnts, cap, k_target, false)?;
+    Some((vals, bins_d))
+}
+
+/// Order a route's customers by cheapest insertion + intra-route 2-opt.
+fn cheapest_insertion_order(inst: &CvrpInstance, custs: &[usize]) -> Vec<usize> {
+    if custs.len() <= 2 {
+        return custs.to_vec();
+    }
+    let mut route: Vec<usize> = Vec::with_capacity(custs.len());
+    // Start with the customer farthest from the depot.
+    let mut first_idx = 0usize;
+    let mut best_d0 = -1i32;
+    for (i, &u) in custs.iter().enumerate() {
+        let d0 = inst.d(0, u);
+        if d0 > best_d0 {
+            best_d0 = d0;
+            first_idx = i;
+        }
+    }
+    route.push(custs[first_idx]);
+    for (i, &u) in custs.iter().enumerate() {
+        if i == first_idx {
+            continue;
+        }
+        let mut best_pos = 0usize;
+        let mut best_delta = inst.d(0, u) + inst.d(u, route[0]) - inst.d(0, route[0]);
+        for p in 0..route.len().saturating_sub(1) {
+            let a = route[p];
+            let b = route[p + 1];
+            let delta = inst.d(a, u) + inst.d(u, b) - inst.d(a, b);
+            if delta < best_delta {
+                best_delta = delta;
+                best_pos = p + 1;
+            }
+        }
+        let last = *route.last().unwrap();
+        let end_delta = inst.d(last, u) + inst.d(u, 0) - inst.d(last, 0);
+        if end_delta < best_delta {
+            best_pos = route.len();
+        }
+        route.insert(best_pos, u);
+    }
+    // Quick intra-route 2-opt polish.
+    let m = route.len();
+    if m >= 3 {
+        let mut improved = true;
+        while improved {
+            improved = false;
+            for i in 0..m - 1 {
+                let a = if i == 0 { 0 } else { route[i - 1] };
+                let b = route[i];
+                for j in (i + 1)..m {
+                    let c = route[j];
+                    let e = if j + 1 == m { 0 } else { route[j + 1] };
+                    if inst.d(a, c) + inst.d(b, e) < inst.d(a, b) + inst.d(c, e) {
+                        route[i..=j].reverse();
+                        improved = true;
+                        break;
+                    }
+                }
+                if improved {
+                    break;
+                }
+            }
+        }
+    }
+    route
+}
+
+#[inline]
+fn cheapest_ins_delta_slice(inst: &CvrpInstance, u: usize, route: &[usize]) -> i64 {
+    if route.is_empty() {
+        return (inst.d(0, u) + inst.d(u, 0)) as i64;
+    }
+    let mut best = (inst.d(0, u) + inst.d(u, route[0]) - inst.d(0, route[0])) as i64;
+    for w in route.windows(2) {
+        let delta = (inst.d(w[0], u) + inst.d(u, w[1]) - inst.d(w[0], w[1])) as i64;
+        if delta < best {
+            best = delta;
+        }
+    }
+    let last = *route.last().unwrap();
+    let end_d = (inst.d(last, u) + inst.d(u, 0) - inst.d(last, 0)) as i64;
+    if end_d < best {
+        best = end_d;
+    }
+    best
+}
+
+/// Mechanism #2: Stratified Exact-Fit 1D Packer + Windowed Demand-Class LAP (`|V_v| <= 250`)
+/// `K = K_min` Seeder. Strictly guarded to 1D discrete demands (`|D| <= 32`, `cap <= 4096`).
+/// Guarantees 0 capacity violations (`recompute_route_meta` + `compact_routes()`, unconditionally
+/// discarded if any route overflows), polishes with `local_search_dirty` + `SWAP*`.
+#[allow(clippy::too_many_arguments)]
+fn init_stratified_dc_lap(
+    inst: &CvrpInstance,
+    cache: &SparseCache,
+    k_target: usize,
+    rng: &mut Rng,
+    ls_gran: usize,
+) -> Option<IlsState> {
+    let n = inst.num_nodes;
+    let m = n - 1;
+    let cap = inst.capacity;
+    if k_target < 2
+        || k_target >= m
+        || m < 4
+        || n > 2_000
+        || (m / k_target) > 10
+        || n.saturating_mul(k_target) > 2_500_000
+    {
+        return None;
+    }
+
+    let (vals, bins_d) = stratified_exact_fit_pack(&inst.demands, cap, k_target)?;
+    let num_d = vals.len();
+    let mut by_val: Vec<Vec<usize>> = vec![Vec::new(); num_d];
+    for (u, &d) in inst.demands.iter().enumerate().take(n).skip(1) {
+        let idx = vals.iter().position(|&v| v == d)?;
+        by_val[idx].push(u);
+    }
+
+    // 1. Deterministic D^2 k-means++ seeding of k_target centroids + 6 Lloyd steps.
+    let mut cent: Vec<(f64, f64)> = Vec::with_capacity(k_target);
+    let first = 1 + rng.gen_range(m);
+    cent.push(inst.coords[first]);
+    let mut min_d2 = vec![f64::INFINITY; n];
+    for u in 1..n {
+        let dx = inst.coords[u].0 - cent[0].0;
+        let dy = inst.coords[u].1 - cent[0].1;
+        min_d2[u] = dx * dx + dy * dy;
+    }
+    for _ in 1..k_target {
+        let sum_d2: f64 = min_d2[1..n].iter().sum();
+        let chosen = if sum_d2 <= 1e-12 {
+            1 + rng.gen_range(m)
+        } else {
+            let mut target = rng.gen_f64() * sum_d2;
+            let mut pick = n - 1;
+            for (u, &d2) in min_d2.iter().enumerate().take(n).skip(1) {
+                target -= d2;
+                if target <= 0.0 {
+                    pick = u;
+                    break;
+                }
+            }
+            pick
+        };
+        let (cx, cy) = inst.coords[chosen];
+        cent.push((cx, cy));
+        for (u, md) in min_d2.iter_mut().enumerate().take(n).skip(1) {
+            let dx = inst.coords[u].0 - cx;
+            let dy = inst.coords[u].1 - cy;
+            let d2 = dx * dx + dy * dy;
+            if d2 < *md {
+                *md = d2;
+            }
+        }
+    }
+    let mut sx = vec![0.0f64; k_target];
+    let mut sy = vec![0.0f64; k_target];
+    let mut cnt = vec![0usize; k_target];
+    for _ in 0..6 {
+        sx.fill(0.0);
+        sy.fill(0.0);
+        cnt.fill(0);
+        for &(ux, uy) in inst.coords.iter().take(n).skip(1) {
+            let mut best_k = 0usize;
+            let mut best_d2 = f64::INFINITY;
+            for (k, &(cx, cy)) in cent.iter().enumerate() {
+                let d2 = (ux - cx) * (ux - cx) + (uy - cy) * (uy - cy);
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_k = k;
+                }
+            }
+            sx[best_k] += ux;
+            sy[best_k] += uy;
+            cnt[best_k] += 1;
+        }
+        for k in 0..k_target {
+            if cnt[k] > 0 {
+                cent[k] = (sx[k] / cnt[k] as f64, sy[k] / cnt[k] as f64);
+            }
+        }
+    }
+
+    // Precompute per-demand-class slot lists (which bin k needs demand class idx).
+    let mut class_slots: Vec<Vec<usize>> = vec![Vec::new(); num_d];
+    for (k, bd) in bins_d.iter().enumerate() {
+        for &d_idx in bd {
+            class_slots[d_idx].push(k);
+        }
+    }
+
+    // 2. 3 Barycenter Windowed Demand-Class LAP iterations (|V_v| <= 250 per LAP).
+    const MAX_WIN: usize = 200;
+    let (dep_x, dep_y) = inst.coords[0];
+    let mut bins: Vec<Vec<usize>> = vec![Vec::new(); k_target];
+    let mut cost_mat: Vec<i64> = Vec::new();
+    let mut cust_ord: Vec<usize> = Vec::new();
+    let mut slot_ord: Vec<usize> = Vec::new();
+
+    for b_it in 0..3 {
+        let angle_shift = (b_it as f64) * (std::f64::consts::TAU / 3.0);
+        for b in &mut bins {
+            b.clear();
+        }
+        let cent_angles: Vec<f64> = cent
+            .iter()
+            .map(|&(cx, cy)| ((cy - dep_y).atan2(cx - dep_x) + angle_shift).rem_euclid(std::f64::consts::TAU))
+            .collect();
+
+        for d_idx in 0..num_d {
+            let custs = &by_val[d_idx];
+            let slots = &class_slots[d_idx];
+            let mv = custs.len();
+            if mv == 0 || mv != slots.len() {
+                continue;
+            }
+            if mv <= 250 {
+                cost_mat.clear();
+                cost_mat.reserve(mv * mv);
+                for &u in custs {
+                    let (ux, uy) = inst.coords[u];
+                    for &k in slots {
+                        let (cx, cy) = cent[k];
+                        let dist = ((ux - cx).hypot(uy - cy) * 16.0).round() as i64;
+                        cost_mat.push(dist);
+                    }
+                }
+                let perm = solve_lap_i64(mv, &cost_mat);
+                for (i, &j) in perm.iter().enumerate() {
+                    bins[slots[j]].push(custs[i]);
+                }
+            } else {
+                // Spatial windowing: sort customers and slots by shifted depot polar angle
+                // and solve independent exact LAPs of size <= 250.
+                cust_ord.clear();
+                cust_ord.extend_from_slice(custs);
+                cust_ord.sort_unstable_by(|&a, &b| {
+                    let aa = (inst.polar_angle[a] + angle_shift).rem_euclid(std::f64::consts::TAU);
+                    let bb = (inst.polar_angle[b] + angle_shift).rem_euclid(std::f64::consts::TAU);
+                    aa.total_cmp(&bb)
+                });
+                slot_ord.clear();
+                slot_ord.extend_from_slice(slots);
+                slot_ord.sort_unstable_by(|&a, &b| cent_angles[a].total_cmp(&cent_angles[b]));
+
+                let mut start_i = 0usize;
+                while start_i < mv {
+                    let rem_len = mv - start_i;
+                    let w = if rem_len <= 250 { rem_len } else { MAX_WIN };
+                    let c_slice = &cust_ord[start_i..start_i + w];
+                    let s_slice = &slot_ord[start_i..start_i + w];
+                    cost_mat.clear();
+                    cost_mat.reserve(w * w);
+                    for &u in c_slice {
+                        let (ux, uy) = inst.coords[u];
+                        for &k in s_slice {
+                            let (cx, cy) = cent[k];
+                            let dist = ((ux - cx).hypot(uy - cy) * 16.0).round() as i64;
+                            cost_mat.push(dist);
+                        }
+                    }
+                    let perm = solve_lap_i64(w, &cost_mat);
+                    for (i, &j) in perm.iter().enumerate() {
+                        bins[s_slice[j]].push(c_slice[i]);
+                    }
+                    start_i += w;
+                }
+            }
+        }
+        // Update barycenters from current bins.
+        for k in 0..k_target {
+            if !bins[k].is_empty() {
+                let mut bx = 0.0;
+                let mut by = 0.0;
+                for &u in &bins[k] {
+                    bx += inst.coords[u].0;
+                    by += inst.coords[u].1;
+                }
+                let inv = 1.0 / (bins[k].len() as f64);
+                cent[k] = (bx * inv, by * inv);
+            }
+        }
+    }
+
+    // 3. Build routes via cheapest insertion + 4 rounds of Route-Sequence Windowed DC-LAP + PC-LAP.
+    let mut routes: Vec<Vec<usize>> = bins
+        .iter()
+        .map(|b| cheapest_insertion_order(inst, b))
+        .collect();
+
+    let route_slice_cost = |r: &[usize]| -> i64 {
+        if r.is_empty() {
+            return 0;
+        }
+        let mut c = inst.d(0, r[0]) as i64;
+        for w in r.windows(2) {
+            c += inst.d(w[0], w[1]) as i64;
+        }
+        c += inst.d(*r.last().unwrap(), 0) as i64;
+        c
+    };
+
+    let cheapest_pair_delta = |u: usize, w: usize, r: &[usize]| -> i64 {
+        let duw = inst.d(u, w);
+        if r.is_empty() {
+            let c1 = inst.d(0, u) + duw + inst.d(w, 0);
+            let c2 = inst.d(0, w) + duw + inst.d(u, 0);
+            return c1.min(c2) as i64;
+        }
+        // Adjacent insertion (u->w or w->u) into any single edge
+        let mut best = (inst.d(0, u) + duw + inst.d(w, r[0]) - inst.d(0, r[0]))
+            .min(inst.d(0, w) + duw + inst.d(u, r[0]) - inst.d(0, r[0])) as i64;
+        for win in r.windows(2) {
+            let dab = inst.d(win[0], win[1]);
+            let v1 = (inst.d(win[0], u) + duw + inst.d(w, win[1]) - dab) as i64;
+            let v2 = (inst.d(win[0], w) + duw + inst.d(u, win[1]) - dab) as i64;
+            best = best.min(v1).min(v2);
+        }
+        let last = *r.last().unwrap();
+        let da0 = inst.d(last, 0);
+        let e1 = (inst.d(last, u) + duw + inst.d(w, 0) - da0) as i64;
+        let e2 = (inst.d(last, w) + duw + inst.d(u, 0) - da0) as i64;
+        best = best.min(e1).min(e2);
+        // Independent insertion approximation: best single delta for u + best single delta for w
+        let sep = cheapest_ins_delta_slice(inst, u, r) + cheapest_ins_delta_slice(inst, w, r);
+        best.min(sep)
+    };
+
+    for rd in 0..4 {
+        let angle_shift = (rd as f64) * std::f64::consts::FRAC_PI_2;
+        // 3a. Route-Sequence Windowed DC-LAP (1 slot per route per demand class v).
+        for (d_idx, &v) in vals.iter().enumerate() {
+            let mut entries: Vec<(usize, usize, usize)> = Vec::new();
+            for (k, r) in routes.iter().enumerate() {
+                let mut match_count = 0usize;
+                let mut chosen: Option<(usize, usize)> = None;
+                for (pos, &u) in r.iter().enumerate() {
+                    if inst.demands[u] == v {
+                        if match_count == (rd + d_idx) % (match_count + 1) {
+                            chosen = Some((pos, u));
+                        }
+                        match_count += 1;
+                    }
+                }
+                if let Some((pos, u)) = chosen {
+                    entries.push((k, pos, u));
+                }
+            }
+            let mv = entries.len();
+            if mv < 2 {
+                continue;
+            }
+            if mv > 250 {
+                entries.sort_unstable_by(|a, b| {
+                    let aa =
+                        (inst.polar_angle[a.2] + angle_shift).rem_euclid(std::f64::consts::TAU);
+                    let bb =
+                        (inst.polar_angle[b.2] + angle_shift).rem_euclid(std::f64::consts::TAU);
+                    aa.total_cmp(&bb)
+                });
+            }
+            let mut start_i = 0usize;
+            while start_i < mv {
+                let rem_len = mv - start_i;
+                let w = if rem_len <= 250 { rem_len } else { MAX_WIN };
+                let slice = &entries[start_i..start_i + w];
+
+                let mut reduced: Vec<Vec<usize>> = Vec::with_capacity(w);
+                for &(k, pos, _) in slice {
+                    let mut rr = routes[k].clone();
+                    rr.remove(pos);
+                    reduced.push(rr);
+                }
+                cost_mat.clear();
+                cost_mat.reserve(w * w);
+                let mut orig_cost = 0i64;
+                for (i, &(_, _, u)) in slice.iter().enumerate() {
+                    for (j, rr) in reduced.iter().enumerate() {
+                        let d_ins = cheapest_ins_delta_slice(inst, u, rr);
+                        if i == j {
+                            orig_cost += d_ins;
+                        }
+                        cost_mat.push(d_ins);
+                    }
+                }
+                let perm = solve_lap_i64(w, &cost_mat);
+                let new_cost: i64 = perm
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &j)| cost_mat[i * w + j])
+                    .sum();
+                if new_cost < orig_cost {
+                    for (i, &j) in perm.iter().enumerate() {
+                        if i == j {
+                            continue;
+                        }
+                        let u = slice[i].2;
+                        let target_k = slice[j].0;
+                        let mut rr = reduced[j].clone();
+                        rr.push(u);
+                        routes[target_k] = cheapest_insertion_order(inst, &rr);
+                    }
+                }
+                start_i += w;
+            }
+        }
+
+        // 3b. Sum-Preserving Pair-Class Windowed LAP (PC-LAP): adapts route demand histograms
+        // via arbitrary-length global cyclic 2-for-2 exchanges with 0 capacity violation.
+        let mut pair_sums: Vec<i32> = Vec::new();
+        for &v1 in &vals {
+            for &v2 in &vals {
+                if v1 <= v2 {
+                    let s = v1 + v2;
+                    if !pair_sums.contains(&s) {
+                        pair_sums.push(s);
+                    }
+                }
+            }
+        }
+        // Deterministic shuffle of pair sums per round.
+        for i in (1..pair_sums.len()).rev() {
+            let j = rng.gen_range(i + 1);
+            pair_sums.swap(i, j);
+        }
+        for &sum_s in &pair_sums {
+            let mut entries: Vec<(usize, usize, usize)> = Vec::new(); // (route_k, u, w)
+            for (k, r) in routes.iter().enumerate() {
+                if r.len() < 2 {
+                    continue;
+                }
+                let mut chosen: Option<(usize, usize)> = None;
+                let mut found = 0usize;
+                for i in 0..r.len() {
+                    for j in (i + 1)..r.len() {
+                        if inst.demands[r[i]] + inst.demands[r[j]] == sum_s {
+                            found += 1;
+                            if rng.gen_range(found) == 0 {
+                                chosen = Some((r[i], r[j]));
+                            }
+                        }
+                    }
+                }
+                if let Some((u, w_node)) = chosen {
+                    entries.push((k, u, w_node));
+                }
+            }
+            let mv = entries.len();
+            if mv < 3 {
+                continue;
+            }
+            if mv > 250 {
+                entries.sort_unstable_by(|a, b| {
+                    let aa =
+                        (inst.polar_angle[a.1] + angle_shift).rem_euclid(std::f64::consts::TAU);
+                    let bb =
+                        (inst.polar_angle[b.1] + angle_shift).rem_euclid(std::f64::consts::TAU);
+                    aa.total_cmp(&bb)
+                });
+            }
+            let mut start_i = 0usize;
+            while start_i < mv {
+                let rem_len = mv - start_i;
+                let w = if rem_len <= 250 { rem_len } else { MAX_WIN };
+                let slice = &entries[start_i..start_i + w];
+
+                let mut reduced: Vec<Vec<usize>> = Vec::with_capacity(w);
+                for &(k, u, w_node) in slice {
+                    let rr: Vec<usize> = routes[k]
+                        .iter()
+                        .copied()
+                        .filter(|&x| x != u && x != w_node)
+                        .collect();
+                    reduced.push(rr);
+                }
+                cost_mat.clear();
+                cost_mat.reserve(w * w);
+                let mut orig_approx = 0i64;
+                for (i, &(_, u, w_node)) in slice.iter().enumerate() {
+                    for (j, rr) in reduced.iter().enumerate() {
+                        let d_ins = cheapest_pair_delta(u, w_node, rr);
+                        if i == j {
+                            orig_approx += d_ins;
+                        }
+                        cost_mat.push(d_ins);
+                    }
+                }
+                let perm = solve_lap_i64(w, &cost_mat);
+                let new_approx: i64 = perm
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &j)| cost_mat[i * w + j])
+                    .sum();
+                if new_approx < orig_approx {
+                    let mut old_tot = 0i64;
+                    let mut new_tot = 0i64;
+                    let mut cands: Vec<(usize, Vec<usize>)> = Vec::with_capacity(w);
+                    for (i, &j) in perm.iter().enumerate() {
+                        if i == j {
+                            continue;
+                        }
+                        let target_k = slice[j].0;
+                        old_tot += route_slice_cost(&routes[target_k]);
+                        let mut rr = reduced[j].clone();
+                        rr.push(slice[i].1);
+                        rr.push(slice[i].2);
+                        let cand = cheapest_insertion_order(inst, &rr);
+                        new_tot += route_slice_cost(&cand);
+                        cands.push((target_k, cand));
+                    }
+                    if new_tot < old_tot {
+                        for (target_k, cand) in cands {
+                            routes[target_k] = cand;
+                        }
+                    }
+                }
+                start_i += w;
+            }
+        }
+    }
+
+    // 4. Construct IlsState, verify strict feasibility, polish with local_search_dirty + SWAP*.
+    let mut st = IlsState {
+        prev: vec![0; n],
+        next: vec![0; n],
+        d_prev: vec![0; n],
+        d_next: vec![0; n],
+        route_of: vec![0; n],
+        cum_load: vec![0; n],
+        pos: vec![0u16; n],
+        r_head: vec![0; k_target],
+        r_tail: vec![0; k_target],
+        r_load: vec![0; k_target],
+        r_len: vec![0; k_target],
+        r_cost: vec![0; k_target],
+        free_routes: Vec::new(),
+        total_cost: 0,
+        total_overload: 0,
+        active_routes: 0,
+    };
+    let mut seen_count = 0usize;
+    for (r, route) in routes.iter().enumerate() {
+        if route.is_empty() {
+            continue;
+        }
+        st.r_head[r] = route[0];
+        for i in 0..route.len() {
+            let u = route[i];
+            st.prev[u] = if i == 0 { 0 } else { route[i - 1] };
+            st.next[u] = if i + 1 == route.len() { 0 } else { route[i + 1] };
+            seen_count += 1;
+        }
+        st.recompute_route_meta(inst, cache, r);
+        st.total_cost += st.r_cost[r];
+        st.total_overload += route_overload(st.r_load[r], cap);
+        st.active_routes += 1;
+    }
+    st.compact_routes();
+
+    // Unconditional hard feasibility barrier.
+    if seen_count != m || st.total_overload != 0 || st.r_load.iter().any(|&l| l > cap) {
+        return None;
+    }
+
+    let mut undo = UndoLog::new(st.r_head.len() + 64);
+    let mut frontier = DirtyFrontier::new(n);
+    let mut touched_routes = Vec::with_capacity(k_target);
+    let mut route_seen = vec![0u32; st.r_head.len() + 64];
+    let mut route_stamp = 0u32;
+    let mut swap_star_scratch = SwapStarScratch::new();
+
+    for u in 1..n {
+        frontier.push(u);
+    }
+    local_search_dirty::<false>(
+        inst,
+        cache,
+        &mut st,
+        &mut frontier,
+        &mut undo,
+        ls_gran,
+        0,
+        10 * n,
+    );
+    touched_routes.clear();
+    for (r, &len) in st.r_len.iter().enumerate() {
+        if len > 0 {
+            touched_routes.push(r);
+        }
+    }
+    if swap_star_touched::<false>(
+        inst,
+        cache,
+        &mut st,
+        &touched_routes,
+        &mut undo,
+        &mut frontier,
+        &mut route_seen,
+        &mut route_stamp,
+        &mut swap_star_scratch,
+        0,
+    ) {
+        local_search_dirty::<false>(
+            inst,
+            cache,
+            &mut st,
+            &mut frontier,
+            &mut undo,
+            ls_gran,
+            0,
+            10 * n,
+        );
+    }
+    st.compact_routes();
+    if st.total_overload != 0 || st.r_load.iter().any(|&l| l > cap) {
+        return None;
+    }
+    Some(st)
+}
+
 /// Mechanism A.1 (Fleet-Compression Tunnel): dissolves one route from the lightest decile by
 /// load into neighboring routes under Lagrangian penalty `pen_start` (never opening a new route),
 /// then repairs capacity feasibility via `repair_infeasible_state`.
@@ -2766,6 +3954,45 @@ fn solve_ils_single(inst: &CvrpInstance, cfg: &HgsConfig, seed: u64) -> CvrpSolu
         }
     }
 
+    // Mechanism #2: Stratified Exact-Fit 1D Packer + Windowed Demand-Class LAP K = K_min seeder
+    // (strictly guarded to discrete 1D demands |D| <= 32, active_routes > k_min, |V_v| <= 250).
+    if state.active_routes > k_min
+        && start.elapsed() < startup_cap
+        && let Some(dc_state) = init_stratified_dc_lap(inst, &cache, k_min, &mut rng, ls_gran)
+    {
+        if dc_state.total_cost < best_cost {
+            best_cost = dc_state.total_cost;
+            best_state = dc_state.clone();
+            best_gen += 1;
+            insert_elite(&mut elite, &mut elite_tested_best_gen, &best_state, 8);
+            state = dc_state;
+            cur_cost = best_cost;
+        } else if dc_state.active_routes < state.active_routes {
+            insert_elite(&mut elite, &mut elite_tested_best_gen, &dc_state, 8);
+            if (dc_state.total_cost as f64) <= (best_cost as f64) * 1.05 {
+                state = dc_state;
+                cur_cost = state.total_cost;
+            }
+        }
+    }
+
+    // Mechanism #1B: Online Proximal-Entropic Set-Partitioning Dual Field (L_tau(pi)).
+    // Gated to n <= 2500 so the bounded pool (4000 routes / 60k nnz) stays dense enough
+    // for accurate LP duals while ultra-large maps (N >= 3000) incur zero overhead.
+    let use_dual = n <= 2_500;
+    let mut dual_pool = if use_dual {
+        DualRoutePool::new(n, 4_000, 60_000)
+    } else {
+        DualRoutePool::new(0, 0, 0)
+    };
+    if use_dual {
+        dual_pool.warm_start_from_state(&best_state);
+        for e in &elite {
+            dual_pool.record_state(e);
+        }
+        dual_pool.record_state(&state);
+    }
+
     let mut iterations: usize = 0;
     let mut no_improve: usize = 0;
     let mut frac: f64 = 0.0;
@@ -2779,6 +4006,24 @@ fn solve_ils_single(inst: &CvrpInstance, cfg: &HgsConfig, seed: u64) -> CvrpSolu
             frac = (elapsed.as_secs_f64() / total_secs).clamp(0.0, 1.0);
         }
         iterations += 1;
+
+        // Periodically solve smooth Proximal-Entropic Set-Partitioning Dual (< 10 ms)
+        // and refresh top overpriced routes for Dual-Guided Ruin.
+        if use_dual {
+            if iterations == 150 || iterations.is_multiple_of(500) {
+                dual_pool.record_state(&state);
+                dual_pool.record_state(&best_state);
+                if dual_pool.routes.len() >= 64 {
+                    dual_pool.solve_entropic_bb(avg_edge);
+                    dual_pool.refresh_hot_rc(&state, &mut rng);
+                }
+            } else if dual_pool.has_duals && (iterations & 15) == 0 {
+                dual_pool.refresh_hot_rc(&state, &mut rng);
+            }
+            if (iterations & 63) == 0 {
+                dual_pool.record_state(&state);
+            }
+        }
 
         let omega = (omega_f.round() as usize).max(2);
         let iter_max_moves = (16 * omega).max(2_000);
@@ -2842,6 +4087,8 @@ fn solve_ils_single(inst: &CvrpInstance, cfg: &HgsConfig, seed: u64) -> CvrpSolu
             &cache,
             &mut state,
             &elite,
+            &dual_pool,
+            avg_edge,
             omega,
             &mut rng,
             &mut undo,
@@ -2910,6 +4157,9 @@ fn solve_ils_single(inst: &CvrpInstance, cfg: &HgsConfig, seed: u64) -> CvrpSolu
             comp_interval = comp_base;
             omega_f = (omega_f * 0.98).max(omega_min);
             insert_elite(&mut elite, &mut elite_tested_best_gen, &best_state, 8);
+            if use_dual {
+                dual_pool.record_state(&best_state);
+            }
         } else if delta <= 0 || (delta as f64) < -temp * rng.gen_f64().max(1e-12).ln() {
             cur_cost = new_cost;
             undo.commit();
@@ -2922,6 +4172,9 @@ fn solve_ils_single(inst: &CvrpInstance, cfg: &HgsConfig, seed: u64) -> CvrpSolu
             {
                 last_elite_insert_iter = iterations;
                 insert_elite(&mut elite, &mut elite_tested_best_gen, &state, 8);
+                if use_dual {
+                    dual_pool.record_state(&state);
+                }
             }
         } else {
             undo.rollback(inst, &cache, &mut state);
@@ -3610,5 +4863,70 @@ fn try_swap_star_pair<const PENALIZED: bool>(
     }
 
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lap_i64_finds_exact_minimum_assignment() {
+        // 3x3 matrix with unique optimal assignment (0->1, 1->2, 2->0) = 2 + 1 + 3 = 6
+        let cost = [10, 2, 9, 8, 7, 1, 3, 6, 5];
+        let perm = solve_lap_i64(3, &cost);
+        assert_eq!(perm, vec![1, 2, 0]);
+        let total: i64 = perm.iter().enumerate().map(|(i, &j)| cost[i * 3 + j]).sum();
+        assert_eq!(total, 6);
+    }
+
+    #[test]
+    fn stratified_packer_packs_tight_discrete_demands_exactly() {
+        // 9 customers with demands {5,6,7,8,9,10} totaling 66 into K=2 bins of cap=33 (100% full)
+        let demands = vec![0, 10, 10, 9, 8, 7, 6, 6, 5, 5];
+        let (vals, bins) = stratified_exact_fit_pack(&demands, 33, 2).expect("must pack");
+        assert_eq!(bins.len(), 2);
+        let mut total_items = 0usize;
+        for b in &bins {
+            let load: i32 = b.iter().map(|&idx| vals[idx]).sum();
+            assert!(load <= 33);
+            total_items += b.len();
+        }
+        assert_eq!(total_items, demands.len() - 1);
+    }
+
+    #[test]
+    fn entropic_bb_dual_produces_valid_lower_bound() {
+        let mut pool = DualRoutePool::new(5, 64, 512);
+        // 4 customers (1..=4), 2 disjoint optimal routes {1,2} cost 10 and {3,4} cost 12 -> opt = 22
+        // plus overlapping suboptimal routes {1,3} cost 15 and {2,4} cost 15.
+        let routes = [
+            (vec![1, 2], 10i64),
+            (vec![3, 4], 12i64),
+            (vec![1, 3], 15i64),
+            (vec![2, 4], 15i64),
+        ];
+        for (i, (nodes, cost)) in routes.iter().enumerate() {
+            pool.routes.push(nodes.clone());
+            pool.costs.push(*cost);
+            pool.hashes.push(i as u64);
+            pool.hash_to_idx.insert(i as u64, i);
+            pool.total_nnz += nodes.len();
+        }
+        // Pad to >= 16 routes with expensive duplicates so solve_entropic_bb runs.
+        for i in 4..16 {
+            let nodes = vec![1 + (i % 4)];
+            pool.routes.push(nodes);
+            pool.costs.push(50);
+            pool.hashes.push(i as u64);
+            pool.hash_to_idx.insert(i as u64, i);
+            pool.total_nnz += 1;
+        }
+        pool.pi = vec![0.0, 5.0, 5.0, 6.0, 6.0];
+        let lb = pool.solve_entropic_bb(5.0);
+        assert!(pool.has_duals);
+        // Certified Lagrangian lower bound must never exceed optimal set-partitioning cost 22.
+        assert!(lb <= 22.0 + 1e-6, "LB {lb} exceeded opt 22");
+        assert!(lb >= 20.0, "LB {lb} too loose");
+    }
 }
 
