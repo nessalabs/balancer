@@ -7,7 +7,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-/// Exact depth-first branch-and-bound solver for small problems (and CI oracle for testing
+/// Exact depth-first enumeration solver for small atomic problems (and CI oracle for testing
 /// heuristic engines).
 #[derive(Clone, Debug, Default)]
 pub struct ExhaustiveEngine;
@@ -84,6 +84,11 @@ impl Solver for ExhaustiveEngine {
     }
 
     fn solve_compiled(&self, model: &CompiledModel, budget: Budget) -> Result<Solution, SolveError> {
+        if model.has_splittable_units {
+            return Err(SolveError::Unsupported(
+                "ExhaustiveEngine only enumerates atomic assignments and does not support splittable units".to_string(),
+            ));
+        }
         let start = Instant::now();
         let mut state = model.initial_state_for_solving();
         let mut units = model.units_to_place();

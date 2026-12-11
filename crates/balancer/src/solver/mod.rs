@@ -60,6 +60,8 @@ impl Budget {
 pub enum SolveError {
     #[error(transparent)]
     Compile(#[from] CompileError),
+    #[error("unsupported problem for solver: {0}")]
+    Unsupported(String),
 }
 
 /// Pluggable solver engine interface. Every engine operates on the same [`CompiledModel`]

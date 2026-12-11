@@ -23,7 +23,8 @@ pub struct GapInstance {
 }
 
 /// Official published exact mathematical optima for OR-Library `gap1`–`gap12` (maximization),
-/// and Gurobi 13.0 / GAPLib reference optima/BKS for Chu–Beasley `gapa`–`gapd` (minimization).
+/// and published exact optima for Chu–Beasley `gapa`–`gapd` (minimization; Posta et al. 2012 /
+/// Pigatti et al. 2005).
 pub fn orlib_exact_optima(file_stem: &str) -> Option<&'static [i64]> {
     match file_stem {
         "gap1" => Some(&[336, 327, 339, 341, 326]),
@@ -41,7 +42,7 @@ pub fn orlib_exact_optima(file_stem: &str) -> Option<&'static [i64]> {
         "gapa" => Some(&[1698, 3235, 1360, 2623, 1158, 2339]),
         "gapb" => Some(&[1843, 3552, 1407, 2827, 1166, 2339]),
         "gapc" => Some(&[1931, 3456, 1402, 2806, 1243, 2391]),
-        "gapd" => Some(&[6353, 12742, 6347, 12441, 6214, 12261]),
+        "gapd" => Some(&[6353, 12742, 6347, 12430, 6185, 12230]),
         _ => None,
     }
 }

@@ -4972,6 +4972,15 @@ impl AssignmentState {
     pub fn violation_score(&self, model: &CompiledModel) -> f64 {
         let mut v = 0.0;
         let nr = model.num_resources();
+        // Static eligibility (`require` / `forbid` rules): a pre-assigned unit in Rebalance mode
+        // may start on a target that no longer satisfies its static eligibility.
+        for u in 0..model.num_units() {
+            self.for_each_unit_target(u, |t| {
+                if !model.is_statically_eligible(u, t) {
+                    v += 100.0;
+                }
+            });
+        }
         if model.has_drained_targets {
             for (t, &is_drained) in model.drained.iter().enumerate() {
                 if is_drained && self.target_unit_count[t] > 0 {
@@ -4987,23 +4996,132 @@ impl AssignmentState {
                 CompiledConstraint::Capacity {
                     resource_idx,
                     scope_key,
+                    max_utilization,
+                    max_absolute,
                     transient,
                     target_limits,
                     ..
-                } if scope_key.is_none() => {
-                    for (t, &lim) in target_limits.iter().enumerate() {
-                        let slot = t * nr + *resource_idx;
-                        let used = self.target_used[slot];
-                        if used > lim + EPSILON {
-                            v += used - lim;
-                        }
-                        if *transient {
-                            let tr = model.target_transient_base[slot]
-                                + self.target_transient_incoming[slot];
-                            if tr > lim + EPSILON {
-                                v += tr - lim;
+                } => {
+                    if let Some(sk) = scope_key {
+                        let mut scope_totals: HashMap<&str, (f64, f64)> = HashMap::new();
+                        for (t, scopes) in model.target_scopes.iter().enumerate() {
+                            if let Some(sv) = scopes.get(sk) {
+                                let slot = t * nr + *resource_idx;
+                                let entry = scope_totals.entry(sv.as_str()).or_insert((0.0, 0.0));
+                                entry.0 += self.target_used[slot];
+                                entry.1 += model.target_capacity[slot];
                             }
                         }
+                        for (scope_used, scope_cap) in scope_totals.into_values() {
+                            let mut lim = f64::INFINITY;
+                            if let Some(mu) = max_utilization {
+                                lim = lim.min(scope_cap * mu);
+                            }
+                            if let Some(ma) = max_absolute {
+                                lim = lim.min(*ma);
+                            }
+                            if scope_used > lim + EPSILON {
+                                v += scope_used - lim;
+                            }
+                        }
+                    } else {
+                        for (t, &lim) in target_limits.iter().enumerate() {
+                            let slot = t * nr + *resource_idx;
+                            let used = self.target_used[slot];
+                            if used > lim + EPSILON {
+                                v += used - lim;
+                            }
+                            if *transient {
+                                let tr = model.target_transient_base[slot]
+                                    + self.target_transient_incoming[slot];
+                                if tr > lim + EPSILON {
+                                    v += tr - lim;
+                                }
+                            }
+                        }
+                    }
+                }
+                CompiledConstraint::Spread {
+                    bucket_units,
+                    max_per_target,
+                    target_location_id,
+                    max_per_scope,
+                    min_scopes,
+                    ..
+                } => {
+                    for members in bucket_units {
+                        if let Some(mpt) = max_per_target {
+                            let mut t_counts: HashMap<usize, usize> = HashMap::new();
+                            for &u in members {
+                                self.for_each_unit_target(u, |t| {
+                                    *t_counts.entry(t).or_insert(0) += 1;
+                                });
+                            }
+                            for cnt in t_counts.values() {
+                                if *cnt > *mpt {
+                                    v += ((*cnt - *mpt) as f64) * 100.0;
+                                }
+                            }
+                        }
+                        if max_per_scope.is_some() || min_scopes.is_some() {
+                            let mut s_counts: HashMap<usize, usize> = HashMap::new();
+                            let mut placed_members = 0usize;
+                            for &u in members {
+                                let mut seen = false;
+                                self.for_each_unit_target(u, |t| {
+                                    seen = true;
+                                    if let Some(loc) = target_location_id[t] {
+                                        *s_counts.entry(loc).or_insert(0) += 1;
+                                    }
+                                });
+                                if seen {
+                                    placed_members += 1;
+                                }
+                            }
+                            if let Some(mps) = max_per_scope {
+                                for cnt in s_counts.values() {
+                                    if *cnt > *mps {
+                                        v += ((*cnt - *mps) as f64) * 100.0;
+                                    }
+                                }
+                            }
+                            if let Some(ms) = min_scopes
+                                && placed_members == members.len()
+                                && members.len() >= *ms
+                                && s_counts.len() < *ms
+                            {
+                                v += ((*ms - s_counts.len()) as f64) * 100.0;
+                            }
+                        }
+                    }
+                }
+                CompiledConstraint::Depend {
+                    depend_idx,
+                    unit_group_id,
+                    target_scope_id,
+                    deps_of,
+                    num_scopes,
+                    ..
+                } => {
+                    let counts = &self.depend_counts[*depend_idx];
+                    for (u, grp) in unit_group_id.iter().enumerate() {
+                        let Some(g) = *grp else {
+                            continue;
+                        };
+                        if deps_of[g].is_empty() {
+                            continue;
+                        }
+                        self.for_each_unit_target(u, |t| {
+                            if let Some(s) = target_scope_id[t] {
+                                for &dep_g in &deps_of[g] {
+                                    if counts[dep_g * *num_scopes + s] == 0 {
+                                        v += 100.0;
+                                    }
+                                }
+                            } else {
+                                v += 100.0;
+                            }
+                        });
                     }
                 }
                 CompiledConstraint::MaxDistinctGroups {
@@ -5045,6 +5163,32 @@ impl AssignmentState {
                     }
                 }
                 _ => {}
+            }
+        }
+        for &ci in &model.churn_constraints {
+            if let CompiledConstraint::MaxChurn {
+                max_total_moves,
+                max_moves_per_target,
+                max_moved_resource,
+            } = &model.constraints[ci]
+            {
+                if let Some(max_total) = max_total_moves
+                    && self.total_moves > *max_total
+                {
+                    v += ((self.total_moves - *max_total) as f64) * 100.0;
+                }
+                if let Some(max_per) = max_moves_per_target {
+                    for &cnt in &self.incoming_moves {
+                        if cnt > *max_per {
+                            v += ((cnt - *max_per) as f64) * 100.0;
+                        }
+                    }
+                }
+                if let Some((ri, _, max_abs)) = max_moved_resource
+                    && self.moved_resource[*ri] > *max_abs + EPSILON
+                {
+                    v += (self.moved_resource[*ri] - *max_abs) * 100.0;
+                }
             }
         }
         for &ci in &model.hard_quota_constraints {

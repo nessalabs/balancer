@@ -309,6 +309,12 @@ pub fn random_fleet(seed: u64, num_targets: usize, num_units: usize) -> Problem 
 
     let mut target_oses = Vec::with_capacity(num_targets);
     let mut has_gpu = false;
+    // Average unit CPU demand is 7/3 (~2.333) and average base target CPU is 15.0.
+    // Scale target capacity proportionally when units/target is high so large benchmarks
+    // stay ~80-85% utilized (feasible full placement + headroom for live session arrivals)
+    // while keeping small-fleet unit tests identical (cap_scale == 1.0).
+    let avg_units_per_target = (num_units as f64) / (num_targets.max(1) as f64);
+    let cap_scale = ((avg_units_per_target * 2.8) / 15.0).max(1.0);
 
     for i in 0..num_targets {
         let os = if i < os_pool.len() {
@@ -321,11 +327,12 @@ pub fn random_fleet(seed: u64, num_targets: usize, num_units: usize) -> Problem 
             has_gpu = true;
         }
         let is_last_resort = num_targets >= 4 && i == num_targets - 1;
-        let cpu = if is_last_resort {
+        let base_cpu = if is_last_resort {
             32.0
         } else {
             [8.0, 12.0, 16.0, 24.0][rng.range(4)]
         };
+        let cpu = (base_cpu * cap_scale).ceil();
         let ram = cpu * 4.0;
         target_oses.push(os);
 

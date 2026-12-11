@@ -138,7 +138,6 @@ impl LocalSearchEngine {
             _ => false,
         });
         let fallback_partial: Option<AssignmentState> = if !unplaced_movable.is_empty()
-            && only_cap_quota_drain
             && globally_plausible
             && movable.len() <= 20_000
             && !time_exceeded(evaluations)
@@ -148,12 +147,25 @@ impl LocalSearchEngine {
                 let elig = model.eligible_targets_for(u);
                 let mut best_t = elig[0];
                 let mut best_v = f64::INFINITY;
-                for &t in elig {
-                    evaluations += 1;
-                    let v = state.delta_violation_place(model, u, t);
-                    if v < best_v {
-                        best_v = v;
-                        best_t = t;
+                if only_cap_quota_drain {
+                    for &t in elig {
+                        evaluations += 1;
+                        let v = state.delta_violation_place(model, u, t);
+                        if v < best_v {
+                            best_v = v;
+                            best_t = t;
+                        }
+                    }
+                } else {
+                    for &t in elig.iter().take(64) {
+                        evaluations += 1;
+                        state.place(model, u, t);
+                        let v = state.violation_score(model);
+                        state.unplace(model, u);
+                        if v < best_v {
+                            best_v = v;
+                            best_t = t;
+                        }
                     }
                 }
                 state.place(model, u, best_t);
@@ -200,7 +212,7 @@ impl LocalSearchEngine {
                         None
                     };
                     let elig = model.eligible_targets_for(u);
-                    if elig.is_empty() || (from_t.is_some() && elig.len() <= 1) {
+                    if elig.is_empty() || (elig.len() == 1 && from_t == Some(elig[0])) {
                         if let Some(parts) = old_parts {
                             state.place_split(model, u, parts);
                         }
@@ -334,11 +346,14 @@ impl LocalSearchEngine {
                     }
 
                     let h_idx = v_step % v_hist_len;
+                    let allow_equal_viol_obj = model.churn_constraints.is_empty();
                     let accept = best_t.is_some()
                         && (best_v + EPSILON < cur_viol
-                            || ((best_v - cur_viol).abs() <= EPSILON
+                            || (allow_equal_viol_obj
+                                && (best_v - cur_viol).abs() <= EPSILON
                                 && cmp_dense_lex(&best_cand_score, &cur_score) == Ordering::Less)
                             || (allow_neutral_lahc
+                                && allow_equal_viol_obj
                                 && pass >= 2
                                 && best_v <= v_hist[h_idx] + EPSILON));
                     if accept && let Some(t) = best_t {
@@ -550,6 +565,138 @@ impl LocalSearchEngine {
                 }
             }
             state.evaluate_dense(model, &mut cur_score);
+        }
+
+        // Phase A1: 1-hop ejection repair for any still-unassigned movable units (handles tight
+        // `MaxDistinctGroups`, `Spread`, `Colocate`, and `Capacity` deadlocks where moving one
+        // placed unit frees a legal target for an unassigned unit).
+        if cur_viol <= EPSILON && !movable.is_empty() && !time_exceeded(evaluations) {
+            let mut still_unplaced: Vec<usize> = movable
+                .iter()
+                .copied()
+                .filter(|&u| {
+                    state.unit_to_target[u].is_none()
+                        && !state.unit_splits.contains_key(&u)
+                        && !model.eligible_targets_for(u).is_empty()
+                })
+                .collect();
+            if !still_unplaced.is_empty() && movable.len() <= 2_000 {
+                let mut changed = true;
+                while changed && !still_unplaced.is_empty() && !time_exceeded(evaluations) {
+                    changed = false;
+                    let mut remaining = Vec::new();
+                    for u in still_unplaced {
+                        let elig_u = model.eligible_targets_for(u);
+                        // First try direct feasible placement (a previous ejection may have opened a slot).
+                        let mut placed_u = false;
+                        for &t in elig_u {
+                            evaluations += 1;
+                            if state.fast_can_place(model, u, t) {
+                                state.place(model, u, t);
+                                if model.depend_table_sizes.is_empty() || state.depend_all_ok(model)
+                                {
+                                    placed_u = true;
+                                    changed = true;
+                                    break;
+                                }
+                                state.unplace(model, u);
+                            }
+                        }
+                        if placed_u {
+                            continue;
+                        }
+                        // Try 1-hop ejection: move one placed movable unit `v` off `t` to `t2`.
+                        'eject: for &t in elig_u {
+                            if time_exceeded(evaluations) {
+                                break;
+                            }
+                            for &v in &movable {
+                                if v == u || state.unit_to_target[v] != Some(t) {
+                                    continue;
+                                }
+                                let elig_v = model.eligible_targets_for(v);
+                                state.unplace(model, v);
+                                for &t2 in elig_v {
+                                    if t2 == t {
+                                        continue;
+                                    }
+                                    evaluations += 1;
+                                    if !state.can_leave_scope(model, v, t, t2)
+                                        || !state.fast_can_place(model, v, t2)
+                                    {
+                                        continue;
+                                    }
+                                    state.place(model, v, t2);
+                                    evaluations += 1;
+                                    if state.fast_can_place(model, u, t) {
+                                        state.place(model, u, t);
+                                        if model.depend_table_sizes.is_empty()
+                                            || state.depend_all_ok(model)
+                                        {
+                                            placed_u = true;
+                                            changed = true;
+                                            break 'eject;
+                                        }
+                                        state.unplace(model, u);
+                                    }
+                                    state.unplace(model, v);
+                                }
+                                state.place(model, v, t);
+                            }
+                        }
+                        if !placed_u {
+                            remaining.push(u);
+                        }
+                    }
+                    still_unplaced = remaining;
+                }
+                if !still_unplaced.is_empty()
+                    && !model.has_splittable_units
+                    && movable.len() <= 12
+                    && model.num_targets() <= 8
+                    && !time_exceeded(evaluations)
+                {
+                    let mut bt_state = model.initial_state_for_solving();
+                    let mut bt_units = movable.clone();
+                    bt_units.sort_by_key(|&u| model.eligible_targets_for(u).len());
+                    let mut bt_nodes = 0usize;
+                    fn bt_find(
+                        depth: usize,
+                        units: &[usize],
+                        model: &CompiledModel,
+                        st: &mut AssignmentState,
+                        nodes: &mut usize,
+                    ) -> bool {
+                        if *nodes >= 4096 {
+                            return false;
+                        }
+                        if depth == units.len() {
+                            return st.depend_all_ok(model);
+                        }
+                        let u = units[depth];
+                        for &t in model.eligible_targets_for(u) {
+                            *nodes += 1;
+                            if !st.fast_can_place_defer_depend(model, u, t) {
+                                continue;
+                            }
+                            st.place(model, u, t);
+                            if bt_find(depth + 1, units, model, st, nodes) {
+                                return true;
+                            }
+                            st.unplace(model, u);
+                            if *nodes >= 4096 {
+                                return false;
+                            }
+                        }
+                        false
+                    }
+                    if bt_find(0, &bt_units, model, &mut bt_state, &mut bt_nodes) {
+                        state = bt_state;
+                    }
+                    evaluations += bt_nodes as u64;
+                }
+                state.evaluate_dense(model, &mut cur_score);
+            }
         }
 
         // Phase A2: Objective-aware splitting pass — evaluate splitting splittable units that are
