@@ -2732,6 +2732,40 @@ fn run_peak_quota_homotopy(
         *state = rebuilt;
         state.evaluate_dense(model, cur_score);
     }
+
+    // For atomic movable units, break discrete local minima via:
+    // 1. Virtual Relax-Then-Round (Convex LSE Relaxation + Iterative Pessimistic-Estimator
+    //    Rounding on S_beta — Raghavan 1988 / Jain 2001).
+    // 2. Bottleneck Ejection Chains (2-move compound ejection q* -> q2 — Glover 1996).
+    let has_atomic_movable = movable
+        .iter()
+        .any(|&u| !model.splittable[u] && state.unit_to_target[u].is_some());
+    if has_atomic_movable && model.num_quotas > 0 && !time_exceeded(*evaluations) {
+        run_atomic_relax_and_round(
+            model,
+            state,
+            movable,
+            peak_tier,
+            cur_score,
+            cand_score,
+            target_sample,
+            rng,
+            evaluations,
+            time_exceeded,
+        );
+        if !time_exceeded(*evaluations) {
+            run_bottleneck_ejection_chains(
+                model,
+                state,
+                movable,
+                peak_tier,
+                cur_score,
+                cand_score,
+                evaluations,
+                time_exceeded,
+            );
+        }
+    }
 }
 
 /// Computes the optimal feasible step `df` in `(0, f_from]` and its exact Shifted LSE delta
@@ -2906,5 +2940,712 @@ fn best_lse_transfer_step(
 
     best
 }
+
+/// Virtual Relax-Then-Round for atomic `GoalKind::PeakQuotaUtilization`:
+/// 1. Relaxes atomic movable units into continuous probability distributions over their eligible
+///    targets on a lightweight `rel_quota: Vec<f64>` and solves the convex Shifted LSE relaxation
+///    via 1D pairwise Frank–Wolfe coordinate descent.
+/// 2. Rounds fractional units via **Iterative Pessimistic-Estimator Rounding** (Raghavan 1988 +
+///    Jain 2001): rounds waves of largest-impact fractional units to the atomic target minimizing
+///    $S_\beta$, re-optimizing remaining unrounded fractional units between waves to absorb
+///    rounding discrepancy.
+/// 3. Builds a 100%-feasible atomic `AssignmentState`, runs a short atomic LSE polish, and adopts
+///    the result if and only if exact `evaluate_dense` strictly improves `cur_score`.
+#[allow(clippy::too_many_arguments)]
+fn run_atomic_relax_and_round(
+    model: &CompiledModel,
+    state: &mut AssignmentState,
+    movable: &[usize],
+    peak_tier: usize,
+    cur_score: &mut [f64],
+    cand_score: &mut [f64],
+    target_sample: usize,
+    rng: &mut SplitMix64,
+    evaluations: &mut u64,
+    time_exceeded: &impl Fn(u64) -> bool,
+) {
+    let atomic_movable: Vec<usize> = movable
+        .iter()
+        .copied()
+        .filter(|&u| {
+            !model.splittable[u]
+                && state.unit_to_target[u].is_some()
+                && model.eligible_targets_for(u).len() >= 2
+        })
+        .collect();
+    if atomic_movable.is_empty() || atomic_movable.len() > 5_000 {
+        return;
+    }
+
+    let n_atom = atomic_movable.len();
+    let mut rel_quota = state.quota_used.clone();
+    let mut rel_parts: Vec<Vec<(usize, f64)>> = atomic_movable
+        .iter()
+        .map(|&u| vec![(state.unit_to_target[u].unwrap(), 1.0)])
+        .collect();
+    let mut locked = vec![false; n_atom];
+    let mut scratch: Vec<(usize, f64)> = Vec::with_capacity(16);
+
+    let peak_of = |rq: &[f64]| -> f64 {
+        let mut mx = 0.0_f64;
+        for (&used, &inv_lim) in rq.iter().zip(model.quota_inv_limit.iter()) {
+            if inv_lim > 0.0 {
+                let v = used * inv_lim;
+                if v > mx {
+                    mx = v;
+                }
+            }
+        }
+        mx
+    };
+
+    let apply_rel = |rq: &mut [f64], u: usize, t: usize, delta_frac: f64| {
+        model.for_each_matching_quota(u, t, |q, resource_idx, _limit, _soft| {
+            if model.quota_inv_limit[q] > 0.0 {
+                let inc = match resource_idx {
+                    Some(ri) => model.demand_on(u, t, ri) * delta_frac,
+                    None => delta_frac,
+                };
+                rq[q] = (rq[q] + inc).max(0.0);
+            }
+        });
+    };
+
+    // Helper: one fractional pairwise Frank-Wolfe sweep over unlocked units in `active_indices`.
+    let mut fractional_sweep = |rq: &mut [f64],
+                                rparts: &mut [Vec<(usize, f64)>],
+                                active: &[usize],
+                                beta: f64,
+                                evaluations: &mut u64,
+                                rng: &mut SplitMix64|
+     -> bool {
+        let mut rho_ref = peak_of(rq).max(1e-9);
+        if rho_ref <= EPSILON {
+            return false;
+        }
+        let mut beta_eff = beta / rho_ref;
+        let mut improved = false;
+
+        for &idx in active {
+            if time_exceeded(*evaluations) {
+                break;
+            }
+            let u = atomic_movable[idx];
+            let elig = model.eligible_targets_for(u);
+
+            let mut best_move: Option<(f64, usize, usize, f64)> = None;
+            for &(t_from, f_from) in &rparts[idx] {
+                if f_from <= EPSILON {
+                    continue;
+                }
+                let mut eval_to = |t_to: usize| {
+                    if t_to == t_from {
+                        return;
+                    }
+                    *evaluations += 1;
+                    scratch.clear();
+                    model.for_each_matching_quota(u, t_from, |q, ri, _, _| {
+                        if model.quota_inv_limit[q] > 0.0 {
+                            let dec = match ri {
+                                Some(r) => model.demand_on(u, t_from, r),
+                                None => 1.0,
+                            };
+                            if dec > 0.0 {
+                                scratch.push((q, -dec));
+                            }
+                        }
+                    });
+                    model.for_each_matching_quota(u, t_to, |q, ri, _, _| {
+                        if model.quota_inv_limit[q] > 0.0 {
+                            let inc = match ri {
+                                Some(r) => model.demand_on(u, t_to, r),
+                                None => 1.0,
+                            };
+                            if inc > 0.0 {
+                                if let Some(e) = scratch.iter_mut().find(|(eq, _)| *eq == q) {
+                                    e.1 += inc;
+                                } else {
+                                    scratch.push((q, inc));
+                                }
+                            }
+                        }
+                    });
+                    scratch.retain(|&(_, c)| c.abs() > EPSILON);
+                    if scratch.is_empty() {
+                        return;
+                    }
+
+                    let eval_deriv = |df: f64| -> f64 {
+                        let mut g = 0.0_f64;
+                        for &(q, c) in &scratch {
+                            let inv = model.quota_inv_limit[q];
+                            let rho = (rq[q] + c * df).max(0.0) * inv;
+                            let arg = beta_eff * (rho - rho_ref);
+                            if (-60.0..=60.0).contains(&arg) {
+                                g += beta_eff * (c * inv) * arg.exp();
+                            }
+                        }
+                        g
+                    };
+                    if eval_deriv(0.0) >= -1e-12 {
+                        return;
+                    }
+                    let df = if eval_deriv(f_from) <= 0.0 {
+                        f_from
+                    } else {
+                        let mut lo = 0.0_f64;
+                        let mut hi = f_from;
+                        for _ in 0..8 {
+                            let mid = 0.5 * (lo + hi);
+                            if eval_deriv(mid) < 0.0 {
+                                lo = mid;
+                            } else {
+                                hi = mid;
+                            }
+                        }
+                        0.5 * (lo + hi)
+                    };
+                    if df <= 1e-6 {
+                        return;
+                    }
+                    let mut dlse = 0.0_f64;
+                    for &(q, c) in &scratch {
+                        let inv = model.quota_inv_limit[q];
+                        let r0 = rq[q] * inv;
+                        let r1 = (rq[q] + c * df).max(0.0) * inv;
+                        dlse += (beta_eff * (r1 - rho_ref)).clamp(-60.0, 60.0).exp()
+                            - (beta_eff * (r0 - rho_ref)).clamp(-60.0, 60.0).exp();
+                    }
+                    if dlse < -1e-12 && best_move.is_none_or(|(bd, _, _, _)| dlse < bd) {
+                        best_move = Some((dlse, t_from, t_to, df));
+                    }
+                };
+
+                if elig.len() <= target_sample {
+                    for &t_to in elig {
+                        eval_to(t_to);
+                    }
+                } else {
+                    for _ in 0..target_sample {
+                        eval_to(elig[rng.range(elig.len())]);
+                    }
+                }
+            }
+
+            if let Some((_, t_from, t_to, df)) = best_move {
+                apply_rel(rq, u, t_from, -df);
+                apply_rel(rq, u, t_to, df);
+                let mut found_to = false;
+                for p in &mut rparts[idx] {
+                    if p.0 == t_from {
+                        p.1 -= df;
+                    } else if p.0 == t_to {
+                        p.1 += df;
+                        found_to = true;
+                    }
+                }
+                if !found_to {
+                    rparts[idx].push((t_to, df));
+                }
+                rparts[idx].retain(|&(_, f)| f > 1e-6);
+                let sum_f: f64 = rparts[idx].iter().map(|&(_, f)| f).sum();
+                if sum_f > EPSILON && (sum_f - 1.0).abs() > 1e-12 {
+                    for (_, f) in &mut rparts[idx] {
+                        *f /= sum_f;
+                    }
+                }
+                improved = true;
+                if beta >= 64.0 {
+                    rho_ref = peak_of(rq).max(1e-9);
+                    beta_eff = beta / rho_ref;
+                }
+            }
+        }
+        improved
+    };
+
+    // Stage 1: Solve convex continuous relaxation on `rel_quota`.
+    let all_indices: Vec<usize> = (0..n_atom).collect();
+    for &beta in &[4.0_f64, 16.0, 64.0, 256.0] {
+        if time_exceeded(*evaluations) {
+            break;
+        }
+        for _ in 0..6 {
+            if !fractional_sweep(
+                &mut rel_quota,
+                &mut rel_parts,
+                &all_indices,
+                beta,
+                evaluations,
+                rng,
+            ) {
+                break;
+            }
+        }
+    }
+
+    // Stage 2: Iterative Pessimistic-Estimator Rounding (Raghavan 1988 + Jain 2001).
+    loop {
+        if time_exceeded(*evaluations) {
+            return;
+        }
+        let mut frac_indices: Vec<(f64, usize)> = Vec::new();
+        for idx in 0..n_atom {
+            if !locked[idx] && rel_parts[idx].len() > 1 {
+                let max_f = rel_parts[idx]
+                    .iter()
+                    .map(|&(_, f)| f)
+                    .fold(0.0_f64, f64::max);
+                let impact = model.sort_demand(atomic_movable[idx]) * (1.0 - max_f);
+                frac_indices.push((impact, idx));
+            }
+        }
+        if frac_indices.is_empty() {
+            break;
+        }
+        frac_indices.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+        let wave_len = if frac_indices.len() <= 8 {
+            1
+        } else {
+            (frac_indices.len() / 4).max(1)
+        };
+        let round_beta = 256.0_f64;
+
+        for &(_, idx) in frac_indices.iter().take(wave_len) {
+            let u = atomic_movable[idx];
+            // Remove fractional allocation from `rel_quota`.
+            for &(pt, pf) in &rel_parts[idx] {
+                apply_rel(&mut rel_quota, u, pt, -pf);
+            }
+            let rho_ref = peak_of(&rel_quota).max(1e-9);
+            let beta_eff = round_beta / rho_ref;
+
+            // Pick the single atomic target minimizing exact Shifted LSE (pessimistic estimator).
+            let elig = model.eligible_targets_for(u);
+            let mut best_t = rel_parts[idx][0].0;
+            let mut best_lse = f64::INFINITY;
+            let mut eval_cand = |t: usize| {
+                *evaluations += 1;
+                let mut dlse = 0.0_f64;
+                model.for_each_matching_quota(u, t, |q, ri, _, _| {
+                    let inv = model.quota_inv_limit[q];
+                    if inv > 0.0 {
+                        let inc = match ri {
+                            Some(r) => model.demand_on(u, t, r),
+                            None => 1.0,
+                        };
+                        if inc > 0.0 {
+                            let r0 = rel_quota[q] * inv;
+                            let r1 = (rel_quota[q] + inc) * inv;
+                            dlse += (beta_eff * (r1 - rho_ref)).clamp(-60.0, 60.0).exp()
+                                - (beta_eff * (r0 - rho_ref)).clamp(-60.0, 60.0).exp();
+                        }
+                    }
+                });
+                if dlse < best_lse {
+                    best_lse = dlse;
+                    best_t = t;
+                }
+            };
+            if elig.len() <= target_sample {
+                for &t in elig {
+                    eval_cand(t);
+                }
+            } else {
+                for &(pt, _) in &rel_parts[idx] {
+                    eval_cand(pt);
+                }
+            }
+
+            rel_parts[idx].clear();
+            rel_parts[idx].push((best_t, 1.0));
+            apply_rel(&mut rel_quota, u, best_t, 1.0);
+            locked[idx] = true;
+        }
+
+        // Re-optimize remaining unrounded fractional units to absorb rounding discrepancy.
+        let remaining: Vec<usize> = frac_indices
+            .iter()
+            .skip(wave_len)
+            .map(|&(_, idx)| idx)
+            .collect();
+        if !remaining.is_empty() {
+            for _ in 0..2 {
+                if !fractional_sweep(
+                    &mut rel_quota,
+                    &mut rel_parts,
+                    &remaining,
+                    256.0,
+                    evaluations,
+                    rng,
+                ) {
+                    break;
+                }
+            }
+        }
+    }
+
+    // Stage 3: Build & verify a real 100%-feasible atomic `AssignmentState` from the rounded targets.
+    let mut is_atom_movable = vec![false; model.num_units()];
+    for &u in &atomic_movable {
+        is_atom_movable[u] = true;
+    }
+
+    let mut cand_state = AssignmentState::new(model);
+    for (u, &opt_t) in state.unit_to_target.iter().enumerate() {
+        if !is_atom_movable[u]
+            && let Some(t) = opt_t
+        {
+            cand_state.place(model, u, t);
+        }
+    }
+    for (&u, parts) in &state.unit_splits {
+        cand_state.place_split(model, u, parts.clone());
+    }
+
+    for (idx, &u) in atomic_movable.iter().enumerate() {
+        let rounded_t = rel_parts[idx][0].0;
+        if cand_state.fast_can_place(model, u, rounded_t) {
+            cand_state.place(model, u, rounded_t);
+        } else {
+            // Fallback to best feasible eligible target minimizing LSE.
+            let rho_ref = cand_state.peak_quota_utilization(model).max(1e-9);
+            let beta_eff = 256.0 / rho_ref;
+            let mut fb_t: Option<usize> = None;
+            let mut fb_lse = f64::INFINITY;
+            for &t in model.eligible_targets_for(u) {
+                if time_exceeded(*evaluations) {
+                    return;
+                }
+                *evaluations += 1;
+                if cand_state.fast_can_place(model, u, t) {
+                    let dlse = cand_state.delta_quota_lse(model, u, t, 1.0, beta_eff, rho_ref);
+                    if dlse < fb_lse {
+                        fb_lse = dlse;
+                        fb_t = Some(t);
+                    }
+                }
+            }
+            if let Some(t) = fb_t {
+                cand_state.place(model, u, t);
+            } else {
+                return;
+            }
+        }
+    }
+
+    if (!model.depend_table_sizes.is_empty() && !cand_state.depend_all_ok(model))
+        || cand_state.violation_score(model) > EPSILON
+    {
+        return;
+    }
+
+    // Adopt rounded state immediately if it already beats `cur_score`, then polish a clone so
+    // an LSE-only polish step can never discard an already-improving rounded solution.
+    cand_state.evaluate_dense(model, cand_score);
+    if cmp_dense_lex(cand_score, cur_score) == Ordering::Less {
+        *state = cand_state.clone();
+        cur_score.copy_from_slice(cand_score);
+    }
+
+    // Short atomic LSE 1-move polish on `cand_state`.
+    for &beta in &[64.0_f64, 256.0, 1024.0] {
+        for _ in 0..3 {
+            if time_exceeded(*evaluations) {
+                break;
+            }
+            let mut rho_ref = cand_state.peak_quota_utilization(model).max(1e-9);
+            let mut beta_eff = beta / rho_ref;
+            let mut changed = false;
+            for &u in &atomic_movable {
+                if time_exceeded(*evaluations) {
+                    break;
+                }
+                let Some(from_t) = cand_state.unit_to_target[u] else {
+                    continue;
+                };
+                let elig = model.eligible_targets_for(u);
+                let mut best_t: Option<usize> = None;
+                let mut best_dlse = -1e-12;
+                let check_len = elig.len().min(target_sample);
+                for &t in elig.iter().take(check_len) {
+                    if t == from_t {
+                        continue;
+                    }
+                    *evaluations += 1;
+                    let dlse = cand_state.delta_quota_lse_transfer(
+                        model,
+                        u,
+                        from_t,
+                        t,
+                        1.0,
+                        beta_eff,
+                        rho_ref,
+                        &mut scratch,
+                    );
+                    if dlse < best_dlse {
+                        best_dlse = dlse;
+                        best_t = Some(t);
+                    }
+                }
+                if let Some(t) = best_t {
+                    cand_state.unplace(model, u);
+                    if cand_state.can_leave_scope(model, u, from_t, t)
+                        && cand_state.fast_can_place(model, u, t)
+                    {
+                        cand_state.place(model, u, t);
+                        let dep_ok =
+                            model.depend_table_sizes.is_empty() || cand_state.depend_all_ok(model);
+                        if dep_ok {
+                            let higher_ok = if peak_tier == 0 {
+                                true
+                            } else {
+                                cand_state.evaluate_dense(model, cand_score);
+                                cmp_dense_lex(&cand_score[..peak_tier], &cur_score[..peak_tier])
+                                    != Ordering::Greater
+                            };
+                            if higher_ok {
+                                changed = true;
+                                rho_ref = cand_state.peak_quota_utilization(model).max(1e-9);
+                                beta_eff = beta / rho_ref;
+                                continue;
+                            }
+                        }
+                        cand_state.unplace(model, u);
+                    }
+                    cand_state.place(model, u, from_t);
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    cand_state.evaluate_dense(model, cand_score);
+    if cmp_dense_lex(cand_score, cur_score) == Ordering::Less {
+        *state = cand_state;
+        cur_score.copy_from_slice(cand_score);
+    }
+}
+
+/// Bottleneck Ejection Chains (2-move compound ejection $q^* \to q_2$, Glover 1996):
+/// Repeatedly identifies the exact bottleneck quota $q^* = \arg\max_q \rho_q$ and searches for
+/// either a 1-move or a 2-move compound ejection (`u1` off $q^*$ onto `t1_new` creating new peak
+/// $q_2$, immediately followed by `u2` off $q_2$ onto `t2_new`) that strictly improves the exact
+/// `evaluate_dense` score while preserving all hard constraints and higher-priority tiers.
+#[allow(clippy::too_many_arguments)]
+fn run_bottleneck_ejection_chains(
+    model: &CompiledModel,
+    state: &mut AssignmentState,
+    movable: &[usize],
+    peak_tier: usize,
+    cur_score: &mut [f64],
+    cand_score: &mut [f64],
+    evaluations: &mut u64,
+    time_exceeded: &impl Fn(u64) -> bool,
+) {
+    if movable.len() > 5_000 {
+        return;
+    }
+    let peak_with_idx = |st: &AssignmentState| -> (f64, Option<usize>) {
+        let mut mx = 0.0_f64;
+        let mut q_mx = None;
+        for (q, (&used, &inv)) in st
+            .quota_used
+            .iter()
+            .zip(model.quota_inv_limit.iter())
+            .enumerate()
+        {
+            if inv > 0.0 {
+                let v = used * inv;
+                if v > mx {
+                    mx = v;
+                    q_mx = Some(q);
+                }
+            }
+        }
+        (mx, q_mx)
+    };
+
+    let load_on_quota = |u: usize, t: usize, q_target: usize| -> f64 {
+        let mut load = 0.0_f64;
+        model.for_each_matching_quota(u, t, |q, ri, _, _| {
+            if q == q_target {
+                load += match ri {
+                    Some(r) => model.demand_on(u, t, r),
+                    None => 1.0,
+                };
+            }
+        });
+        load
+    };
+
+    for _round in 0..16 {
+        if time_exceeded(*evaluations) {
+            break;
+        }
+        let (cur_peak, Some(q_star)) = peak_with_idx(state) else {
+            break;
+        };
+        if cur_peak <= EPSILON {
+            break;
+        }
+
+        // Collect atomic movable units loading q_star (descending load on q_star).
+        let mut q_star_units: Vec<(f64, usize, usize)> = Vec::new();
+        for &u in movable {
+            if !model.splittable[u]
+                && let Some(t) = state.unit_to_target[u]
+            {
+                let l = load_on_quota(u, t, q_star);
+                if l > EPSILON {
+                    q_star_units.push((l, u, t));
+                }
+            }
+        }
+        if q_star_units.is_empty() {
+            break;
+        }
+        q_star_units.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+        let mut committed_round = false;
+
+        'outer: for &(l1, u1, t1) in q_star_units.iter().take(32) {
+            if time_exceeded(*evaluations) {
+                break;
+            }
+            let elig1 = model.eligible_targets_for(u1);
+            for &t1_new in elig1.iter().take(16) {
+                if time_exceeded(*evaluations) {
+                    break 'outer;
+                }
+                if t1_new == t1 {
+                    continue;
+                }
+                // Must strictly reduce load on q_star.
+                if load_on_quota(u1, t1_new, q_star) >= l1 - EPSILON {
+                    continue;
+                }
+                *evaluations += 1;
+
+                state.unplace(model, u1);
+                if !state.can_leave_scope(model, u1, t1, t1_new)
+                    || !state.fast_can_place(model, u1, t1_new)
+                {
+                    state.place(model, u1, t1);
+                    continue;
+                }
+                state.place(model, u1, t1_new);
+                let dep1_ok = model.depend_table_sizes.is_empty() || state.depend_all_ok(model);
+                let (mid_peak, q2_opt) = peak_with_idx(state);
+
+                // Direct 1-move improvement.
+                if dep1_ok && mid_peak < cur_peak - EPSILON {
+                    state.evaluate_dense(model, cand_score);
+                    if cmp_dense_lex(cand_score, cur_score) == Ordering::Less {
+                        cur_score.copy_from_slice(cand_score);
+                        committed_round = true;
+                        break 'outer;
+                    }
+                }
+
+                // 2-move compound ejection: eject a unit `u2` off the newly-hot quota `q2`.
+                if let Some(q2) = q2_opt
+                    && q2 != q_star
+                    && mid_peak >= cur_peak - EPSILON
+                {
+                    let q2_inv = model.quota_inv_limit[q2];
+                    let q2_need = (state.quota_used[q2] - (cur_peak - EPSILON) / q2_inv).max(0.0);
+
+                    let mut q2_units: Vec<(f64, usize, usize)> = Vec::new();
+                    for &u2 in movable {
+                        if u2 != u1
+                            && !model.splittable[u2]
+                            && let Some(t2) = state.unit_to_target[u2]
+                        {
+                            let l2 = load_on_quota(u2, t2, q2);
+                            if l2 > q2_need + EPSILON {
+                                q2_units.push((l2, u2, t2));
+                            }
+                        }
+                    }
+                    q2_units.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+                    for &(l2, u2, t2) in q2_units.iter().take(24) {
+                        if time_exceeded(*evaluations) {
+                            break;
+                        }
+                        for &t2_new in model.eligible_targets_for(u2).iter().take(16) {
+                            if t2_new == t2 {
+                                continue;
+                            }
+                            let l2_new = load_on_quota(u2, t2_new, q2);
+                            if l2 - l2_new <= q2_need + EPSILON {
+                                continue;
+                            }
+                            // Fast O(|Q|) screen: ensure no quota hit by (u2, t2_new) exceeds cur_peak.
+                            let mut screen_ok = true;
+                            model.for_each_matching_quota(u2, t2_new, |q, ri, _, _| {
+                                let inv = model.quota_inv_limit[q];
+                                if inv > 0.0 && q != q2 {
+                                    let add = match ri {
+                                        Some(r) => model.demand_on(u2, t2_new, r),
+                                        None => 1.0,
+                                    };
+                                    let sub = load_on_quota(u2, t2, q);
+                                    let new_rho = (state.quota_used[q] + add - sub).max(0.0) * inv;
+                                    if new_rho >= cur_peak - EPSILON {
+                                        screen_ok = false;
+                                    }
+                                }
+                            });
+                            if !screen_ok {
+                                continue;
+                            }
+                            *evaluations += 1;
+
+                            state.unplace(model, u2);
+                            if state.can_leave_scope(model, u2, t2, t2_new)
+                                && state.fast_can_place(model, u2, t2_new)
+                            {
+                                state.place(model, u2, t2_new);
+                                let dep2_ok = model.depend_table_sizes.is_empty()
+                                    || state.depend_all_ok(model);
+                                if dep2_ok {
+                                    state.evaluate_dense(model, cand_score);
+                                    let higher_ok = peak_tier == 0
+                                        || cmp_dense_lex(
+                                            &cand_score[..peak_tier],
+                                            &cur_score[..peak_tier],
+                                        ) != Ordering::Greater;
+                                    if higher_ok
+                                        && cmp_dense_lex(cand_score, cur_score) == Ordering::Less
+                                    {
+                                        cur_score.copy_from_slice(cand_score);
+                                        committed_round = true;
+                                        break 'outer;
+                                    }
+                                }
+                                state.unplace(model, u2);
+                            }
+                            state.place(model, u2, t2);
+                        }
+                    }
+                }
+
+                // Roll back u1 if no 1-move or 2-move chain succeeded.
+                state.unplace(model, u1);
+                state.place(model, u1, t1);
+            }
+        }
+
+        if !committed_round {
+            break;
+        }
+    }
+}
+
 
 
