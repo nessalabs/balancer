@@ -2683,6 +2683,281 @@ fn colocate_within_partition_adversarial_edge_cases() {
     assert!(CompiledModel::compile(bad_both).is_err());
 }
 
+#[test]
+fn local_search_unsplits_and_resplits_during_phase_c_optimization() {
+    use balancer::{GoalSpec, LocalSearchEngine, SolveMode, TargetTier};
+
+    // 1. Un-split scenario:
+    //    `u_blocker` (40G) and `u_big` (80G, splittable) both start on `t0` (cap 100G -> infeasible).
+    //    Phase A1 splits `u_big` across `t0` + `t1`. Then Phase C moves `u_blocker` to `t1`
+    //    (its preferred target), freeing all 100G on `t0`, and Phase C un-splits `u_big` back
+    //    onto `t0` atomically (maximizing `u_big`'s affinity 100 for `t0` and 0 movement).
+    let unsplit_prob = Problem::builder()
+        .mode(SolveMode::Rebalance)
+        .target("t0")
+        .capacity([("gbps", 100.0)])
+        .done()
+        .target("t1")
+        .capacity([("gbps", 100.0)])
+        .done()
+        .unit("u_blocker")
+        .demand([("gbps", 40.0)])
+        .assigned("t0")
+        .prefer_target("t1", 50.0)
+        .done()
+        .unit("u_big")
+        .demand([("gbps", 80.0)])
+        .assigned("t0")
+        .splittable(true)
+        .prefer_target("t0", 100.0)
+        .done()
+        .capacity_limit("gbps", 1.0)
+        .goal(GoalSpec::affinity().priority(0))
+        .build();
+
+    let sol = LocalSearchEngine
+        .solve(&unsplit_prob, Budget::millis(1000))
+        .unwrap();
+    assert_eq!(sol.status, SolveStatus::Feasible);
+    assert!(sol.violations.is_empty(), "violations: {:?}", sol.violations);
+    assert!(
+        !sol.split_assignments.contains_key("u_big"),
+        "u_big should have been un-split onto t0: splits={:?}, assign={:?}",
+        sol.split_assignments,
+        sol.assignments
+    );
+    assert_eq!(sol.assignments.get("u_big").map(String::as_str), Some("t0"));
+    assert_eq!(
+        sol.assignments.get("u_blocker").map(String::as_str),
+        Some("t1")
+    );
+
+    // 2. Re-split scenario:
+    //    `u_big` (90G, splittable, max_parts=2) cannot fit atomically on any single Primary target
+    //    (`t0`=60G, `t1`=60G, `t3`=40G), and starts overloaded on `t0`.
+    //    `u_blocker` (30G) starts on `t1` (leaving only 30G free on `t1`), so Phase A1 must split
+    //    `u_big` onto `t0` + `t2` (LastResort, 100G).
+    //    In Phase C, `u_blocker` moves `t1 -> t3` (preferring `t3`), freeing all 60G on `t1`,
+    //    and Phase C re-splits `u_big` onto `t0 + t1`, eliminating all LastResort load!
+    let resplit_prob = Problem::builder()
+        .mode(SolveMode::Rebalance)
+        .target("t0")
+        .capacity([("gbps", 60.0)])
+        .done()
+        .target("t1")
+        .capacity([("gbps", 60.0)])
+        .done()
+        .target("t2")
+        .capacity([("gbps", 100.0)])
+        .tier(TargetTier::LastResort)
+        .done()
+        .target("t3")
+        .capacity([("gbps", 40.0)])
+        .done()
+        .unit("u_blocker")
+        .demand([("gbps", 30.0)])
+        .assigned("t1")
+        .prefer_target("t3", 50.0)
+        .done()
+        .unit("u_big")
+        .demand([("gbps", 90.0)])
+        .assigned("t0")
+        .splittable(true)
+        .split_max_parts(2)
+        .done()
+        .capacity_limit("gbps", 1.0)
+        .goal(GoalSpec::last_resort().priority(0))
+        .goal(GoalSpec::affinity().priority(1))
+        .build();
+
+    let sol = LocalSearchEngine
+        .solve(&resplit_prob, Budget::millis(1000))
+        .unwrap();
+    assert_eq!(sol.status, SolveStatus::Feasible);
+    assert!(sol.violations.is_empty(), "violations: {:?}", sol.violations);
+    let parts = sol
+        .split_assignments
+        .get("u_big")
+        .expect("u_big should remain split across t0 and t1");
+    assert!(
+        parts.iter().all(|p| p.target != "t2"),
+        "u_big should have re-split off LastResort t2: {parts:?}"
+    );
+}
+
+#[test]
+fn unplace_split_is_exact_inverse_across_shared_soft_quotas_and_constraints() {
+    use balancer::compiled::{AssignmentState, CompiledModel};
+    use balancer::{ConstraintSpec, GoalKind, GoalSpec, SolveMode};
+
+    let problem = Problem::builder()
+        .mode(SolveMode::Rebalance)
+        .target("t0")
+        .capacity([("gbps", 100.0)])
+        .scope("rack", "r1")
+        .label("pop", "us")
+        .label("cluster", "c1")
+        .done()
+        .target("t1")
+        .capacity([("gbps", 100.0)])
+        .scope("rack", "r1")
+        .label("pop", "us")
+        .label("cluster", "c1")
+        .done()
+        .unit("u0")
+        .demand([("gbps", 80.0)])
+        .group("tenant", "A")
+        .assigned("t0")
+        .splittable(true)
+        .done()
+        .capacity_limit("gbps", 1.0)
+        .max_distinct_groups_per_scope("tenant", "rack", 2)
+        .colocate_within_target_label("tenant", "pop", "cluster")
+        .constraint(ConstraintSpec::Quota {
+            where_unit: vec![],
+            where_target: vec![],
+            resource: "gbps".to_string(),
+            max_absolute: Some(50.0),
+            max_share: None,
+            soft: true,
+        })
+        .goal(GoalSpec {
+            priority: 0,
+            weight: 1.0,
+            kind: GoalKind::QuotaOverage,
+        })
+        .goal(GoalSpec::balance("gbps", BalanceFormula::Squares).priority(1))
+        .build();
+
+    let model = CompiledModel::compile(problem).unwrap();
+    let mut state = AssignmentState::new(&model);
+    let orig_used = state.target_used.clone();
+    let orig_quota = state.quota_used.clone();
+    let orig_scores = state.separable_scores.clone();
+
+    state.place_split(&model, 0, vec![(0, 0.5), (1, 0.5)]);
+    assert!(state.separable_scores[0] > 29.9); // 80 - 50 = 30 overage across shared soft quota
+    assert_eq!(state.total_moves, 1);
+
+    let removed = state.unplace_split(&model, 0).unwrap();
+    assert_eq!(removed, vec![(0, 0.5), (1, 0.5)]);
+    assert!(state.unit_splits.is_empty());
+    assert_eq!(state.total_moves, 0);
+    assert_eq!(state.outgoing_moves, vec![0, 0]);
+    assert_eq!(state.incoming_moves, vec![0, 0]);
+    assert!(state.moved_resource.iter().all(|&v| v.abs() < 1e-12));
+    assert_eq!(state.target_unit_count, vec![0, 0]);
+    assert_eq!(state.distinct_groups_in_scope[0], vec![0]);
+    assert_eq!(state.colocate_violation_units, 0);
+    for (a, b) in state.target_used.iter().zip(orig_used.iter()) {
+        assert!((a - b).abs() < 1e-12);
+    }
+    for (a, b) in state.quota_used.iter().zip(orig_quota.iter()) {
+        assert!((a - b).abs() < 1e-12);
+    }
+    for (a, b) in state.separable_scores.iter().zip(orig_scores.iter()) {
+        assert!((a - b).abs() < 1e-12, "score drift: {a} vs {b}");
+    }
+}
+
+#[test]
+fn split_path_enforces_incoming_moves_and_scoped_capacity() {
+    use balancer::{ConstraintSpec, GoalSpec, LocalSearchEngine, SolveMode};
+
+    // 1. Critical adversarial counterexample #1: MaxChurn.max_moves_per_target (`incoming_moves`).
+    //    `u_mover` moves `t2 -> t1` (consuming t1's incoming move budget of 1).
+    //    `u_split` (on `t0`) must NOT split onto `t1` (which would make incoming_moves[t1] = 2 > 1).
+    let churn_prob = Problem::builder()
+        .mode(SolveMode::Rebalance)
+        .target("t0")
+        .capacity([("gbps", 100.0)])
+        .done()
+        .target("t1")
+        .capacity([("gbps", 100.0)])
+        .done()
+        .target("t2")
+        .capacity([("gbps", 100.0)])
+        .done()
+        .unit("u_mover")
+        .demand([("gbps", 10.0)])
+        .assigned("t2")
+        .prefer_target("t1", 100.0)
+        .done()
+        .unit("u_split")
+        .demand([("gbps", 60.0)])
+        .assigned("t0")
+        .splittable(true)
+        .done()
+        .capacity_limit("gbps", 1.0)
+        .constraint(ConstraintSpec::MaxChurn {
+            max_total_moves: None,
+            max_moves_per_target: Some(1),
+            max_moved_resource: None,
+        })
+        .goal(GoalSpec::affinity().priority(0))
+        .goal(GoalSpec::balance("gbps", BalanceFormula::Squares).priority(1))
+        .build();
+
+    let sol = LocalSearchEngine
+        .solve(&churn_prob, Budget::millis(1000))
+        .unwrap();
+    assert_eq!(sol.status, SolveStatus::Feasible);
+    assert!(sol.violations.is_empty(), "violations: {:?}", sol.violations);
+
+    // 2. Critical adversarial counterexample #2: Scoped Capacity (`scope_key: Some("rack")`).
+    //    `t0` and `t1` share rack `r1` (each 100G), with a rack-level cap of 100G total.
+    //    `u_other` (60G) is pinned on `t0` -> only 40G remaining in rack `r1`.
+    //    `u_split` (60G, splittable) starts on `t2` (rack `r2`) and prefers `t0`/`t1`,
+    //    but MUST NOT split 60G into `r1` (which would push `r1` to 120G > 100G).
+    let scoped_prob = Problem::builder()
+        .mode(SolveMode::Rebalance)
+        .target("t0")
+        .capacity([("gbps", 100.0)])
+        .scope("rack", "r1")
+        .done()
+        .target("t1")
+        .capacity([("gbps", 100.0)])
+        .scope("rack", "r1")
+        .done()
+        .target("t2")
+        .capacity([("gbps", 100.0)])
+        .scope("rack", "r2")
+        .done()
+        .unit("u_other")
+        .demand([("gbps", 60.0)])
+        .assigned("t0")
+        .pinned(true)
+        .done()
+        .unit("u_split")
+        .demand([("gbps", 60.0)])
+        .assigned("t2")
+        .splittable(true)
+        .prefer_target("t0", 100.0)
+        .prefer_target("t1", 90.0)
+        .done()
+        .capacity_limit("gbps", 1.0)
+        .constraint(ConstraintSpec::Capacity {
+            resource: "gbps".to_string(),
+            max_utilization: None,
+            max_absolute: Some(100.0),
+            scope: Some("rack".to_string()),
+            transient: false,
+        })
+        .goal(GoalSpec::affinity().priority(0))
+        .build();
+
+    for engine in [
+        Box::new(GreedyEngine) as Box<dyn Solver>,
+        Box::new(LocalSearchEngine),
+    ] {
+        let sol = engine.solve(&scoped_prob, Budget::millis(1000)).unwrap();
+        assert_eq!(sol.status, SolveStatus::Feasible);
+        assert!(sol.violations.is_empty(), "violations: {:?}", sol.violations);
+    }
+}
+
+
+
 
 
 

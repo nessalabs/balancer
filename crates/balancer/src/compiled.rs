@@ -2604,6 +2604,72 @@ impl AssignmentState {
         self.unit_splits.insert(u, parts);
     }
 
+    /// Exact algebraic inverse of [`Self::place_split`]: removes a currently-split unit `u`,
+    /// restoring resource usage, transient incoming usage, quotas, churn counters, incremental
+    /// constraint tables (`Depend`, `MaxDistinctGroups`, `Colocate`), and separable scores in
+    /// reverse part order. Returns `Some(parts)` if `u` was split.
+    pub fn unplace_split(
+        &mut self,
+        model: &CompiledModel,
+        u: usize,
+    ) -> Option<Vec<(usize, f64)>> {
+        let parts = self.unit_splits.remove(&u)?;
+        let nr = model.num_resources();
+        let init_t_opt = model.initial_assignment[u];
+
+        if let Some(init_t) = init_t_opt {
+            let moved_frac: f64 = parts
+                .iter()
+                .filter(|&&(t, _)| t != init_t)
+                .map(|&(_, frac)| frac)
+                .sum();
+            if moved_frac > EPSILON {
+                self.total_moves -= 1;
+                self.outgoing_moves[init_t] -= 1;
+                for &(t, frac) in &parts {
+                    if t != init_t && frac > EPSILON {
+                        self.incoming_moves[t] -= 1;
+                    }
+                }
+                for (r, slot) in self.moved_resource.iter_mut().enumerate().take(nr) {
+                    *slot -= model.demand_on(u, init_t, r) * moved_frac;
+                }
+            }
+        }
+
+        // Undo parts in reverse order so nonlinear separable deltas (e.g. shared soft QuotaOverage)
+        // are evaluated at the exact same intermediate state as `place_split`.
+        for &(t, frac) in parts.iter().rev() {
+            self.target_unit_count[t] -= 1;
+            let moved_in = init_t_opt != Some(t);
+            for r in 0..nr {
+                let d = model.demand_on(u, t, r) * frac;
+                self.target_used[t * nr + r] -= d;
+                if moved_in {
+                    self.target_transient_incoming[t * nr + r] -= d;
+                }
+            }
+            if model.num_quotas > 0 {
+                model.for_each_matching_quota(u, t, |quota_idx, resource_idx, _, _| {
+                    let dec = match resource_idx {
+                        Some(ri) => model.demand_on(u, t, ri) * frac,
+                        None => frac,
+                    };
+                    self.quota_used[quota_idx] -= dec;
+                });
+            }
+            if !model.depend_table_sizes.is_empty()
+                || !model.distinct_group_table_sizes.is_empty()
+                || !model.colocate_table_sizes.is_empty()
+            {
+                self.update_depend_and_distinct(model, u, t, false);
+            }
+            self.add_separable_part_deltas(model, u, t, frac, -1.0);
+        }
+
+        Some(parts)
+    }
+
     /// Computes the maximum feasible fraction in `[0.0, 1.0]` of splittable unit `u` that target
     /// `t` can absorb under all hard `Capacity` and hard (non-soft) `Quota` constraints.
     pub fn max_feasible_fraction(&self, model: &CompiledModel, u: usize, t: usize) -> f64 {
@@ -2612,26 +2678,49 @@ impl AssignmentState {
         for &ci in &model.non_quota_constraints {
             if let CompiledConstraint::Capacity {
                 resource_idx,
+                max_utilization,
+                max_absolute,
                 scope_key,
                 transient,
                 target_limits,
                 ..
             } = &model.constraints[ci]
-                && scope_key.is_none()
             {
                 let dem = model.demand_on(u, t, *resource_idx);
                 if dem <= 0.0 {
                     continue;
                 }
-                let slot = t * nr + *resource_idx;
-                let rem = (target_limits[t] - self.target_used[slot]).max(0.0);
-                max_f = max_f.min(rem / dem);
-                if *transient && model.initial_assignment[u] != Some(t) {
-                    let tr_rem = (target_limits[t]
-                        - model.target_transient_base[slot]
-                        - self.target_transient_incoming[slot])
-                        .max(0.0);
-                    max_f = max_f.min(tr_rem / dem);
+                if let Some(s_key) = scope_key {
+                    if let Some(s_val) = model.target_scopes[t].get(s_key) {
+                        let mut scope_used = 0.0;
+                        let mut scope_cap = 0.0;
+                        for other_t in 0..model.num_targets() {
+                            if model.target_scopes[other_t].get(s_key) == Some(s_val) {
+                                scope_used += self.target_used[other_t * nr + *resource_idx];
+                                scope_cap += model.target_capacity[other_t * nr + *resource_idx];
+                            }
+                        }
+                        let mut lim = f64::INFINITY;
+                        if let Some(max_u) = max_utilization {
+                            lim = lim.min(scope_cap * max_u);
+                        }
+                        if let Some(max_a) = max_absolute {
+                            lim = lim.min(*max_a);
+                        }
+                        let rem = (lim - scope_used).max(0.0);
+                        max_f = max_f.min(rem / dem);
+                    }
+                } else {
+                    let slot = t * nr + *resource_idx;
+                    let rem = (target_limits[t] - self.target_used[slot]).max(0.0);
+                    max_f = max_f.min(rem / dem);
+                    if *transient && model.initial_assignment[u] != Some(t) {
+                        let tr_rem = (target_limits[t]
+                            - model.target_transient_base[slot]
+                            - self.target_transient_incoming[slot])
+                            .max(0.0);
+                        max_f = max_f.min(tr_rem / dem);
+                    }
                 }
             }
         }
@@ -3054,6 +3143,20 @@ impl AssignmentState {
             };
             let mut cands: Vec<(usize, f64, Vec<f64>)> = Vec::new();
             for &t in targets {
+                if let Some(init_t) = init_target
+                    && t != init_t
+                    && model.churn_constraints.iter().any(|&ci| {
+                        matches!(
+                            &model.constraints[ci],
+                            CompiledConstraint::MaxChurn {
+                                max_moves_per_target: Some(mpt),
+                                ..
+                            } if self.incoming_moves[t] + 1 > *mpt
+                        )
+                    })
+                {
+                    continue;
+                }
                 let mf = self.max_feasible_fraction(model, u, t);
                 if mf + EPSILON < min_cand_cap {
                     continue;
@@ -3310,6 +3413,63 @@ impl AssignmentState {
                         if self.quota_used[quota_idx] + add > limit + EPSILON {
                             ok = false;
                             break;
+                        }
+                    }
+                }
+                if ok {
+                    let nr = model.num_resources();
+                    'scoped_cap: for &ci in &model.non_quota_constraints {
+                        if let CompiledConstraint::Capacity {
+                            resource_idx,
+                            max_utilization,
+                            max_absolute,
+                            scope_key: Some(s_key),
+                            ..
+                        } = &model.constraints[ci]
+                        {
+                            let mut scope_adds: Vec<(&str, f64)> = Vec::new();
+                            for &(t, f) in &parts {
+                                if let Some(s_val) = model.target_scopes[t].get(s_key) {
+                                    let add = model.demand_on(u, t, *resource_idx) * f;
+                                    if add <= 0.0 {
+                                        continue;
+                                    }
+                                    if let Some(entry) =
+                                        scope_adds.iter_mut().find(|e| e.0 == s_val.as_str())
+                                    {
+                                        entry.1 += add;
+                                    } else {
+                                        scope_adds.push((s_val.as_str(), add));
+                                    }
+                                }
+                            }
+                            for (s_val, add) in scope_adds {
+                                let mut scope_used = add;
+                                let mut scope_cap = 0.0;
+                                for other_t in 0..model.num_targets() {
+                                    if model.target_scopes[other_t]
+                                        .get(s_key)
+                                        .is_some_and(|v| v == s_val)
+                                    {
+                                        scope_used +=
+                                            self.target_used[other_t * nr + *resource_idx];
+                                        scope_cap +=
+                                            model.target_capacity[other_t * nr + *resource_idx];
+                                    }
+                                }
+                                if let Some(max_u) = max_utilization
+                                    && scope_used > scope_cap * max_u + EPSILON
+                                {
+                                    ok = false;
+                                    break 'scoped_cap;
+                                }
+                                if let Some(max_a) = max_absolute
+                                    && scope_used > *max_a + EPSILON
+                                {
+                                    ok = false;
+                                    break 'scoped_cap;
+                                }
+                            }
                         }
                     }
                 }

@@ -403,26 +403,20 @@ impl LocalSearchEngine {
                 };
                 state.unplace(model, u);
                 let mut committed = false;
-                if let Some((parts, split_delta)) = state.find_best_split(model, u) {
+                if let Some((parts, _)) = state.find_best_split(model, u) {
                     evaluations += 1;
-                    if !model.has_non_separable_goals {
-                        for k in 0..num_tiers {
-                            cand_score[k] = state.separable_scores[k] + split_delta[k];
-                        }
+                    state.place_split(model, u, parts);
+                    let dep_ok = model.depend_table_sizes.is_empty() || state.depend_all_ok(model);
+                    if dep_ok {
+                        state.evaluate_dense(model, &mut cand_score);
                         if cmp_dense_lex(&cand_score, &cur_score) == Ordering::Less {
-                            state.place_split(model, u, parts);
                             cur_score.copy_from_slice(&cand_score);
                             committed = true;
+                        } else {
+                            state.unplace_split(model, u);
                         }
                     } else {
-                        let mut probe = state.clone();
-                        probe.place_split(model, u, parts.clone());
-                        probe.evaluate_dense(model, &mut cand_score);
-                        if cmp_dense_lex(&cand_score, &cur_score) == Ordering::Less {
-                            state = probe;
-                            cur_score.copy_from_slice(&cand_score);
-                            committed = true;
-                        }
+                        state.unplace_split(model, u);
                     }
                 }
                 if !committed {
@@ -486,6 +480,56 @@ impl LocalSearchEngine {
                     cur_score.copy_from_slice(&best_score);
                 } else {
                     break;
+                }
+            }
+            // After Phase B 1-moves, try un-splitting any currently-split unit (coalescing back
+            // to `initial_assignment` also reclaims 1 move of churn budget).
+            if model.has_splittable_units && !state.unit_splits.is_empty() {
+                for &u in &movable {
+                    if time_exceeded(evaluations) {
+                        break;
+                    }
+                    if !state.unit_splits.contains_key(&u) {
+                        continue;
+                    }
+                    let Some(old_parts) = state.unplace_split(model, u) else {
+                        continue;
+                    };
+                    let mut best_atomic: Option<usize> = None;
+                    best_score.copy_from_slice(&cur_score);
+                    for &t in model.eligible_targets_for(u) {
+                        evaluations += 1;
+                        if !state.fast_can_place(model, u, t) {
+                            continue;
+                        }
+                        if !model.depend_table_sizes.is_empty() || model.has_non_separable_goals {
+                            state.place(model, u, t);
+                            let dep_ok =
+                                model.depend_table_sizes.is_empty() || state.depend_all_ok(model);
+                            if dep_ok {
+                                state.evaluate_dense(model, &mut cand_score);
+                            }
+                            state.unplace(model, u);
+                            if !dep_ok {
+                                continue;
+                            }
+                        } else {
+                            state.delta_place_separable(model, u, t, &mut delta_buf);
+                            for idx in 0..num_tiers {
+                                cand_score[idx] = state.separable_scores[idx] + delta_buf[idx];
+                            }
+                        }
+                        if cmp_dense_lex(&cand_score, &best_score) == Ordering::Less {
+                            best_score.copy_from_slice(&cand_score);
+                            best_atomic = Some(t);
+                        }
+                    }
+                    if let Some(t) = best_atomic {
+                        state.place(model, u, t);
+                        cur_score.copy_from_slice(&best_score);
+                    } else {
+                        state.place_split(model, u, old_parts);
+                    }
                 }
             }
         } else if !movable.is_empty() && cur_viol <= EPSILON {
@@ -616,6 +660,189 @@ impl LocalSearchEngine {
                         } else {
                             state.place(model, u1, t1);
                             state.place(model, u2, t2);
+                        }
+                    }
+                }
+
+                // Split-unit optimization sweep (un-split to atomic, re-split to better targets/weights,
+                // then atomic-to-split if anything in the pass changed). Zero overhead when no units are splittable.
+                if model.has_splittable_units {
+                    // 1. Un-split / re-split for currently-split movable units.
+                    for &u in &movable {
+                        if time_exceeded(evaluations) {
+                            break;
+                        }
+                        if !model.splittable[u] || !state.unit_splits.contains_key(&u) {
+                            continue;
+                        }
+                        let Some(old_parts) = state.unplace_split(model, u) else {
+                            continue;
+                        };
+                        let mut best_atomic: Option<usize> = None;
+                        best_score.copy_from_slice(&cur_score);
+
+                        // Try un-splitting (coalescing onto a single atomic target).
+                        // When sampling, deterministically probe `initial_assignment[u]` and
+                        // `old_parts` targets first so home/split targets are never missed.
+                        let elig = model.eligible_targets_for(u);
+                        let eval_atomic_cand = |t: usize,
+                                                    state: &mut AssignmentState,
+                                                    best_score: &mut [f64],
+                                                    best_atomic: &mut Option<usize>,
+                                                    cand_score: &mut [f64],
+                                                    delta_buf: &mut [f64],
+                                                    evaluations: &mut u64| {
+                            *evaluations += 1;
+                            if !state.fast_can_place(model, u, t) {
+                                return;
+                            }
+                            if !model.depend_table_sizes.is_empty() || model.has_non_separable_goals
+                            {
+                                state.place(model, u, t);
+                                let dep_ok = model.depend_table_sizes.is_empty()
+                                    || state.depend_all_ok(model);
+                                if dep_ok {
+                                    state.evaluate_dense(model, cand_score);
+                                }
+                                state.unplace(model, u);
+                                if !dep_ok {
+                                    return;
+                                }
+                            } else {
+                                state.delta_place_separable(model, u, t, delta_buf);
+                                for idx in 0..num_tiers {
+                                    cand_score[idx] = state.separable_scores[idx] + delta_buf[idx];
+                                }
+                            }
+                            if cmp_dense_lex(cand_score, best_score) == Ordering::Less {
+                                best_score.copy_from_slice(cand_score);
+                                *best_atomic = Some(t);
+                            }
+                        };
+
+                        if elig.len() <= target_sample {
+                            for &t in elig {
+                                eval_atomic_cand(
+                                    t,
+                                    &mut state,
+                                    &mut best_score,
+                                    &mut best_atomic,
+                                    &mut cand_score,
+                                    &mut delta_buf,
+                                    &mut evaluations,
+                                );
+                            }
+                        } else {
+                            if let Some(init_t) = model.initial_assignment[u]
+                                && model.is_statically_eligible(u, init_t)
+                            {
+                                eval_atomic_cand(
+                                    init_t,
+                                    &mut state,
+                                    &mut best_score,
+                                    &mut best_atomic,
+                                    &mut cand_score,
+                                    &mut delta_buf,
+                                    &mut evaluations,
+                                );
+                            }
+                            for &(pt, _) in &old_parts {
+                                if model.initial_assignment[u] != Some(pt)
+                                    && model.is_statically_eligible(u, pt)
+                                {
+                                    eval_atomic_cand(
+                                        pt,
+                                        &mut state,
+                                        &mut best_score,
+                                        &mut best_atomic,
+                                        &mut cand_score,
+                                        &mut delta_buf,
+                                        &mut evaluations,
+                                    );
+                                }
+                            }
+                            for _ in 0..target_sample {
+                                let t = elig[rng.range(elig.len())];
+                                eval_atomic_cand(
+                                    t,
+                                    &mut state,
+                                    &mut best_score,
+                                    &mut best_atomic,
+                                    &mut cand_score,
+                                    &mut delta_buf,
+                                    &mut evaluations,
+                                );
+                            }
+                        }
+
+                        // Try re-splitting (migrating parts / rebalancing fractions).
+                        let mut committed_split = false;
+                        if let Some((new_parts, _)) = state.find_best_split(model, u) {
+                            evaluations += 1;
+                            state.place_split(model, u, new_parts);
+                            let dep_ok =
+                                model.depend_table_sizes.is_empty() || state.depend_all_ok(model);
+                            if dep_ok {
+                                state.evaluate_dense(model, &mut cand_score);
+                                if cmp_dense_lex(&cand_score, &best_score) == Ordering::Less {
+                                    cur_score.copy_from_slice(&cand_score);
+                                    improved_pass = true;
+                                    committed_split = true;
+                                } else {
+                                    state.unplace_split(model, u);
+                                }
+                            } else {
+                                state.unplace_split(model, u);
+                            }
+                        }
+
+                        if !committed_split {
+                            if let Some(t) = best_atomic {
+                                state.place(model, u, t);
+                                cur_score.copy_from_slice(&best_score);
+                                improved_pass = true;
+                            } else {
+                                state.place_split(model, u, old_parts);
+                            }
+                        }
+                    }
+
+                    // 2. If any 1-move, 2-swap, un-split, or re-split changed the fleet in this
+                    //    pass, re-check currently-atomic splittable units for atomic -> split.
+                    if improved_pass {
+                        for &u in &movable {
+                            if time_exceeded(evaluations) {
+                                break;
+                            }
+                            if !model.splittable[u] {
+                                continue;
+                            }
+                            let Some(from_t) = state.unit_to_target[u] else {
+                                continue;
+                            };
+                            state.unplace(model, u);
+                            let mut committed = false;
+                            if let Some((parts, _)) = state.find_best_split(model, u) {
+                                evaluations += 1;
+                                state.place_split(model, u, parts);
+                                let dep_ok = model.depend_table_sizes.is_empty()
+                                    || state.depend_all_ok(model);
+                                if dep_ok {
+                                    state.evaluate_dense(model, &mut cand_score);
+                                    if cmp_dense_lex(&cand_score, &cur_score) == Ordering::Less {
+                                        cur_score.copy_from_slice(&cand_score);
+                                        improved_pass = true;
+                                        committed = true;
+                                    } else {
+                                        state.unplace_split(model, u);
+                                    }
+                                } else {
+                                    state.unplace_split(model, u);
+                                }
+                            }
+                            if !committed {
+                                state.place(model, u, from_t);
+                            }
                         }
                     }
                 }
