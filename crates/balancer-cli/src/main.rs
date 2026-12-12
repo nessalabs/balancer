@@ -494,7 +494,7 @@ fn main() -> ExitCode {
                         format!("{:?}", sol.status),
                         format_obj(&sol.objective),
                     );
-                    if name == "greedy" {
+                    if sol.assignments.len() > last_assignments.len() {
                         last_assignments = sol.assignments;
                     }
                 }
@@ -505,7 +505,6 @@ fn main() -> ExitCode {
                 let mut arrival_spec = UnitSpec::default();
                 arrival_spec.demand.insert("cpu".to_string(), 1.0);
                 arrival_spec.demand.insert("ram_gb".to_string(), 2.0);
-                let evals_before = session.total_evaluations();
                 let t_live = Instant::now();
                 let mut placed_live = 0usize;
                 for i in 0..100 {
@@ -517,7 +516,6 @@ fn main() -> ExitCode {
                     }
                 }
                 let live_us = t_live.elapsed().as_micros();
-                let live_evals = session.total_evaluations() - evals_before;
                 println!(
                     "{:<22} {:<14} {:>10} {:>10} {:>10.3} {:>8} {:>10} {:>8}  -",
                     label,
@@ -526,7 +524,7 @@ fn main() -> ExitCode {
                     "-",
                     live_us as f64 / 1000.0,
                     placed_live,
-                    live_evals,
+                    "-",
                     "Live",
                 );
             }
@@ -973,10 +971,20 @@ fn main() -> ExitCode {
             }
             let wall_ms = t_wall.elapsed().as_secs_f64() * 1000.0;
             latencies_ns.sort_unstable();
-            let p50_us = latencies_ns[latencies_ns.len() / 2] as f64 / 1000.0;
-            let p99_us = latencies_ns[(latencies_ns.len() * 99) / 100] as f64 / 1000.0;
-            let max_us = *latencies_ns.last().unwrap_or(&0) as f64 / 1000.0;
-            let throughput = (events as f64) / (wall_ms / 1000.0);
+            let (p50_us, p99_us, max_us) = if latencies_ns.is_empty() {
+                (0.0, 0.0, 0.0)
+            } else {
+                (
+                    latencies_ns[latencies_ns.len() / 2] as f64 / 1000.0,
+                    latencies_ns[(latencies_ns.len() * 99) / 100] as f64 / 1000.0,
+                    *latencies_ns.last().unwrap_or(&0) as f64 / 1000.0,
+                )
+            };
+            let throughput = if wall_ms > 0.0 {
+                (events as f64) / (wall_ms / 1000.0)
+            } else {
+                0.0
+            };
 
             println!(
                 "STREAM TRACE ({events} arrivals across {targets} devices, window={window}):\n  placed={placed_total} | rejected={rejected_total} | wall={wall_ms:.1} ms | throughput={throughput:.0} placements/s\n  latency: p50={p50_us:.2} us | p99={p99_us:.2} us | max={max_us:.2} us"

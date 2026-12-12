@@ -56,9 +56,85 @@ struct Individual {
     biased_fitness: f64,
 }
 
+/// Symmetric undirected broken-pairs distance in `[0, 1]` from `(pred, succ)` arrays
+/// (`0` = depot). Compares the 2-element incident neighbor multiset `{pred[u], succ[u]}`
+/// for every customer `u in 1..n`, so distance is symmetric, `0.0` iff identical up to route
+/// reversal, and strictly positive for distinct partitions such as `[[1, 2]]` vs `[[1], [2]]`.
+#[inline]
+pub(crate) fn broken_pairs_undirected(
+    pred_a: &[usize],
+    succ_a: &[usize],
+    pred_b: &[usize],
+    succ_b: &[usize],
+) -> f64 {
+    let n = pred_a.len();
+    let m = n.saturating_sub(1);
+    if m == 0 {
+        return 0.0;
+    }
+    let mut diff = 0usize;
+    for u in 1..n {
+        let (a1, a2) = if pred_a[u] <= succ_a[u] {
+            (pred_a[u], succ_a[u])
+        } else {
+            (succ_a[u], pred_a[u])
+        };
+        let (b1, b2) = if pred_b[u] <= succ_b[u] {
+            (pred_b[u], succ_b[u])
+        } else {
+            (succ_b[u], pred_b[u])
+        };
+        if a1 == b1 && a2 == b2 {
+            // Both incident edges match.
+        } else if a1 == b1 || a1 == b2 || a2 == b1 || a2 == b2 {
+            diff += 1;
+        } else {
+            diff += 2;
+        }
+    }
+    (diff as f64) / (2.0 * m as f64)
+}
+
+#[cfg(test)]
+pub(crate) fn cvrp_broken_pairs_routes(
+    num_nodes: usize,
+    routes_a: &[Vec<usize>],
+    routes_b: &[Vec<usize>],
+) -> f64 {
+    let build = |routes: &[Vec<usize>]| -> (Vec<usize>, Vec<usize>) {
+        let mut pred = vec![0usize; num_nodes];
+        let mut succ = vec![0usize; num_nodes];
+        for r in routes {
+            for (idx, &u) in r.iter().enumerate() {
+                pred[u] = if idx == 0 { 0 } else { r[idx - 1] };
+                succ[u] = if idx + 1 < r.len() { r[idx + 1] } else { 0 };
+            }
+        }
+        (pred, succ)
+    };
+    let (pa, sa) = build(routes_a);
+    let (pb, sb) = build(routes_b);
+    broken_pairs_undirected(&pa, &sa, &pb, &sb)
+}
+
 impl Individual {
     fn from_routes(inst: &CvrpInstance, mut routes: Vec<Vec<usize>>, pen_cap: f64) -> Self {
         routes.retain(|r| !r.is_empty());
+        let n = inst.num_nodes;
+        if n <= 1 {
+            return Self {
+                tour: Vec::new(),
+                routes: Vec::new(),
+                pred: vec![0; n],
+                succ: vec![0; n],
+                distance: 0,
+                excess: 0,
+                penalized_cost: 0.0,
+                is_feasible: true,
+                biased_fitness: f64::INFINITY,
+            };
+        }
+
         // Sort routes by polar angle of their barycenter around the depot so OX crossover
         // preserves spatially contiguous route clusters (Vidal et al. 2012).
         let (dx0, dy0) = inst.coords[0];
@@ -77,27 +153,27 @@ impl Individual {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
 
-        let n = inst.num_nodes;
-        let mut tour = Vec::with_capacity(n - 1);
+        let cap = inst.capacity as i64;
+        let mut tour = Vec::with_capacity(n.saturating_sub(1));
         let mut pred = vec![0usize; n];
         let mut succ = vec![0usize; n];
         let mut distance: i64 = 0;
         let mut excess: i64 = 0;
 
         for r in &routes {
-            let mut load: i32 = 0;
+            let mut load: i64 = 0;
             let mut prev = 0usize;
             for (idx, &u) in r.iter().enumerate() {
                 tour.push(u);
                 pred[u] = prev;
                 succ[u] = if idx + 1 < r.len() { r[idx + 1] } else { 0 };
-                distance += inst.d(prev, u) as i64;
-                load += inst.demands[u];
+                distance += inst.d_i64(prev, u);
+                load += inst.demands[u] as i64;
                 prev = u;
             }
-            distance += inst.d(prev, 0) as i64;
-            if load > inst.capacity {
-                excess += (load - inst.capacity) as i64;
+            distance += inst.d_i64(prev, 0);
+            if load > cap {
+                excess += load - cap;
             }
         }
 
@@ -111,39 +187,15 @@ impl Individual {
             excess,
             penalized_cost,
             is_feasible: excess == 0,
-            biased_fitness: 0.0,
+            biased_fitness: f64::INFINITY,
         }
     }
 
-    /// Symmetric broken-pairs distance in `[0, 1]` (Vidal et al. 2012): fraction of undirected
-    /// incident edges (customer-customer and depot-customer) not shared between `self` and `other`.
+    /// Symmetric broken-pairs distance in `[0, 1]` (Vidal et al. 2012): fraction of customer
+    /// incident edges not shared between two undirected route sets.
     #[inline]
     fn broken_pairs(&self, other: &Self) -> f64 {
-        let m = self.tour.len();
-        if m == 0 {
-            return 0.0;
-        }
-        let mut diff = 0usize;
-        for u in 1..self.pred.len() {
-            let (a0, a1) = if self.pred[u] <= self.succ[u] {
-                (self.pred[u], self.succ[u])
-            } else {
-                (self.succ[u], self.pred[u])
-            };
-            let (b0, b1) = if other.pred[u] <= other.succ[u] {
-                (other.pred[u], other.succ[u])
-            } else {
-                (other.succ[u], other.pred[u])
-            };
-            if a0 == b0 && a1 == b1 {
-                // Both incident edges match.
-            } else if a0 == b0 || a0 == b1 || a1 == b0 || a1 == b1 {
-                diff += 1;
-            } else {
-                diff += 2;
-            }
-        }
-        (diff as f64) / (2.0 * m as f64)
+        broken_pairs_undirected(&self.pred, &self.succ, &other.pred, &other.succ)
     }
 }
 
@@ -157,6 +209,9 @@ fn next_u64(state: &mut u64) -> u64 {
 
 #[inline]
 fn rand_usize(state: &mut u64, bound: usize) -> usize {
+    if bound <= 1 {
+        return 0;
+    }
     ((next_u64(state) >> 33) as usize) % bound
 }
 
@@ -164,6 +219,9 @@ fn rand_usize(state: &mut u64, bound: usize) -> usize {
 fn crossover_ox(p1: &[usize], p2: &[usize], rng: &mut u64, out: &mut Vec<usize>, seen: &mut [bool]) {
     let m = p1.len();
     out.clear();
+    if m == 0 {
+        return;
+    }
     out.resize(m, 0);
     seen.fill(false);
 
@@ -204,7 +262,7 @@ struct SisrsWorkspace {
     ruined_routes: Vec<bool>,
     removed: Vec<usize>,
     cands: Vec<usize>,
-    loads: Vec<i32>,
+    loads: Vec<i64>,
     touched_routes: Vec<bool>,
 }
 
@@ -236,10 +294,10 @@ impl SisrsWorkspace {
         out_routes.extend(base_routes.iter().cloned());
         let nr = out_routes.len();
         self.touched_routes.clear();
-        if nr == 0 {
+        let n = inst.num_nodes;
+        if nr == 0 || n <= 1 {
             return;
         }
-        let n = inst.num_nodes;
         self.route_of.fill(usize::MAX);
         for (r_idx, r) in out_routes.iter().enumerate() {
             for (p, &u) in r.iter().enumerate() {
@@ -311,7 +369,7 @@ impl SisrsWorkspace {
             }
             1 => {
                 self.removed
-                    .sort_by_key(|&u| std::cmp::Reverse(inst.d(0, u)));
+                    .sort_by_key(|&u| std::cmp::Reverse(inst.d_i64(0, u)));
             }
             _ => {
                 self.removed
@@ -321,19 +379,21 @@ impl SisrsWorkspace {
 
         self.loads.clear();
         for r in out_routes.iter() {
-            self.loads.push(r.iter().map(|&u| inst.demands[u]).sum());
+            self.loads
+                .push(r.iter().map(|&u| inst.demands[u] as i64).sum());
         }
-        let cap = inst.capacity;
+        let cap = inst.capacity as i64;
+        let max_load = cap.saturating_mul(2);
 
         for idx in 0..self.removed.len() {
             let u = self.removed[idx];
-            let du = inst.demands[u];
-            let mut best_cost = (inst.d(0, u) + inst.d(u, 0)) as f64;
+            let du = inst.demands[u] as i64;
+            let mut best_cost = (inst.d_i64(0, u) + inst.d_i64(u, 0)) as f64;
             let mut best_pos: Option<(usize, usize)> = None;
 
             for (r_idx, r) in out_routes.iter().enumerate() {
                 let new_load = self.loads[r_idx] + du;
-                if new_load > cap * 2 {
+                if new_load > max_load {
                     continue;
                 }
                 let pen_delta = if new_load > cap {
@@ -348,7 +408,8 @@ impl SisrsWorkspace {
                     }
                     let a = if k == 0 { 0 } else { r[k - 1] };
                     let b = if k == r.len() { 0 } else { r[k] };
-                    let delta = (inst.d(a, u) + inst.d(u, b) - inst.d(a, b)) as f64 + pen_delta;
+                    let delta =
+                        (inst.d_i64(a, u) + inst.d_i64(u, b) - inst.d_i64(a, b)) as f64 + pen_delta;
                     if delta < best_cost {
                         best_cost = delta;
                         best_pos = Some((r_idx, k));
@@ -380,6 +441,7 @@ struct SubPopulation {
     avg_div: Vec<f64>,
     dists_buf: Vec<f64>,
     order_buf: Vec<usize>,
+    div_order_buf: Vec<usize>,
     div_rank_buf: Vec<usize>,
     is_clone_buf: Vec<bool>,
 }
@@ -394,6 +456,7 @@ impl SubPopulation {
             avg_div: Vec::with_capacity(cap),
             dists_buf: Vec::with_capacity(cap),
             order_buf: Vec::with_capacity(cap),
+            div_order_buf: Vec::with_capacity(cap),
             div_rank_buf: Vec::with_capacity(cap),
             is_clone_buf: Vec::with_capacity(cap),
         }
@@ -407,6 +470,17 @@ impl SubPopulation {
     #[inline]
     fn is_empty(&self) -> bool {
         self.inds.is_empty()
+    }
+
+    /// Returns the `rank`-th best individual by `penalized_cost` (requires
+    /// `update_biased_fitness` to have been called after the last mutation).
+    #[inline]
+    fn elite_at(&self, rank: usize) -> &Individual {
+        if rank < self.order_buf.len() {
+            &self.inds[self.order_buf[rank]]
+        } else {
+            &self.inds[rank]
+        }
     }
 
     fn ensure_cap(&mut self, needed: usize) {
@@ -435,31 +509,20 @@ impl SubPopulation {
             self.dist_mat[j * cap + idx] = d;
         }
         self.dist_mat[idx * cap + idx] = 0.0;
-        let cost = ind.penalized_cost;
         self.inds.push(ind);
-        // Keep `order_buf` continuously sorted by ascending `penalized_cost` so newly pushed
-        // global bests and migrants are immediately visible to elite operators like SISRs.
-        let pos = self
-            .order_buf
-            .partition_point(|&i| self.inds[i].penalized_cost < cost);
-        self.order_buf.insert(pos, idx);
     }
 
-    #[inline]
-    fn elite(&self, rank: usize) -> &Individual {
-        &self.inds[self.order_buf[rank]]
-    }
-
-    /// Recomputes `biased_fitness` in O(k² log k) float ops using the cached proximity matrix.
+    /// Recomputes normalized `biased_fitness` in `(0, 1)` (mean `0.5`, comparable across
+    /// different subpopulation sizes) using the cached proximity matrix.
     fn update_biased_fitness(&mut self, nb_elite: usize, nb_close: usize) {
         let k = self.inds.len();
+        self.order_buf.clear();
         if k == 0 {
             return;
         }
         let cap = self.cap;
 
         // Cost rank order (ascending `penalized_cost`).
-        self.order_buf.clear();
         self.order_buf.extend(0..k);
         self.order_buf.sort_by(|&a, &b| {
             self.inds[a]
@@ -489,22 +552,26 @@ impl SubPopulation {
         }
 
         // Diversity rank order (descending `avg_div`).
-        let mut div_order: Vec<usize> = (0..k).collect();
-        div_order.sort_by(|&a, &b| {
+        self.div_order_buf.clear();
+        self.div_order_buf.extend(0..k);
+        self.div_order_buf.sort_by(|&a, &b| {
             self.avg_div[b]
                 .partial_cmp(&self.avg_div[a])
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
         self.div_rank_buf.clear();
         self.div_rank_buf.resize(k, 0);
-        for (rank, &idx) in div_order.iter().enumerate() {
+        for (rank, &idx) in self.div_order_buf.iter().enumerate() {
             self.div_rank_buf[idx] = rank;
         }
 
-        let div_weight = 1.0 - (nb_elite as f64) / (k.max(1) as f64);
+        let kf = k as f64;
+        let div_weight = (1.0 - (nb_elite as f64) / kf).max(0.0);
+        let denom = kf * (1.0 + div_weight);
         for (cost_rank, &idx) in self.order_buf.iter().enumerate() {
             self.inds[idx].biased_fitness =
-                (cost_rank as f64) + div_weight * (self.div_rank_buf[idx] as f64);
+                ((cost_rank as f64 + 0.5) + div_weight * (self.div_rank_buf[idx] as f64 + 0.5))
+                    / denom;
         }
     }
 
@@ -526,14 +593,6 @@ impl SubPopulation {
         }
         debug_assert_eq!(self.inds.len(), new_k);
         self.dist_mat = new_mat;
-        self.order_buf.clear();
-        self.order_buf.extend(0..new_k);
-        self.order_buf.sort_by(|&a, &b| {
-            self.inds[a]
-                .penalized_cost
-                .partial_cmp(&self.inds[b].penalized_cost)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
     }
 
     /// Selects the top `mu` survivors using cached broken-pairs distances (penalizing clones),
@@ -725,16 +784,50 @@ fn solve_island(
 ) -> CvrpSolution {
     let start = Instant::now();
     let n = inst.num_nodes;
+    if n <= 1 {
+        return CvrpSolution {
+            routes: Vec::new(),
+            cost: 0,
+            iterations: 0,
+            elapsed_ms: 0.0,
+        };
+    }
+    if inst.capacity <= 0
+        || inst.demands.len() < n
+        || inst.coords.len() < n
+        || inst.demands[1..n]
+            .iter()
+            .any(|&d| d < 0 || d > inst.capacity)
+    {
+        return CvrpSolution {
+            routes: Vec::new(),
+            cost: i64::MAX,
+            iterations: 0,
+            elapsed_ms: 0.0,
+        };
+    }
+
     let m = inst.num_customers();
     let mut rng = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
 
     let avg_edge: f64 = if m > 0 {
-        (1..n).map(|u| inst.d(0, u) as f64).sum::<f64>() / (m as f64)
+        (1..n).map(|u| inst.d_i64(0, u) as f64).sum::<f64>() / (m as f64)
     } else {
         1.0
     };
     let avg_dem = (inst.total_demand as f64 / (m.max(1) as f64)).max(1.0);
-    let mut pen_cap = (avg_edge / avg_dem).clamp(1.0, 200.0);
+    let max_d0: f64 = (1..n)
+        .map(|u| (inst.d_i64(0, u) + inst.d_i64(u, 0)) as f64)
+        .fold(0.0_f64, f64::max);
+    let min_pos_dem: f64 = inst.demands[1..n]
+        .iter()
+        .copied()
+        .filter(|&d| d > 0)
+        .min()
+        .unwrap_or(1) as f64;
+    let max_d0_per_dem = (max_d0 / min_pos_dem.max(1.0)).max(1.0);
+    let pen_cap_max = (20.0 * max_d0_per_dem).max(10_000.0);
+    let mut pen_cap = (avg_edge / avg_dem).clamp(1.0, (2.0 * max_d0_per_dem).max(200.0));
 
     let mut split_ws = SplitWorkspace::new(m);
     let mut sisrs_ws = SisrsWorkspace::new(n);
@@ -768,12 +861,36 @@ fn solve_island(
 
     if best_routes.is_empty() {
         let base_tour: Vec<usize> = (1..n).collect();
-        split_ws.split_into(inst, &base_tour, pen_cap * 100.0, false, &mut routes_buf);
-        ls.run(inst, &mut routes_buf, pen_cap * 100.0, cfg.use_swap_star, &mut rng);
+        split_ws.split_into(inst, &base_tour, pen_cap_max, false, &mut routes_buf);
+        // Record the strictly feasible Split baseline BEFORE penalized LS so LS can never
+        // discard feasibility on high-cost-scale instances.
+        let split_ind = Individual::from_routes(inst, routes_buf.clone(), pen_cap);
+        if split_ind.is_feasible {
+            best_cost = split_ind.distance;
+            best_routes = split_ind.routes.clone();
+            if let Some(sh) = shared_best
+                && let Ok(mut guard) = sh.lock()
+                && best_cost < guard.0
+            {
+                guard.0 = best_cost;
+                guard.1 = best_routes.clone();
+            }
+            feas_pop.push(split_ind);
+        }
+        ls.run(inst, &mut routes_buf, pen_cap_max, cfg.use_swap_star, &mut rng);
         let ind = Individual::from_routes(inst, std::mem::take(&mut routes_buf), pen_cap);
         if ind.is_feasible {
-            best_cost = ind.distance;
-            best_routes = ind.routes.clone();
+            if ind.distance < best_cost {
+                best_cost = ind.distance;
+                best_routes = ind.routes.clone();
+                if let Some(sh) = shared_best
+                    && let Ok(mut guard) = sh.lock()
+                    && best_cost < guard.0
+                {
+                    guard.0 = best_cost;
+                    guard.1 = best_routes.clone();
+                }
+            }
             feas_pop.push(ind);
         }
     }
@@ -801,7 +918,7 @@ fn solve_island(
         // 75% use Order Crossover (OX) + Bellman Split + full LS.
         if iterations.is_multiple_of(4) && !feas_pop.is_empty() {
             let elite_span = feas_pop.len().min(cfg.nb_elite.max(2));
-            let parent = feas_pop.elite(rand_usize(&mut rng, elite_span));
+            let parent = feas_pop.elite_at(rand_usize(&mut rng, elite_span));
             sisrs_ws.ruin_and_recreate(inst, &parent.routes, pen_cap, &mut rng, &mut routes_buf);
             ls.run_selective(
                 inst,
@@ -839,7 +956,7 @@ fn solve_island(
             feas_pop.push(ind);
             if feas_pop.len() >= cfg.mu + cfg.lambda {
                 feas_pop.select_survivors(cfg.mu, cfg.nb_elite, cfg.nb_close);
-            } else if iterations.is_multiple_of(5) {
+            } else {
                 feas_pop.update_biased_fitness(cfg.nb_elite, cfg.nb_close);
             }
         } else {
@@ -847,7 +964,7 @@ fn solve_island(
             infeas_pop.push(ind);
             if infeas_pop.len() >= cfg.mu + cfg.lambda {
                 infeas_pop.select_survivors(cfg.mu, cfg.nb_elite, cfg.nb_close);
-            } else if iterations.is_multiple_of(5) {
+            } else {
                 infeas_pop.update_biased_fitness(cfg.nb_elite, cfg.nb_close);
             }
 
@@ -870,6 +987,8 @@ fn solve_island(
                     feas_pop.push(rep);
                     if feas_pop.len() >= cfg.mu + cfg.lambda {
                         feas_pop.select_survivors(cfg.mu, cfg.nb_elite, cfg.nb_close);
+                    } else {
+                        feas_pop.update_biased_fitness(cfg.nb_elite, cfg.nb_close);
                     }
                 }
             }
@@ -887,12 +1006,17 @@ fn solve_island(
             iters_since_best = 0;
             let migrant = Individual::from_routes(inst, best_routes.clone(), pen_cap);
             feas_pop.push(migrant);
+            if feas_pop.len() >= cfg.mu + cfg.lambda {
+                feas_pop.select_survivors(cfg.mu, cfg.nb_elite, cfg.nb_close);
+            } else {
+                feas_pop.update_biased_fitness(cfg.nb_elite, cfg.nb_close);
+            }
         }
 
         if recent_total >= 100 {
             let frac = (recent_feas as f64) / (recent_total as f64);
             if frac < cfg.target_feasible - 0.05 {
-                pen_cap = (pen_cap * 1.2).min(10_000.0);
+                pen_cap = (pen_cap * 1.2).min(pen_cap_max);
             } else if frac > cfg.target_feasible + 0.05 {
                 pen_cap = (pen_cap * 0.85).max(0.1);
             }
@@ -936,10 +1060,40 @@ fn solve_island(
     }
 }
 
-/// Solves a CVRP instance using Hybrid Genetic Search + SISRs Ruin-and-Recreate
-/// (single-core when `cfg.threads <= 1`, or cooperative parallel islands when `cfg.threads > 1`).
+/// Solves a CVRP instance:
+/// - For `num_customers() < 300` with `i32`-safe distances, runs Hybrid Genetic Search + SISRs
+///   Ruin-and-Recreate (`cfg.mu`, `cfg.lambda`, `cfg.nb_elite`, `cfg.nb_close`,
+///   `cfg.target_feasible`, `cfg.use_swap_star`, `cfg.threads`).
+/// - For `num_customers() >= 300` or large coordinate spans requiring `i64` distances, dispatches
+///   to [`crate::ils::solve_cvrp_ils`] (Localized Adaptive ILS, which honors `time_limit`, `seed`,
+///   `threads`, and `use_swap_star`).
+///
+/// Returns `cost = 0` with empty routes if `num_nodes <= 1`, or `cost = i64::MAX` with empty
+/// routes if `capacity <= 0` or any customer demand is negative or exceeds `capacity`.
 pub fn solve_cvrp(inst: &CvrpInstance, cfg: &HgsConfig) -> CvrpSolution {
-    if inst.num_customers() >= 300 {
+    if inst.num_nodes <= 1 {
+        return CvrpSolution {
+            routes: Vec::new(),
+            cost: 0,
+            iterations: 0,
+            elapsed_ms: 0.0,
+        };
+    }
+    if inst.capacity <= 0
+        || inst.demands.len() < inst.num_nodes
+        || inst.coords.len() < inst.num_nodes
+        || inst.demands[1..inst.num_nodes]
+            .iter()
+            .any(|&d| d < 0 || d > inst.capacity)
+    {
+        return CvrpSolution {
+            routes: Vec::new(),
+            cost: i64::MAX,
+            iterations: 0,
+            elapsed_ms: 0.0,
+        };
+    }
+    if inst.num_customers() >= 300 || inst.has_large_distances() {
         return crate::ils::solve_cvrp_ils(inst, cfg);
     }
     let threads = cfg.threads.max(1);
@@ -977,74 +1131,5 @@ pub fn solve_cvrp(inst: &CvrpInstance, cfg: &HgsConfig) -> CvrpSolution {
         cost: guard.0,
         iterations: total_iters,
         elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn tiny_inst() -> CvrpInstance {
-        let vrp = "\
-NAME : tiny-bp
-DIMENSION : 4
-EDGE_WEIGHT_TYPE : EUC_2D
-CAPACITY : 10
-NODE_COORD_SECTION
-1 0 0
-2 10 0
-3 20 0
-4 0 10
-DEMAND_SECTION
-1 0
-2 3
-3 3
-4 3
-DEPOT_SECTION
-1
--1
-EOF
-";
-        CvrpInstance::from_vrp_str("tiny-bp", vrp, 10).unwrap()
-    }
-
-    #[test]
-    fn broken_pairs_is_symmetric_and_distinguishes_splits() {
-        let inst = tiny_inst();
-        let a = Individual::from_routes(&inst, vec![vec![1, 2, 3]], 10.0);
-        let b = Individual::from_routes(&inst, vec![vec![1], vec![2], vec![3]], 10.0);
-        let c = Individual::from_routes(&inst, vec![vec![3, 2, 1]], 10.0);
-        let d = Individual::from_routes(&inst, vec![vec![1, 2], vec![3]], 10.0);
-
-        // Exact symmetry across all pairs
-        for (x, y) in [(&a, &b), (&a, &d), (&b, &d), (&a, &c), (&c, &d)] {
-            let dxy = x.broken_pairs(y);
-            let dyx = y.broken_pairs(x);
-            assert!(
-                (dxy - dyx).abs() < 1e-12,
-                "broken_pairs asymmetric: {dxy} vs {dyx}"
-            );
-        }
-        // Reversed undirected route is identical (distance 0)
-        assert!((a.broken_pairs(&c)).abs() < 1e-12);
-        // Splitting a route must have strictly positive distance in both directions
-        assert!(a.broken_pairs(&b) > 0.0);
-        assert!(b.broken_pairs(&a) > 0.0);
-    }
-
-    #[test]
-    fn subpopulation_elite_updates_immediately_on_push() {
-        let inst = tiny_inst();
-        let mut pop = SubPopulation::new(16);
-        let worst = Individual::from_routes(&inst, vec![vec![1], vec![2], vec![3]], 10.0);
-        let mid = Individual::from_routes(&inst, vec![vec![1, 2], vec![3]], 10.0);
-        let best = Individual::from_routes(&inst, vec![vec![1, 2, 3]], 10.0);
-        assert!(best.distance < mid.distance && mid.distance < worst.distance);
-
-        pop.push(worst);
-        pop.push(mid);
-        // Push new global best without calling select_survivors: must immediately be elite(0)!
-        pop.push(best.clone());
-        assert_eq!(pop.elite(0).distance, best.distance);
     }
 }

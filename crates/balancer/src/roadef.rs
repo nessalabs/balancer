@@ -3,7 +3,7 @@ use crate::model::{
     SolveMode, TargetSpec, UnitExpr, UnitSpec,
 };
 use crate::verifier::Solution;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
 
@@ -102,6 +102,7 @@ impl RoadefInstance {
 
     /// Parses ROADEF 2012 model and initial assignment text buffers.
     pub fn parse(model_raw: &str, init_raw: &str) -> Result<Self, String> {
+        let max_tokens = model_raw.len().div_ceil(2);
         let mut it = model_raw
             .split_whitespace()
             .map(|tok| tok.parse::<i64>().map_err(|e| format!("invalid int '{tok}': {e}")));
@@ -124,19 +125,35 @@ impl RoadefInstance {
             }
             Ok(u)
         };
-        let next_i64 = |it: &mut dyn Iterator<Item = Result<i64, String>>,
-                        field: &str|
+        let next_nonneg_i64 = |it: &mut dyn Iterator<Item = Result<i64, String>>,
+                               field: &str|
          -> Result<i64, String> {
-            it.next()
-                .ok_or_else(|| format!("unexpected EOF reading {field} in ROADEF model"))?
+            let v = it
+                .next()
+                .ok_or_else(|| format!("unexpected EOF reading {field} in ROADEF model"))??;
+            if v < 0 {
+                return Err(format!("negative value {v} for {field} in ROADEF model"));
+            }
+            Ok(v)
         };
 
         const MAX_ITEMS: usize = 10_000_000;
         let num_resources = next_usize(&mut it, "num_resources", MAX_ITEMS)?;
+        if num_resources.saturating_mul(2) > max_tokens {
+            return Err(format!(
+                "truncated ROADEF model: num_resources {num_resources} exceeds input size"
+            ));
+        }
         let mut resources = Vec::with_capacity(num_resources);
         for _ in 0..num_resources {
-            let is_transient = next_i64(&mut it, "is_transient")? != 0;
-            let load_cost_weight = next_i64(&mut it, "load_cost_weight")?;
+            let raw_tr = next_nonneg_i64(&mut it, "is_transient")?;
+            if raw_tr > 1 {
+                return Err(format!(
+                    "invalid is_transient flag {raw_tr} (expected 0 or 1) in ROADEF model"
+                ));
+            }
+            let is_transient = raw_tr != 0;
+            let load_cost_weight = next_nonneg_i64(&mut it, "load_cost_weight")?;
             resources.push(RoadefResource {
                 is_transient,
                 load_cost_weight,
@@ -144,21 +161,29 @@ impl RoadefInstance {
         }
 
         let num_machines = next_usize(&mut it, "num_machines", MAX_ITEMS)?;
+        let per_machine_tokens = 2usize
+            .saturating_add(num_resources.saturating_mul(2))
+            .saturating_add(num_machines);
+        if num_machines.saturating_mul(per_machine_tokens) > max_tokens {
+            return Err(format!(
+                "truncated ROADEF model: num_machines {num_machines} exceeds input size"
+            ));
+        }
         let mut machines = Vec::with_capacity(num_machines);
         for _ in 0..num_machines {
             let neighborhood = next_usize(&mut it, "neighborhood", MAX_ITEMS)?;
             let location = next_usize(&mut it, "location", MAX_ITEMS)?;
             let mut capacities = Vec::with_capacity(num_resources);
             for _ in 0..num_resources {
-                capacities.push(next_i64(&mut it, "capacity")?);
+                capacities.push(next_nonneg_i64(&mut it, "capacity")?);
             }
             let mut safety_capacities = Vec::with_capacity(num_resources);
             for _ in 0..num_resources {
-                safety_capacities.push(next_i64(&mut it, "safety_capacity")?);
+                safety_capacities.push(next_nonneg_i64(&mut it, "safety_capacity")?);
             }
             let mut move_costs = Vec::with_capacity(num_machines);
             for _ in 0..num_machines {
-                move_costs.push(next_i64(&mut it, "move_cost")?);
+                move_costs.push(next_nonneg_i64(&mut it, "move_cost")?);
             }
             machines.push(RoadefMachine {
                 neighborhood,
@@ -170,10 +195,20 @@ impl RoadefInstance {
         }
 
         let num_services = next_usize(&mut it, "num_services", MAX_ITEMS)?;
+        if num_services.saturating_mul(2) > max_tokens {
+            return Err(format!(
+                "truncated ROADEF model: num_services {num_services} exceeds input size"
+            ));
+        }
         let mut services = Vec::with_capacity(num_services);
         for _ in 0..num_services {
             let spread_min = next_usize(&mut it, "spread_min", MAX_ITEMS)?;
             let num_deps = next_usize(&mut it, "num_deps", num_services)?;
+            if num_deps > max_tokens {
+                return Err(format!(
+                    "truncated ROADEF model: num_deps {num_deps} exceeds input size"
+                ));
+            }
             let mut dependencies = Vec::with_capacity(num_deps);
             for _ in 0..num_deps {
                 let dep = next_usize(&mut it, "dependency", num_services.saturating_sub(1))?;
@@ -190,6 +225,12 @@ impl RoadefInstance {
         }
 
         let num_processes = next_usize(&mut it, "num_processes", MAX_ITEMS)?;
+        let per_proc_tokens = 2usize.saturating_add(num_resources);
+        if num_processes.saturating_mul(per_proc_tokens) > max_tokens {
+            return Err(format!(
+                "truncated ROADEF model: num_processes {num_processes} exceeds input size"
+            ));
+        }
         let mut processes = Vec::with_capacity(num_processes);
         for pid in 0..num_processes {
             let service = next_usize(&mut it, "process.service", num_services.saturating_sub(1))?;
@@ -198,9 +239,9 @@ impl RoadefInstance {
             }
             let mut requirements = Vec::with_capacity(num_resources);
             for _ in 0..num_resources {
-                requirements.push(next_i64(&mut it, "requirement")?);
+                requirements.push(next_nonneg_i64(&mut it, "requirement")?);
             }
-            let move_cost = next_i64(&mut it, "process.move_cost")?;
+            let move_cost = next_nonneg_i64(&mut it, "process.move_cost")?;
             services[service].processes.push(pid);
             processes.push(RoadefProcess {
                 service,
@@ -210,6 +251,11 @@ impl RoadefInstance {
         }
 
         let num_balance_costs = next_usize(&mut it, "num_balance_costs", MAX_ITEMS)?;
+        if num_balance_costs.saturating_mul(4) > max_tokens {
+            return Err(format!(
+                "truncated ROADEF model: num_balance_costs {num_balance_costs} exceeds input size"
+            ));
+        }
         let mut balance_costs = Vec::with_capacity(num_balance_costs);
         for _ in 0..num_balance_costs {
             let r1 = next_usize(&mut it, "balance.r1", num_resources.saturating_sub(1))?;
@@ -219,8 +265,8 @@ impl RoadefInstance {
                     "balance cost references invalid resource ({r1}, {r2}) >= {num_resources}"
                 ));
             }
-            let target = next_i64(&mut it, "balance.target")?;
-            let weight = next_i64(&mut it, "balance.weight")?;
+            let target = next_nonneg_i64(&mut it, "balance.target")?;
+            let weight = next_nonneg_i64(&mut it, "balance.weight")?;
             balance_costs.push(RoadefBalanceCost {
                 r1,
                 r2,
@@ -229,10 +275,15 @@ impl RoadefInstance {
             });
         }
 
-        let process_move_cost_weight = next_i64(&mut it, "process_move_cost_weight")?;
-        let service_move_cost_weight = next_i64(&mut it, "service_move_cost_weight")?;
-        let machine_move_cost_weight = next_i64(&mut it, "machine_move_cost_weight")?;
+        let process_move_cost_weight = next_nonneg_i64(&mut it, "process_move_cost_weight")?;
+        let service_move_cost_weight = next_nonneg_i64(&mut it, "service_move_cost_weight")?;
+        let machine_move_cost_weight = next_nonneg_i64(&mut it, "machine_move_cost_weight")?;
 
+        if num_processes > init_raw.len().div_ceil(2) {
+            return Err(format!(
+                "truncated ROADEF assignment: need {num_processes} machine IDs"
+            ));
+        }
         let initial_assignment: Vec<usize> = init_raw
             .split_whitespace()
             .map(|tok| {
@@ -267,75 +318,118 @@ impl RoadefInstance {
         })
     }
 
-    /// Evaluates a candidate assignment using exact `i64` ROADEF 2012 rules.
+    /// Evaluates a candidate assignment using exact `i128` saturating ROADEF 2012 rules.
+    /// Returns an invalid [`RoadefEval`] (all `*_ok == false`) instead of panicking on malformed
+    /// or out-of-bounds assignments.
     pub fn evaluate(&self, assignment: &[usize]) -> RoadefEval {
         let m_count = self.machines.len();
         let r_count = self.resources.len();
+        let p_count = self.processes.len();
+        let s_count = self.services.len();
 
-        let mut usage = vec![vec![0i64; r_count]; m_count];
-        let mut transient_usage = vec![vec![0i64; r_count]; m_count];
+        if assignment.len() != p_count
+            || self.initial_assignment.len() != p_count
+            || assignment.iter().any(|&m| m >= m_count)
+            || self.initial_assignment.iter().any(|&m| m >= m_count)
+            || self.machines.iter().any(|mach| {
+                mach.capacities.len() != r_count
+                    || mach.safety_capacities.len() != r_count
+                    || mach.move_costs.len() != m_count
+            })
+            || self
+                .processes
+                .iter()
+                .any(|p| p.requirements.len() != r_count || p.service >= s_count)
+            || self
+                .balance_costs
+                .iter()
+                .any(|bc| bc.r1 >= r_count || bc.r2 >= r_count)
+            || self.services.iter().any(|svc| {
+                svc.processes.iter().any(|&p| p >= p_count)
+                    || svc.dependencies.iter().any(|&d| d >= s_count)
+            })
+        {
+            return RoadefEval::default();
+        }
+
+        let mut usage = vec![vec![0i128; r_count]; m_count];
+        let mut transient_usage = vec![vec![0i128; r_count]; m_count];
 
         for (p, proc_spec) in self.processes.iter().enumerate() {
             let m0 = self.initial_assignment[p];
             let m1 = assignment[p];
             for r in 0..r_count {
-                let d = proc_spec.requirements[r];
-                usage[m1][r] += d;
-                transient_usage[m1][r] += d;
+                let d = i128::from(proc_spec.requirements[r]);
+                usage[m1][r] = usage[m1][r].saturating_add(d);
+                transient_usage[m1][r] = transient_usage[m1][r].saturating_add(d);
                 if m1 != m0 && self.resources[r].is_transient {
-                    transient_usage[m0][r] += d;
+                    transient_usage[m0][r] = transient_usage[m0][r].saturating_add(d);
                 }
             }
         }
 
         let mut capacity_ok = true;
         let mut transient_ok = true;
-        let mut load_cost = 0i64;
-        let mut balance_cost = 0i64;
+        let mut load_cost_128 = 0i128;
+        let mut balance_cost_128 = 0i128;
 
         for (m, mach) in self.machines.iter().enumerate() {
             for r in 0..r_count {
-                if usage[m][r] > mach.capacities[r] {
+                let cap = i128::from(mach.capacities[r]);
+                if usage[m][r] > cap {
                     capacity_ok = false;
                 }
-                if transient_usage[m][r] > mach.capacities[r] {
+                if transient_usage[m][r] > cap {
                     transient_ok = false;
                 }
-                let over = (usage[m][r] - mach.safety_capacities[r]).max(0);
-                load_cost += self.resources[r].load_cost_weight * over;
+                let over = usage[m][r]
+                    .saturating_sub(i128::from(mach.safety_capacities[r]))
+                    .max(0);
+                load_cost_128 = load_cost_128
+                    .saturating_add(i128::from(self.resources[r].load_cost_weight).saturating_mul(over));
             }
             for bc in &self.balance_costs {
-                let rem1 = mach.capacities[bc.r1] - usage[m][bc.r1];
-                let rem2 = mach.capacities[bc.r2] - usage[m][bc.r2];
-                balance_cost += bc.weight * (bc.target * rem1 - rem2).max(0);
+                let rem1 = i128::from(mach.capacities[bc.r1]).saturating_sub(usage[m][bc.r1]);
+                let rem2 = i128::from(mach.capacities[bc.r2]).saturating_sub(usage[m][bc.r2]);
+                let term = i128::from(bc.target)
+                    .saturating_mul(rem1)
+                    .saturating_sub(rem2)
+                    .max(0);
+                balance_cost_128 =
+                    balance_cost_128.saturating_add(i128::from(bc.weight).saturating_mul(term));
             }
         }
 
+        // Compress neighborhood and location IDs densely so sparse IDs up to MAX_ITEMS never
+        // allocate O(S * max_id) memory.
+        let mut nbh_map: HashMap<usize, usize> = HashMap::with_capacity(m_count);
+        let mut mach_nbh: Vec<usize> = Vec::with_capacity(m_count);
+        let mut loc_map: HashMap<usize, usize> = HashMap::with_capacity(m_count);
+        let mut mach_loc: Vec<usize> = Vec::with_capacity(m_count);
+        for mach in &self.machines {
+            let next_n = nbh_map.len();
+            let nid = *nbh_map.entry(mach.neighborhood).or_insert(next_n);
+            mach_nbh.push(nid);
+            let next_l = loc_map.len();
+            let lid = *loc_map.entry(mach.location).or_insert(next_l);
+            mach_loc.push(lid);
+        }
+        let num_nbh = nbh_map.len();
+        let num_loc = loc_map.len();
+
         let mut conflict_ok = true;
         let mut spread_ok = true;
-        let mut max_service_moves = 0i64;
-        let mut service_neighborhoods: Vec<Vec<bool>> = Vec::with_capacity(self.services.len());
-        let max_nbh = self
-            .machines
-            .iter()
-            .map(|m| m.neighborhood)
-            .max()
-            .unwrap_or(0)
-            + 1;
-        let max_loc = self
-            .machines
-            .iter()
-            .map(|m| m.location)
-            .max()
-            .unwrap_or(0)
-            + 1;
+        let mut max_service_moves = 0i128;
+        let mut service_neighborhoods: Vec<Vec<bool>> = Vec::with_capacity(s_count);
+        let mut used_m = vec![false; m_count];
+        let mut used_loc = vec![false; num_loc];
 
         for svc in &self.services {
-            let mut used_m = vec![false; m_count];
-            let mut used_loc = vec![false; max_loc];
-            let mut used_nbh = vec![false; max_nbh];
+            used_m.fill(false);
+            used_loc.fill(false);
+            let mut used_nbh = vec![false; num_nbh];
             let mut distinct_locs = 0usize;
-            let mut svc_moves = 0i64;
+            let mut svc_moves = 0i128;
 
             for &p in &svc.processes {
                 let m1 = assignment[p];
@@ -343,17 +437,17 @@ impl RoadefInstance {
                     conflict_ok = false;
                 }
                 used_m[m1] = true;
-                let loc = self.machines[m1].location;
+                let loc = mach_loc[m1];
                 if !used_loc[loc] {
                     used_loc[loc] = true;
                     distinct_locs += 1;
                 }
-                used_nbh[self.machines[m1].neighborhood] = true;
+                used_nbh[mach_nbh[m1]] = true;
                 if m1 != self.initial_assignment[p] {
                     svc_moves += 1;
                 }
             }
-            if distinct_locs < svc.spread_min {
+            if !svc.processes.is_empty() && distinct_locs < svc.spread_min {
                 spread_ok = false;
             }
             max_service_moves = max_service_moves.max(svc_moves);
@@ -364,7 +458,7 @@ impl RoadefInstance {
         for svc in &self.services {
             for &dep_s in &svc.dependencies {
                 for &p in &svc.processes {
-                    let nbh = self.machines[assignment[p]].neighborhood;
+                    let nbh = mach_nbh[assignment[p]];
                     if !service_neighborhoods[dep_s][nbh] {
                         dependency_ok = false;
                     }
@@ -372,24 +466,32 @@ impl RoadefInstance {
             }
         }
 
-        let mut pmc_sum = 0i64;
-        let mut mmc_sum = 0i64;
+        let mut pmc_sum = 0i128;
+        let mut mmc_sum = 0i128;
         let mut moved_processes = 0usize;
         for (p, proc_spec) in self.processes.iter().enumerate() {
             let m0 = self.initial_assignment[p];
             let m1 = assignment[p];
             if m1 != m0 {
                 moved_processes += 1;
-                pmc_sum += proc_spec.move_cost;
+                pmc_sum = pmc_sum.saturating_add(i128::from(proc_spec.move_cost));
             }
-            mmc_sum += self.machines[m0].move_costs[m1];
+            mmc_sum = mmc_sum.saturating_add(i128::from(self.machines[m0].move_costs[m1]));
         }
 
-        let process_move_cost = self.process_move_cost_weight * pmc_sum;
-        let service_move_cost = self.service_move_cost_weight * max_service_moves;
-        let machine_move_cost = self.machine_move_cost_weight * mmc_sum;
-        let total_cost =
-            load_cost + balance_cost + process_move_cost + service_move_cost + machine_move_cost;
+        let process_move_cost_128 =
+            i128::from(self.process_move_cost_weight).saturating_mul(pmc_sum);
+        let service_move_cost_128 =
+            i128::from(self.service_move_cost_weight).saturating_mul(max_service_moves);
+        let machine_move_cost_128 =
+            i128::from(self.machine_move_cost_weight).saturating_mul(mmc_sum);
+        let total_cost_128 = load_cost_128
+            .saturating_add(balance_cost_128)
+            .saturating_add(process_move_cost_128)
+            .saturating_add(service_move_cost_128)
+            .saturating_add(machine_move_cost_128);
+
+        let clamp_i64 = |v: i128| -> i64 { v.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64 };
 
         RoadefEval {
             capacity_ok,
@@ -397,12 +499,12 @@ impl RoadefInstance {
             conflict_ok,
             spread_ok,
             dependency_ok,
-            load_cost,
-            balance_cost,
-            process_move_cost,
-            service_move_cost,
-            machine_move_cost,
-            total_cost,
+            load_cost: clamp_i64(load_cost_128),
+            balance_cost: clamp_i64(balance_cost_128),
+            process_move_cost: clamp_i64(process_move_cost_128),
+            service_move_cost: clamp_i64(service_move_cost_128),
+            machine_move_cost: clamp_i64(machine_move_cost_128),
+            total_cost: clamp_i64(total_cost_128),
             moved_processes,
         }
     }
@@ -410,10 +512,9 @@ impl RoadefInstance {
     /// Translates this ROADEF 2012 instance into a generic [`Problem`] using `balancer`'s
     /// existing constraints and goals (without any ROADEF-specific solver hooks).
     ///
-    /// Note: ROADEF's `service_move_cost` term (minimax per-service move count:
-    /// `service_move_cost_weight * max_s moves(s)`) is not modeled as a `balancer` goal.
-    /// Always use [`RoadefInstance::evaluate`] to obtain the true ROADEF 2012 objective
-    /// including `service_move_cost`.
+    /// Note: ROADEF's `service_move_cost` (`service_move_cost_weight * max_service_moves`) is a
+    /// non-separable per-service minimax term not represented in `Problem`'s generic goal set;
+    /// [`RoadefInstance::evaluate`] still computes and includes it in the verified total cost.
     pub fn to_balancer_problem(&self) -> Problem {
         let r_count = self.resources.len();
         let m_count = self.machines.len();
@@ -465,22 +566,26 @@ impl RoadefInstance {
             groups.insert("service".to_string(), format!("s{}", proc_spec.service));
 
             let mut prefer = Vec::new();
-            if self.machine_move_cost_weight > 0 {
+            if self.machine_move_cost_weight > 0 && m0 < m_count {
                 for m1 in 0..m_count {
                     let c = self.machines[m0].move_costs[m1];
                     if c > 0 {
                         has_mmc = true;
+                        let mmc =
+                            i128::from(self.machine_move_cost_weight).saturating_mul(i128::from(c));
                         prefer.push(PreferenceSpec {
                             target: Some(format!("m{m1:04}")),
                             scope: None,
                             scope_value: None,
-                            score: -((self.machine_move_cost_weight * c) as f64),
+                            score: -(mmc as f64),
                         });
                     }
                 }
             }
 
-            let stickiness = (self.process_move_cost_weight * proc_spec.move_cost) as f64;
+            let stickiness = i128::from(self.process_move_cost_weight)
+                .saturating_mul(i128::from(proc_spec.move_cost))
+                .max(0) as f64;
             units.insert(
                 format!("p{p:05}"),
                 UnitSpec {
@@ -599,14 +704,18 @@ impl RoadefInstance {
     }
 
     /// Extracts a ROADEF machine-index vector from a `balancer` [`Solution`], falling back to the
-    /// initial machine for any unplaced unit.
+    /// initial machine for any unplaced or out-of-bounds unit.
     pub fn extract_assignment(&self, solution: &Solution) -> Vec<usize> {
         let mut out = self.initial_assignment.clone();
+        let m_count = self.machines.len();
         for (p, slot) in out.iter_mut().enumerate() {
             let key = format!("p{p:05}");
             if let Some(target_name) = solution.assignments.get(&key)
                 && let Some(stripped) = target_name.strip_prefix('m')
+                && stripped.bytes().all(|b| b.is_ascii_digit())
                 && let Ok(m_idx) = stripped.parse::<usize>()
+                && m_idx < m_count
+                && target_name.as_str() == format!("m{m_idx:04}")
             {
                 *slot = m_idx;
             }
@@ -621,5 +730,132 @@ impl RoadefInstance {
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join(" ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::solver::{Budget, GreedyEngine, Solver};
+    use crate::verifier::{Explanation, SolveStats, SolveStatus};
+
+    #[test]
+    fn parse_rejects_negatives_and_truncated_oom_headers() {
+        // Negative weight rejected.
+        let neg_model = "1 0 -5 1 0 0 10 5 0 1 0 0 0 0 0 0 0";
+        assert!(RoadefInstance::parse(neg_model, "").is_err());
+
+        // Truncated huge-count header must fail before allocating.
+        let oom_resources = "10000000";
+        assert!(RoadefInstance::parse(oom_resources, "").is_err());
+        let oom_machines = "1 0 1 5000000";
+        assert!(RoadefInstance::parse(oom_machines, "").is_err());
+    }
+
+    #[test]
+    fn evaluate_and_extract_handle_malformed_bounds_and_overflow_without_panicking() {
+        // 1 resource, 2 machines with huge sparse neighborhood/location IDs, 1 service, 1 process.
+        let inst = RoadefInstance {
+            resources: vec![RoadefResource {
+                is_transient: false,
+                load_cost_weight: i64::MAX / 2,
+            }],
+            machines: vec![
+                RoadefMachine {
+                    neighborhood: 10_000_000,
+                    location: 9_999_999,
+                    capacities: vec![10],
+                    safety_capacities: vec![0],
+                    move_costs: vec![0, i64::MAX / 2],
+                },
+                RoadefMachine {
+                    neighborhood: 10_000_000,
+                    location: 9_999_998,
+                    capacities: vec![10],
+                    safety_capacities: vec![0],
+                    move_costs: vec![i64::MAX / 2, 0],
+                },
+            ],
+            services: vec![RoadefService {
+                spread_min: 1,
+                dependencies: vec![],
+                processes: vec![0],
+            }],
+            processes: vec![RoadefProcess {
+                service: 0,
+                requirements: vec![5],
+                move_cost: i64::MAX / 2,
+            }],
+            balance_costs: vec![],
+            process_move_cost_weight: i64::MAX / 2,
+            service_move_cost_weight: i64::MAX / 2,
+            machine_move_cost_weight: i64::MAX / 2,
+            initial_assignment: vec![0],
+        };
+
+        // Malformed assignment lengths and out-of-bounds machine indices return invalid eval (no panic).
+        assert!(!inst.evaluate(&[]).is_valid());
+        assert!(!inst.evaluate(&[0, 1]).is_valid());
+        assert!(!inst.evaluate(&[999]).is_valid());
+
+        // Huge weights saturate cleanly without i64 overflow panic in evaluate() and to_balancer_problem().
+        let ev = inst.evaluate(&[1]);
+        assert!(ev.is_valid());
+        assert_eq!(ev.total_cost, i64::MAX);
+        let prob = inst.to_balancer_problem();
+        assert!(prob.units["p00000"].stickiness.is_finite());
+
+        // Out-of-bounds or non-canonical machine names fall back safely in extract_assignment.
+        let bad_sol = Solution {
+            status: SolveStatus::Feasible,
+            assignments: BTreeMap::from([("p00000".to_string(), "m9999".to_string())]),
+            split_assignments: BTreeMap::new(),
+            unassigned: Vec::new(),
+            moves: Vec::new(),
+            objective: Default::default(),
+            violations: Vec::new(),
+            explanation: Explanation::default(),
+            stats: SolveStats {
+                engine: "test".to_string(),
+                elapsed_micros: 0,
+                evaluations: 0,
+            },
+        };
+        assert_eq!(inst.extract_assignment(&bad_sol), vec![0]);
+    }
+
+    #[test]
+    fn empty_service_spread_min_one_has_eval_and_problem_parity() {
+        // 1 machine, 1 empty service with spread_min == 1, 0 processes.
+        let inst = RoadefInstance {
+            resources: vec![RoadefResource {
+                is_transient: false,
+                load_cost_weight: 1,
+            }],
+            machines: vec![RoadefMachine {
+                neighborhood: 0,
+                location: 0,
+                capacities: vec![10],
+                safety_capacities: vec![10],
+                move_costs: vec![0],
+            }],
+            services: vec![RoadefService {
+                spread_min: 1,
+                dependencies: vec![],
+                processes: vec![],
+            }],
+            processes: vec![],
+            balance_costs: vec![],
+            process_move_cost_weight: 1,
+            service_move_cost_weight: 1,
+            machine_move_cost_weight: 1,
+            initial_assignment: vec![],
+        };
+        let prob = inst.to_balancer_problem();
+        let sol = GreedyEngine.solve(&prob, Budget::default()).unwrap();
+        assert!(sol.violations.is_empty());
+        let extracted = inst.extract_assignment(&sol);
+        let ev = inst.evaluate(&extracted);
+        assert!(ev.is_valid(), "empty service spread_min=1 must match to_balancer_problem");
     }
 }

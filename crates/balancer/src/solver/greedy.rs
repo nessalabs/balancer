@@ -1,5 +1,6 @@
 use crate::compiled::{
-    cmp_dense_lex, cmp_dense_lex_total, AssignmentState, CompiledConstraint, CompiledModel,
+    cmp_dense_lex, cmp_dense_lex_scale_aware, cmp_dense_lex_total, compute_tier_floors,
+    AssignmentState, CompiledConstraint, CompiledGoalKind, CompiledModel,
 };
 use crate::model::SolveMode;
 use crate::solver::{Budget, SolveError, Solver};
@@ -8,10 +9,13 @@ use crate::verifier::{
     SplitPart, UnitDecision,
 };
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::{BTreeMap, BinaryHeap, HashSet};
 use std::time::Instant;
 
 const EPSILON: f64 = 1e-9;
+const WINDOW_THRESHOLD: usize = 512;
+const WINDOW_LEN: usize = 128;
+const FALLBACK_PREFERRED_CAP: usize = 8;
 
 /// Candidate relocation for a placed unit in the churn-aware benefit-ranked move phase.
 #[derive(Clone, Debug)]
@@ -50,6 +54,76 @@ impl Ord for RankedMove {
     }
 }
 
+/// Lightweight budget tracker that enforces `max_evaluations` on every evaluation and
+/// checks `max_duration` periodically to avoid per-evaluation clock syscall overhead.
+struct GreedyBudget {
+    max_evals: u64,
+    deadline: Option<Instant>,
+    hit: bool,
+}
+
+impl GreedyBudget {
+    fn new(budget: Option<&Budget>, start: Option<Instant>) -> Self {
+        let max_evals = budget
+            .and_then(|b| b.max_evaluations)
+            .unwrap_or(u64::MAX);
+        let deadline = match (budget.and_then(|b| b.max_duration), start) {
+            (Some(d), Some(t0)) => Some(t0 + d),
+            _ => None,
+        };
+        let hit = max_evals == 0 || deadline.is_some_and(|dl| Instant::now() >= dl);
+        Self {
+            max_evals,
+            deadline,
+            hit,
+        }
+    }
+
+    #[inline]
+    fn check(&mut self, evals: u64) -> bool {
+        if self.hit {
+            return true;
+        }
+        if evals >= self.max_evals {
+            self.hit = true;
+            return true;
+        }
+        if (evals & 1023) == 0
+            && let Some(dl) = self.deadline
+            && Instant::now() >= dl
+        {
+            self.hit = true;
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    fn check_now(&mut self, evals: u64) -> bool {
+        if self.hit {
+            return true;
+        }
+        if evals >= self.max_evals {
+            self.hit = true;
+            return true;
+        }
+        if let Some(dl) = self.deadline
+            && Instant::now() >= dl
+        {
+            self.hit = true;
+            return true;
+        }
+        false
+    }
+}
+
+struct SeedOutcome {
+    evaluations: u64,
+    decisions: Vec<UnitDecision>,
+    single_unit_exhausted: bool,
+    budget_hit: bool,
+}
+
 #[inline]
 fn snap_delta_noise(delta: &mut [f64]) {
     for v in delta.iter_mut() {
@@ -70,6 +144,479 @@ fn is_strictly_improving(delta: &[f64]) -> bool {
         }
     }
     false
+}
+
+#[inline]
+fn cmp_for_greedy(a: &[f64], b: &[f64], tier_floor: Option<&[f64]>) -> Ordering {
+    match tier_floor {
+        Some(tf) => cmp_dense_lex_scale_aware(a, b, tf),
+        None => cmp_dense_lex(a, b),
+    }
+}
+
+#[inline]
+fn advance_stamp(stamp: &mut u32, seen_stamp: &mut [u32]) {
+    *stamp = stamp.wrapping_add(1);
+    if *stamp == 0 {
+        seen_stamp.fill(0);
+        *stamp = 1;
+    }
+}
+
+#[inline]
+fn last_resort_penalties(model: &CompiledModel) -> Option<&[f64]> {
+    model.goals.iter().find_map(|g| match &g.kind {
+        CompiledGoalKind::LastResort { target_penalties } if g.weight > 0.0 => {
+            Some(target_penalties.as_slice())
+        }
+        _ => None,
+    })
+}
+
+fn format_split_label(model: &CompiledModel, parts: &[(usize, f64)]) -> String {
+    parts
+        .iter()
+        .map(|&(t, f)| format!("{}({:.2})", model.target_names[t], f))
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
+/// Orders units for greedy placement:
+/// - Without `Depend` constraints: priority desc -> MRV asc -> demand desc -> name asc.
+/// - With `Depend` constraints: propagates dependent priority to providers and places providers
+///   before dependents (`dep_depth` asc) so dependency chains place in topological order.
+fn sort_units_for_greedy(model: &CompiledModel, units: &mut [usize]) {
+    if model.depend_table_sizes.is_empty() {
+        units.sort_by(|&a, &b| {
+            model.unit_priority[b]
+                .cmp(&model.unit_priority[a])
+                .then_with(|| {
+                    model
+                        .eligible_targets_for(a)
+                        .len()
+                        .cmp(&model.eligible_targets_for(b).len())
+                })
+                .then_with(|| {
+                    let dem_a = model.sort_demand(a);
+                    let dem_b = model.sort_demand(b);
+                    dem_b.partial_cmp(&dem_a).unwrap_or(Ordering::Equal)
+                })
+                .then_with(|| model.unit_names[a].cmp(&model.unit_names[b]))
+        });
+        return;
+    }
+
+    let depend_cis: Vec<usize> = model
+        .non_quota_constraints
+        .iter()
+        .copied()
+        .filter(|&ci| matches!(model.constraints[ci], CompiledConstraint::Depend { .. }))
+        .collect();
+    let max_iters: usize = depend_cis
+        .iter()
+        .map(|&ci| match &model.constraints[ci] {
+            CompiledConstraint::Depend { deps_of, .. } => deps_of.len(),
+            _ => 0,
+        })
+        .sum::<usize>()
+        .clamp(1, 64);
+
+    let mut unit_depth = vec![0usize; model.num_units()];
+    let mut eff_priority = model.unit_priority.clone();
+
+    for _ in 0..max_iters {
+        let mut changed = false;
+        for &ci in &depend_cis {
+            if let CompiledConstraint::Depend {
+                unit_group_id,
+                deps_of,
+                rev_deps_of,
+                ..
+            } = &model.constraints[ci]
+            {
+                let ng = deps_of.len();
+                let mut group_present = vec![false; ng];
+                let mut group_max_depth = vec![0usize; ng];
+                let mut group_max_prio = vec![i32::MIN; ng];
+                for &u in units.iter() {
+                    if let Some(g) = unit_group_id[u] {
+                        group_present[g] = true;
+                        group_max_depth[g] = group_max_depth[g].max(unit_depth[u]);
+                        group_max_prio[g] = group_max_prio[g].max(eff_priority[u]);
+                    }
+                }
+                for &u in units.iter() {
+                    if let Some(g) = unit_group_id[u] {
+                        for &dep_g in &deps_of[g] {
+                            if group_present[dep_g] {
+                                let cand = group_max_depth[dep_g].saturating_add(1);
+                                if cand > unit_depth[u] {
+                                    unit_depth[u] = cand;
+                                    changed = true;
+                                }
+                            }
+                        }
+                        for &rev_g in &rev_deps_of[g] {
+                            if group_present[rev_g] {
+                                let cand_p = group_max_prio[rev_g];
+                                if cand_p > eff_priority[u] {
+                                    eff_priority[u] = cand_p;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    units.sort_by(|&a, &b| {
+        eff_priority[b]
+            .cmp(&eff_priority[a])
+            .then_with(|| unit_depth[a].cmp(&unit_depth[b]))
+            .then_with(|| model.unit_priority[b].cmp(&model.unit_priority[a]))
+            .then_with(|| {
+                model
+                    .eligible_targets_for(a)
+                    .len()
+                    .cmp(&model.eligible_targets_for(b).len())
+            })
+            .then_with(|| {
+                let dem_a = model.sort_demand(a);
+                let dem_b = model.sort_demand(b);
+                dem_b.partial_cmp(&dem_a).unwrap_or(Ordering::Equal)
+            })
+            .then_with(|| model.unit_names[a].cmp(&model.unit_names[b]))
+    });
+}
+
+fn sort_candidate_reports(candidates: &mut [CandidateReport]) {
+    candidates.sort_by(|a, b| match (&a.score, &b.score) {
+        (Some(sa), Some(sb)) => sa.cmp_lex_total(sb).then_with(|| a.target.cmp(&b.target)),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => a.target.cmp(&b.target),
+    });
+}
+
+/// Evaluates `state` after temporarily placing `u` on `t` (using `evaluate_dense` when
+/// non-separable goals are active, or `O(D)` incremental delta otherwise).
+#[inline]
+fn eval_atomic_score(
+    model: &CompiledModel,
+    state: &mut AssignmentState,
+    u: usize,
+    t: usize,
+    cand_delta: &mut [f64],
+    cur_score: &mut [f64],
+) {
+    if model.has_non_separable_goals {
+        state.place(model, u, t);
+        state.evaluate_dense(model, cur_score);
+        state.unplace(model, u);
+    } else {
+        state.delta_place_separable(model, u, t, cand_delta);
+        for ((c, &s), &d) in cur_score
+            .iter_mut()
+            .zip(state.separable_scores.iter())
+            .zip(cand_delta.iter())
+        {
+            *c = s + d;
+        }
+    }
+}
+
+/// Places a splittable unit `u` by comparing `find_best_split` against `best_target` using exact
+/// scoring (including non-separable goals and nonlinear shared soft `QuotaOverage`).
+/// Returns `Some(true)` if placed as split, `Some(false)` if placed atomically, `None` if unplaced.
+fn place_unit_with_optional_split(
+    model: &CompiledModel,
+    state: &mut AssignmentState,
+    u: usize,
+    best_target: Option<usize>,
+    best_score: &[f64],
+    cur_score: &mut [f64],
+    try_split: bool,
+) -> Option<bool> {
+    if model.splittable[u]
+        && try_split
+        && let Some((parts, split_delta)) = state.find_best_split(model, u)
+    {
+        match best_target {
+            None => {
+                state.place_split(model, u, parts);
+                return Some(true);
+            }
+            Some(bt) => {
+                if model.has_non_separable_goals || model.num_quotas > 0 {
+                    state.place_split(model, u, parts);
+                    state.evaluate_dense(model, cur_score);
+                    if cmp_dense_lex(cur_score, best_score) == Ordering::Less {
+                        return Some(true);
+                    }
+                    state.unplace_split(model, u);
+                    state.place(model, u, bt);
+                    return Some(false);
+                }
+                for ((c, &s), &d) in cur_score
+                    .iter_mut()
+                    .zip(state.separable_scores.iter())
+                    .zip(split_delta.iter())
+                {
+                    *c = s + d;
+                }
+                if cmp_dense_lex(cur_score, best_score) == Ordering::Less {
+                    state.place_split(model, u, parts);
+                    return Some(true);
+                }
+                state.place(model, u, bt);
+                return Some(false);
+            }
+        }
+    }
+    if let Some(t) = best_target {
+        state.place(model, u, t);
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Builds accurate per-target candidate reports for `u` against the finalized `state` in
+/// churn-rebalance mode, temporarily unplacing `u` if placed so both placed and unplaced units
+/// report true feasibility, scores, and rejection reasons. Honors `gb` / `evaluations`, samples
+/// at most `WINDOW_LEN` (128) targets when `num_targets > WINDOW_THRESHOLD`, and checks
+/// unit-specific `can_leave_scope` + outgoing `Depend` rather than global `depend_all_ok`.
+fn build_churn_rebalance_decision(
+    model: &CompiledModel,
+    state: &mut AssignmentState,
+    u: usize,
+    step_hint: usize,
+    scores: (&mut [f64], &mut [f64]),
+    evaluations: &mut u64,
+    gb: &mut GreedyBudget,
+) -> UnitDecision {
+    let (cand_delta, cur_score) = scores;
+    let num_targets = model.num_targets();
+    let sampled_targets: Option<Vec<usize>> = if num_targets > WINDOW_THRESHOLD {
+        let mut targets = Vec::with_capacity(WINDOW_LEN);
+        let mut seen = HashSet::with_capacity(WINDOW_LEN);
+        if let Some(cur_t) = state.unit_to_target[u]
+            && seen.insert(cur_t)
+        {
+            targets.push(cur_t);
+        } else if let Some(parts) = state.unit_splits.get(&u) {
+            for &(pt, _) in parts {
+                if targets.len() < WINDOW_LEN && seen.insert(pt) {
+                    targets.push(pt);
+                }
+            }
+        }
+        if let Some(init_t) = model.initial_assignment[u]
+            && targets.len() < WINDOW_LEN
+            && seen.insert(init_t)
+        {
+            targets.push(init_t);
+        }
+        let stride = (num_targets / WINDOW_LEN).max(1);
+        let offset = (step_hint * 17) % num_targets;
+        for k in 0..num_targets {
+            if targets.len() >= WINDOW_LEN {
+                break;
+            }
+            let t = (offset + k * stride) % num_targets;
+            if seen.insert(t) {
+                targets.push(t);
+            }
+        }
+        if targets.len() < WINDOW_LEN {
+            for k in 0..num_targets {
+                if targets.len() >= WINDOW_LEN {
+                    break;
+                }
+                let t = (offset + k) % num_targets;
+                if seen.insert(t) {
+                    targets.push(t);
+                }
+            }
+        }
+        Some(targets)
+    } else {
+        None
+    };
+
+    let mut candidates = Vec::with_capacity(sampled_targets.as_ref().map_or(num_targets, Vec::len));
+
+    let eval_one = |t: usize,
+                    state: &mut AssignmentState,
+                    candidates: &mut Vec<CandidateReport>,
+                    cand_delta: &mut [f64],
+                    cur_score: &mut [f64],
+                    evaluations: &mut u64,
+                    gb: &mut GreedyBudget,
+                    extra_depend_check: &dyn Fn(&AssignmentState, usize) -> bool|
+     -> bool {
+        if gb.check(*evaluations) {
+            return false;
+        }
+        *evaluations += 1;
+        let mut reasons = state.check_place(model, u, t);
+        if !extra_depend_check(state, t) {
+            reasons.push(
+                "depend violated: moving unit leaves dependent without required provider"
+                    .to_string(),
+            );
+        }
+        if reasons.is_empty() {
+            eval_atomic_score(model, state, u, t, cand_delta, cur_score);
+            candidates.push(CandidateReport {
+                target: model.target_names[t].clone(),
+                feasible: true,
+                score: Some(model.dense_to_tiered(cur_score)),
+                rejection_reasons: Vec::new(),
+            });
+        } else {
+            candidates.push(CandidateReport {
+                target: model.target_names[t].clone(),
+                feasible: false,
+                score: None,
+                rejection_reasons: reasons,
+            });
+        }
+        true
+    };
+
+    if let Some(cur_t) = state.unit_to_target[u] {
+        state.unplace(model, u);
+        let dep_check = |st: &AssignmentState, t: usize| st.can_leave_scope(model, u, cur_t, t);
+        if let Some(ref targets) = sampled_targets {
+            for &t in targets {
+                if !eval_one(
+                    t,
+                    state,
+                    &mut candidates,
+                    cand_delta,
+                    cur_score,
+                    evaluations,
+                    gb,
+                    &dep_check,
+                ) {
+                    break;
+                }
+            }
+        } else {
+            for t in 0..num_targets {
+                if !eval_one(
+                    t,
+                    state,
+                    &mut candidates,
+                    cand_delta,
+                    cur_score,
+                    evaluations,
+                    gb,
+                    &dep_check,
+                ) {
+                    break;
+                }
+            }
+        }
+        state.place(model, u, cur_t);
+        sort_candidate_reports(&mut candidates);
+        UnitDecision {
+            unit: model.unit_names[u].clone(),
+            chosen: Some(model.target_names[cur_t].clone()),
+            candidates,
+        }
+    } else if let Some(parts) = state.unplace_split(model, u) {
+        let label = format_split_label(model, &parts);
+        let dep_check = |st: &AssignmentState, t: usize| {
+            model.depend_table_sizes.is_empty()
+                || parts
+                    .iter()
+                    .all(|&(from_t, _)| st.can_leave_scope(model, u, from_t, t))
+        };
+        if let Some(ref targets) = sampled_targets {
+            for &t in targets {
+                if !eval_one(
+                    t,
+                    state,
+                    &mut candidates,
+                    cand_delta,
+                    cur_score,
+                    evaluations,
+                    gb,
+                    &dep_check,
+                ) {
+                    break;
+                }
+            }
+        } else {
+            for t in 0..num_targets {
+                if !eval_one(
+                    t,
+                    state,
+                    &mut candidates,
+                    cand_delta,
+                    cur_score,
+                    evaluations,
+                    gb,
+                    &dep_check,
+                ) {
+                    break;
+                }
+            }
+        }
+        state.place_split(model, u, parts);
+        sort_candidate_reports(&mut candidates);
+        UnitDecision {
+            unit: model.unit_names[u].clone(),
+            chosen: Some(label),
+            candidates,
+        }
+    } else {
+        let dep_check = |_: &AssignmentState, _: usize| true;
+        if let Some(ref targets) = sampled_targets {
+            for &t in targets {
+                if !eval_one(
+                    t,
+                    state,
+                    &mut candidates,
+                    cand_delta,
+                    cur_score,
+                    evaluations,
+                    gb,
+                    &dep_check,
+                ) {
+                    break;
+                }
+            }
+        } else {
+            for t in 0..num_targets {
+                if !eval_one(
+                    t,
+                    state,
+                    &mut candidates,
+                    cand_delta,
+                    cur_score,
+                    evaluations,
+                    gb,
+                    &dep_check,
+                ) {
+                    break;
+                }
+            }
+        }
+        sort_candidate_reports(&mut candidates);
+        UnitDecision {
+            unit: model.unit_names[u].clone(),
+            chosen: None,
+            candidates,
+        }
+    }
 }
 
 #[inline]
@@ -128,76 +675,9 @@ fn can_unit_leave_home(
     true
 }
 
-/// Counts how many currently-unsatisfied `(depend_constraint, holder_group, scope)` requirements
-/// placing `u` on `t` would newly satisfy. Only called when `!model.depend_table_sizes.is_empty()`.
-#[inline]
-fn depend_rescued_count(
-    model: &CompiledModel,
-    state: &AssignmentState,
-    u: usize,
-    t: usize,
-) -> usize {
-    let mut rescued = 0usize;
-    for &ci in &model.non_quota_constraints {
-        if let CompiledConstraint::Depend {
-            depend_idx,
-            unit_group_id,
-            target_scope_id,
-            num_scopes,
-            rev_deps_of,
-            ..
-        } = &model.constraints[ci]
-            && let Some(g) = unit_group_id[u]
-            && !rev_deps_of[g].is_empty()
-            && let Some(s) = target_scope_id[t]
-        {
-            let counts = &state.depend_counts[*depend_idx];
-            if counts[g * *num_scopes + s] == 0 {
-                for &dep_holder in &rev_deps_of[g] {
-                    if counts[dep_holder * *num_scopes + s] > 0 {
-                        rescued += 1;
-                    }
-                }
-            }
-        }
-    }
-    rescued
-}
-
-/// Counts total currently-unsatisfied `(depend_constraint, holder_group, provider_group, scope)`
-/// requirements across the entire state. Only called when `!model.depend_table_sizes.is_empty()`.
-fn unsatisfied_depend_count(model: &CompiledModel, state: &AssignmentState) -> usize {
-    let mut missing = 0usize;
-    for &ci in &model.non_quota_constraints {
-        if let CompiledConstraint::Depend {
-            depend_idx,
-            num_scopes,
-            deps_of,
-            ..
-        } = &model.constraints[ci]
-        {
-            let counts = &state.depend_counts[*depend_idx];
-            for (g, deps) in deps_of.iter().enumerate() {
-                if deps.is_empty() {
-                    continue;
-                }
-                for s in 0..*num_scopes {
-                    if counts[g * *num_scopes + s] > 0 {
-                        for &dep_g in deps {
-                            if counts[dep_g * *num_scopes + s] == 0 {
-                                missing += 1;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    missing
-}
-
-/// Fast greedy placement engine with Priority-first + Minimum Remaining Values (MRV) ordering
-/// and zero-allocation $O(D)$ incremental scoring.
+/// Fast greedy placement engine with Priority-first + Minimum Remaining Values (MRV) ordering,
+/// dependency-aware topological ordering when `Depend` constraints exist, and zero-allocation
+/// $O(D)$ incremental scoring.
 ///
 /// Places highest-priority units first (so high-priority projects claim scarce pools like `macos`
 /// under overload), breaking ties by fewest eligible targets (MRV) and highest demand.
@@ -205,48 +685,39 @@ fn unsatisfied_depend_count(model: &CompiledModel, state: &AssignmentState) -> u
 pub struct GreedyEngine;
 
 impl GreedyEngine {
-    /// Runs the core greedy placement pass directly on an [`AssignmentState`] and returns
-    /// `(evaluations, decisions)` so other engines (like [`crate::LocalSearchEngine`]) can reuse it
-    /// as a fast feasible seed.
-    #[allow(dead_code)]
-    pub(crate) fn seed_state(
+    /// Runs greedy placement honoring an optional [`Budget`] and start [`Instant`], returning
+    /// `(evaluations, decisions, placement_budget_hit)`.
+    pub(crate) fn seed_state_with_budget(
         model: &CompiledModel,
         state: &mut AssignmentState,
         units: Vec<usize>,
         explain: bool,
-    ) -> (u64, Vec<UnitDecision>) {
-        let (evals, decisions, _) =
-            Self::seed_state_with_budget(model, state, units, explain, None, None);
-        (evals, decisions)
+        budget: Option<&Budget>,
+        start: Option<Instant>,
+    ) -> (u64, Vec<UnitDecision>, bool) {
+        let outcome = Self::seed_state_inner(model, state, units, explain, budget, start);
+        (outcome.evaluations, outcome.decisions, outcome.budget_hit)
     }
 
-    /// Runs the core greedy placement pass with optional [`Budget`] enforcement and returns
-    /// `(evaluations, decisions, hit_budget)`.
-    pub(crate) fn seed_state_with_budget(
+    fn seed_state_inner(
         model: &CompiledModel,
         state: &mut AssignmentState,
         mut units: Vec<usize>,
         explain: bool,
         budget: Option<&Budget>,
         start: Option<Instant>,
-    ) -> (u64, Vec<UnitDecision>, bool) {
-        // Priority descending -> MRV (fewest eligible targets) ascending -> total demand descending -> name.
-        units.sort_by(|&a, &b| {
-            model.unit_priority[b]
-                .cmp(&model.unit_priority[a])
-                .then_with(|| {
-                    model
-                        .eligible_targets_for(a)
-                        .len()
-                        .cmp(&model.eligible_targets_for(b).len())
-                })
-                .then_with(|| {
-                    let dem_a = model.sort_demand(a);
-                    let dem_b = model.sort_demand(b);
-                    dem_b.partial_cmp(&dem_a).unwrap_or(Ordering::Equal)
-                })
-                .then_with(|| model.unit_names[a].cmp(&model.unit_names[b]))
-        });
+    ) -> SeedOutcome {
+        let unit_count = units.len();
+        if unit_count == 0 {
+            return SeedOutcome {
+                evaluations: 0,
+                decisions: Vec::new(),
+                single_unit_exhausted: true,
+                budget_hit: false,
+            };
+        }
+
+        sort_units_for_greedy(model, &mut units);
 
         // In Rebalance mode with active MaxChurn constraints and pre-assigned units, anchor
         // feasible units on their home targets at 0 moves first, repair displaced/pending units,
@@ -258,174 +729,62 @@ impl GreedyEngine {
             return Self::seed_state_churn_rebalance(model, state, units, explain, budget, start);
         }
 
-        let max_evals = budget.and_then(|b| b.max_evaluations);
-        let max_dur = budget.and_then(|b| b.max_duration);
-        let time_expired = || -> bool {
-            matches!((max_dur, start), (Some(max_d), Some(t0)) if t0.elapsed() >= max_d)
-        };
-        let has_depend = !model.depend_table_sizes.is_empty();
-
+        let first_u = units[0];
         let num_tiers = model.num_tiers();
+        let has_depend = !model.depend_table_sizes.is_empty();
+        let tier_floor = (unit_count == 1).then(|| compute_tier_floors(model));
+        let lr_penalties = last_resort_penalties(model);
+        let mut gb = GreedyBudget::new(budget, start);
         let mut evaluations: u64 = 0;
-        let mut hit_budget = false;
+        let mut used_sampling = false;
         let mut decisions = if explain {
             Vec::with_capacity(units.len())
+        } else {
+            Vec::new()
+        };
+        let mut decision_slots = if explain && has_depend {
+            vec![usize::MAX; model.num_units()]
         } else {
             Vec::new()
         };
         let mut cand_delta = vec![0.0; num_tiers];
         let mut best_score = vec![0.0; num_tiers];
         let mut cur_score = vec![0.0; num_tiers];
+        // Reusable stamp table for zero-allocation identical target deduplication on >512 targets
+        // across both `explain == true` and `explain == false`.
+        let mut seen_stamp: Vec<u32> = if model.num_targets() > WINDOW_THRESHOLD {
+            vec![0u32; model.num_targets()]
+        } else {
+            Vec::new()
+        };
+        let mut current_stamp: u32 = 0;
 
-        for (step, u) in units.into_iter().enumerate() {
-            if max_evals.is_some_and(|me| evaluations >= me)
-                || ((step == 0 || (step & 255) == 0) && time_expired())
-            {
-                hit_budget = true;
-                break;
-            }
-            let mut best_target: Option<usize> = None;
-            let mut best_rescued: usize = 0;
+        let mut pass_units = units;
+        let mut deferred: Vec<usize> = Vec::new();
+        let mut step_counter = 0usize;
 
-            if explain {
-                let mut candidates = Vec::with_capacity(model.num_targets());
-                for t in 0..model.num_targets() {
-                    if max_evals.is_some_and(|me| evaluations >= me) {
-                        hit_budget = true;
-                        break;
-                    }
-                    evaluations += 1;
-                    let reasons = state.check_place(model, u, t);
-                    if !reasons.is_empty() {
-                        candidates.push(CandidateReport {
-                            target: model.target_names[t].clone(),
-                            feasible: false,
-                            score: None,
-                            rejection_reasons: reasons,
-                        });
-                        continue;
-                    }
+        loop {
+            let mut placed_in_pass = 0usize;
+            deferred.clear();
 
-                    if model.has_non_separable_goals {
-                        state.place(model, u, t);
-                        state.evaluate_dense(model, &mut cur_score);
-                        state.unplace(model, u);
-                    } else {
-                        state.delta_place_separable(model, u, t, &mut cand_delta);
-                        for k in 0..num_tiers {
-                            cur_score[k] = state.separable_scores[k] + cand_delta[k];
-                        }
-                    }
-
-                    let rescued = if has_depend {
-                        depend_rescued_count(model, state, u, t)
-                    } else {
-                        0
-                    };
-                    let is_better = match best_target {
-                        None => true,
-                        Some(bt) => match rescued.cmp(&best_rescued) {
-                            Ordering::Greater => true,
-                            Ordering::Less => false,
-                            Ordering::Equal => match cmp_dense_lex(&cur_score, &best_score) {
-                                Ordering::Less => true,
-                                Ordering::Greater => false,
-                                Ordering::Equal => model.target_names[t] < model.target_names[bt],
-                            },
-                        },
-                    };
-                    if is_better {
-                        best_target = Some(t);
-                        best_rescued = rescued;
-                        best_score.copy_from_slice(&cur_score);
-                    }
-
-                    candidates.push(CandidateReport {
-                        target: model.target_names[t].clone(),
-                        feasible: true,
-                        score: Some(model.dense_to_tiered(&cur_score)),
-                        rejection_reasons: Vec::new(),
-                    });
+            for u in pass_units.drain(..) {
+                if (step_counter & 63) == 0 {
+                    gb.check_now(evaluations);
                 }
+                if gb.hit {
+                    break;
+                }
+                let step = step_counter;
+                step_counter += 1;
 
-                candidates.sort_by(|a, b| match (&a.score, &b.score) {
-                    (Some(sa), Some(sb)) => sa.cmp_lex_total(sb).then_with(|| a.target.cmp(&b.target)),
-                    (Some(_), None) => Ordering::Less,
-                    (None, Some(_)) => Ordering::Greater,
-                    (None, None) => a.target.cmp(&b.target),
-                });
-
-                let chosen = if model.splittable[u] {
-                    let split_opt = state.find_best_split(model, u);
-                    let pick_split = match (best_target, &split_opt) {
-                        (None, Some(_)) => true,
-                        (Some(bt), Some((parts, split_delta))) => {
-                            let dep_cmp = if has_depend {
-                                state.place(model, u, bt);
-                                let miss_atom = unsatisfied_depend_count(model, state);
-                                state.unplace(model, u);
-                                state.place_split(model, u, parts.clone());
-                                let miss_split = unsatisfied_depend_count(model, state);
-                                if model.has_non_separable_goals {
-                                    state.evaluate_dense(model, &mut cur_score);
-                                }
-                                state.unplace_split(model, u);
-                                miss_split.cmp(&miss_atom)
-                            } else {
-                                if model.has_non_separable_goals {
-                                    state.place_split(model, u, parts.clone());
-                                    state.evaluate_dense(model, &mut cur_score);
-                                    state.unplace_split(model, u);
-                                }
-                                Ordering::Equal
-                            };
-                            if !model.has_non_separable_goals {
-                                for k in 0..num_tiers {
-                                    cur_score[k] = state.separable_scores[k] + split_delta[k];
-                                }
-                            }
-                            match dep_cmp {
-                                Ordering::Less => true,
-                                Ordering::Greater => false,
-                                Ordering::Equal => {
-                                    cmp_dense_lex(&cur_score, &best_score) == Ordering::Less
-                                }
-                            }
-                        }
-                        _ => false,
-                    };
-                    if pick_split && let Some((parts, _)) = split_opt {
-                        let label = parts
-                            .iter()
-                            .map(|&(t, f)| format!("{}({:.2})", model.target_names[t], f))
-                            .collect::<Vec<_>>()
-                            .join("+");
-                        state.place_split(model, u, parts);
-                        Some(label)
-                    } else if let Some(t) = best_target {
-                        state.place(model, u, t);
-                        Some(model.target_names[t].clone())
-                    } else {
-                        None
-                    }
-                } else {
-                    best_target.map(|t| {
-                        state.place(model, u, t);
-                        model.target_names[t].clone()
-                    })
-                };
-                decisions.push(UnitDecision {
-                    unit: model.unit_names[u].clone(),
-                    chosen,
-                    candidates,
-                });
-            } else {
-                // Fast zero-allocation path: iterate only over statically eligible targets.
+                let mut best_target: Option<usize> = None;
                 let elig = model.eligible_targets_for(u);
-                // For very large target pools (> 512 eligible targets), sample a deterministic
-                // strided window of 128 targets + any sparse affinity targets to stay O(N).
-                let use_window = elig.len() > 512;
-                let window_len = if use_window { 128 } else { elig.len() };
+                let use_window = elig.len() > WINDOW_THRESHOLD;
+                if use_window {
+                    used_sampling = true;
+                    advance_stamp(&mut current_stamp, &mut seen_stamp);
+                }
+                let window_len = if use_window { WINDOW_LEN } else { elig.len() };
                 let stride = if use_window {
                     (elig.len() / window_len).max(1)
                 } else {
@@ -437,193 +796,412 @@ impl GreedyEngine {
                     0
                 };
 
-                let mut eval_target = |t: usize,
-                                       state: &mut AssignmentState,
-                                       best_target: &mut Option<usize>,
-                                       best_rescued: &mut usize,
-                                       best_score: &mut [f64],
-                                       hit_budget: &mut bool|
-                 -> bool {
-                    if max_evals.is_some_and(|me| evaluations >= me) {
-                        *hit_budget = true;
-                        return false;
-                    }
-                    evaluations += 1;
-                    if !state.fast_can_place(model, u, t) {
-                        return true;
-                    }
-                    if model.has_non_separable_goals {
-                        state.place(model, u, t);
-                        state.evaluate_dense(model, &mut cur_score);
-                        state.unplace(model, u);
+                if explain {
+                    let mut candidates = Vec::with_capacity(if use_window {
+                        window_len + 16
                     } else {
-                        state.delta_place_separable(model, u, t, &mut cand_delta);
-                        for k in 0..num_tiers {
-                            cur_score[k] = state.separable_scores[k] + cand_delta[k];
+                        model.num_targets()
+                    });
+
+                    if !use_window {
+                        for t in 0..model.num_targets() {
+                            if !model.is_statically_eligible(u, t) {
+                                // Report static/dynamic rejection reasons without consuming
+                                // dynamic evaluations so explain=true matches explain=false.
+                                let reasons = state.check_place(model, u, t);
+                                candidates.push(CandidateReport {
+                                    target: model.target_names[t].clone(),
+                                    feasible: false,
+                                    score: None,
+                                    rejection_reasons: reasons,
+                                });
+                                continue;
+                            }
+                            if gb.check(evaluations) {
+                                break;
+                            }
+                            evaluations += 1;
+                            let mut reasons = state.check_place(model, u, t);
+                            if unit_count == 1
+                                && has_depend
+                                && !state.depend_ok_if_placed(model, u, t)
+                            {
+                                reasons.push(
+                                    "depend violated: placing unit here leaves a dependent group without its required provider"
+                                        .to_string(),
+                                );
+                            }
+                            if !reasons.is_empty() {
+                                candidates.push(CandidateReport {
+                                    target: model.target_names[t].clone(),
+                                    feasible: false,
+                                    score: None,
+                                    rejection_reasons: reasons,
+                                });
+                                continue;
+                            }
+
+                            eval_atomic_score(model, state, u, t, &mut cand_delta, &mut cur_score);
+
+                            let is_better = match best_target {
+                                None => true,
+                                Some(bt) => match cmp_for_greedy(
+                                    &cur_score,
+                                    &best_score,
+                                    tier_floor.as_deref(),
+                                ) {
+                                    Ordering::Less => true,
+                                    Ordering::Greater => false,
+                                    Ordering::Equal => t < bt,
+                                },
+                            };
+                            if is_better {
+                                best_target = Some(t);
+                                best_score.copy_from_slice(&cur_score);
+                            }
+
+                            candidates.push(CandidateReport {
+                                target: model.target_names[t].clone(),
+                                feasible: true,
+                                score: Some(model.dense_to_tiered(&cur_score)),
+                                rejection_reasons: Vec::new(),
+                            });
+                        }
+                    } else {
+                        // Use the exact same candidate window, deduplication stamp, and fallback
+                        // policy as the fast path so `--explain` on >512 targets has zero observer
+                        // effect on evaluations or assignments.
+                        let mut eval_explain = |t: usize,
+                                                state: &mut AssignmentState,
+                                                best_target: &mut Option<usize>,
+                                                best_score: &mut [f64],
+                                                gb: &mut GreedyBudget|
+                         -> Option<bool> {
+                            if seen_stamp[t] == current_stamp {
+                                return Some(false);
+                            }
+                            seen_stamp[t] = current_stamp;
+                            if gb.check(evaluations) {
+                                return None;
+                            }
+                            evaluations += 1;
+                            let mut reasons = state.check_place(model, u, t);
+                            if unit_count == 1
+                                && has_depend
+                                && !state.depend_ok_if_placed(model, u, t)
+                            {
+                                reasons.push(
+                                    "depend violated: placing unit here leaves a dependent group without its required provider"
+                                        .to_string(),
+                                );
+                            }
+                            if !reasons.is_empty() {
+                                candidates.push(CandidateReport {
+                                    target: model.target_names[t].clone(),
+                                    feasible: false,
+                                    score: None,
+                                    rejection_reasons: reasons,
+                                });
+                                return Some(false);
+                            }
+                            eval_atomic_score(model, state, u, t, &mut cand_delta, &mut cur_score);
+                            let is_better = match *best_target {
+                                None => true,
+                                Some(bt) => match cmp_for_greedy(
+                                    &cur_score,
+                                    best_score,
+                                    tier_floor.as_deref(),
+                                ) {
+                                    Ordering::Less => true,
+                                    Ordering::Greater => false,
+                                    Ordering::Equal => t < bt,
+                                },
+                            };
+                            if is_better {
+                                *best_target = Some(t);
+                                best_score.copy_from_slice(&cur_score);
+                            }
+                            candidates.push(CandidateReport {
+                                target: model.target_names[t].clone(),
+                                feasible: true,
+                                score: Some(model.dense_to_tiered(&cur_score)),
+                                rejection_reasons: Vec::new(),
+                            });
+                            Some(true)
+                        };
+
+                        let mut stopped = false;
+                        if let Some(init_t) = model.initial_assignment[u]
+                            && model.is_statically_eligible(u, init_t)
+                            && eval_explain(init_t, state, &mut best_target, &mut best_score, &mut gb)
+                                .is_none()
+                        {
+                            stopped = true;
+                        }
+                        if !stopped {
+                            for &(aff_t, _) in &model.unit_affinity_sparse[u] {
+                                if model.is_statically_eligible(u, aff_t)
+                                    && eval_explain(
+                                        aff_t,
+                                        state,
+                                        &mut best_target,
+                                        &mut best_score,
+                                        &mut gb,
+                                    )
+                                    .is_none()
+                                {
+                                    stopped = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if !stopped {
+                            for k in 0..window_len {
+                                let t = elig[(offset + k * stride) % elig.len()];
+                                if eval_explain(t, state, &mut best_target, &mut best_score, &mut gb)
+                                    .is_none()
+                                {
+                                    stopped = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if !stopped && best_target.is_none() {
+                            let mut preferred_found = 0usize;
+                            for i in 0..elig.len() {
+                                let t = elig[(offset + i) % elig.len()];
+                                match eval_explain(
+                                    t,
+                                    state,
+                                    &mut best_target,
+                                    &mut best_score,
+                                    &mut gb,
+                                ) {
+                                    None => break,
+                                    Some(true) => {
+                                        if lr_penalties.is_none_or(|p| p[t] <= EPSILON) {
+                                            preferred_found += 1;
+                                            if preferred_found >= FALLBACK_PREFERRED_CAP {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    Some(false) => {}
+                                }
+                            }
                         }
                     }
 
-                    let rescued = if has_depend {
-                        depend_rescued_count(model, state, u, t)
-                    } else {
-                        0
+                    sort_candidate_reports(&mut candidates);
+
+                    let try_split = model.splittable[u] && !gb.check(evaluations);
+                    if try_split {
+                        evaluations += 1;
+                    }
+                    let placed_kind = place_unit_with_optional_split(
+                        model,
+                        state,
+                        u,
+                        best_target,
+                        &best_score,
+                        &mut cur_score,
+                        try_split,
+                    );
+                    let chosen = match placed_kind {
+                        Some(true) => {
+                            placed_in_pass += 1;
+                            state
+                                .unit_splits
+                                .get(&u)
+                                .map(|parts| format_split_label(model, parts))
+                        }
+                        Some(false) => {
+                            placed_in_pass += 1;
+                            state.unit_to_target[u].map(|t| model.target_names[t].clone())
+                        }
+                        None => {
+                            if has_depend {
+                                deferred.push(u);
+                            }
+                            None
+                        }
                     };
-                    let is_better = match *best_target {
-                        None => true,
-                        Some(bt) => match rescued.cmp(best_rescued) {
-                            Ordering::Greater => true,
-                            Ordering::Less => false,
-                            Ordering::Equal => match cmp_dense_lex(&cur_score, best_score) {
+                    let decision = UnitDecision {
+                        unit: model.unit_names[u].clone(),
+                        chosen,
+                        candidates,
+                    };
+                    if has_depend {
+                        let slot = decision_slots[u];
+                        if slot == usize::MAX {
+                            decision_slots[u] = decisions.len();
+                            decisions.push(decision);
+                        } else {
+                            decisions[slot] = decision;
+                        }
+                    } else {
+                        decisions.push(decision);
+                    }
+                } else {
+                    // Fast zero-allocation path: iterate only over statically eligible targets.
+                    let mut eval_target = |t: usize,
+                                           state: &mut AssignmentState,
+                                           best_target: &mut Option<usize>,
+                                           best_score: &mut [f64],
+                                           gb: &mut GreedyBudget|
+                     -> Option<bool> {
+                        if use_window {
+                            if seen_stamp[t] == current_stamp {
+                                return Some(false);
+                            }
+                            seen_stamp[t] = current_stamp;
+                        }
+                        if gb.check(evaluations) {
+                            return None;
+                        }
+                        evaluations += 1;
+                        if !state.fast_can_place(model, u, t)
+                            || (unit_count == 1
+                                && has_depend
+                                && !state.depend_ok_if_placed(model, u, t))
+                        {
+                            return Some(false);
+                        }
+                        eval_atomic_score(model, state, u, t, &mut cand_delta, &mut cur_score);
+
+                        let is_better = match *best_target {
+                            None => true,
+                            Some(bt) => match cmp_for_greedy(
+                                &cur_score,
+                                best_score,
+                                tier_floor.as_deref(),
+                            ) {
                                 Ordering::Less => true,
                                 Ordering::Greater => false,
                                 Ordering::Equal => t < bt,
                             },
-                        },
+                        };
+                        if is_better {
+                            *best_target = Some(t);
+                            best_score.copy_from_slice(&cur_score);
+                        }
+                        Some(true)
                     };
-                    if is_better {
-                        *best_target = Some(t);
-                        *best_rescued = rescued;
-                        best_score.copy_from_slice(&cur_score);
-                    }
-                    true
-                };
 
-                if use_window {
-                    // Always check sparse affinity targets and initial target first.
-                    if let Some(init_t) = model.initial_assignment[u]
-                        && model.is_statically_eligible(u, init_t)
-                    {
-                        eval_target(
-                            init_t,
-                            state,
-                            &mut best_target,
-                            &mut best_rescued,
-                            &mut best_score,
-                            &mut hit_budget,
-                        );
-                    }
-                    for &(aff_t, _) in &model.unit_affinity_sparse[u] {
-                        if hit_budget {
-                            break;
+                    if use_window {
+                        let mut stopped = false;
+                        // Always check sparse affinity targets and initial target first.
+                        if let Some(init_t) = model.initial_assignment[u]
+                            && model.is_statically_eligible(u, init_t)
+                            && eval_target(init_t, state, &mut best_target, &mut best_score, &mut gb)
+                                .is_none()
+                        {
+                            stopped = true;
                         }
-                        if model.is_statically_eligible(u, aff_t) {
-                            eval_target(
-                                aff_t,
-                                state,
-                                &mut best_target,
-                                &mut best_rescued,
-                                &mut best_score,
-                                &mut hit_budget,
-                            );
-                        }
-                    }
-                    for k in 0..window_len {
-                        if hit_budget {
-                            break;
-                        }
-                        let t = elig[(offset + k * stride) % elig.len()];
-                        eval_target(
-                            t,
-                            state,
-                            &mut best_target,
-                            &mut best_rescued,
-                            &mut best_score,
-                            &mut hit_budget,
-                        );
-                    }
-                    // If the sampled window was saturated (or missed a needed Depend provider
-                    // target), fall back to a linear scan to guarantee Greedy never drops a unit
-                    // or strands a pinned dependent when a feasible target exists.
-                    let need_depend_scan =
-                        has_depend && best_rescued == 0 && !state.depend_all_ok(model);
-                    if !hit_budget && (best_target.is_none() || need_depend_scan) {
-                        for &t in elig {
-                            if !eval_target(
-                                t,
-                                state,
-                                &mut best_target,
-                                &mut best_rescued,
-                                &mut best_score,
-                                &mut hit_budget,
-                            ) {
-                                break;
+                        if !stopped {
+                            for &(aff_t, _) in &model.unit_affinity_sparse[u] {
+                                if model.is_statically_eligible(u, aff_t)
+                                    && eval_target(
+                                        aff_t,
+                                        state,
+                                        &mut best_target,
+                                        &mut best_score,
+                                        &mut gb,
+                                    )
+                                    .is_none()
+                                {
+                                    stopped = true;
+                                    break;
+                                }
                             }
-                            if (!need_depend_scan && best_target.is_some())
-                                || (need_depend_scan && best_rescued > 0)
+                        }
+                        if !stopped {
+                            for k in 0..window_len {
+                                let t = elig[(offset + k * stride) % elig.len()];
+                                if eval_target(t, state, &mut best_target, &mut best_score, &mut gb)
+                                    .is_none()
+                                {
+                                    stopped = true;
+                                    break;
+                                }
+                            }
+                        }
+                        // If the sampled window was saturated, scan remaining eligible targets
+                        // without breaking prematurely on a LastResort target when Primary targets
+                        // remain available.
+                        if !stopped && best_target.is_none() {
+                            let mut preferred_found = 0usize;
+                            for i in 0..elig.len() {
+                                let t = elig[(offset + i) % elig.len()];
+                                match eval_target(
+                                    t,
+                                    state,
+                                    &mut best_target,
+                                    &mut best_score,
+                                    &mut gb,
+                                ) {
+                                    None => break,
+                                    Some(true) => {
+                                        if lr_penalties.is_none_or(|p| p[t] <= EPSILON) {
+                                            preferred_found += 1;
+                                            if preferred_found >= FALLBACK_PREFERRED_CAP {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    Some(false) => {}
+                                }
+                            }
+                        }
+                    } else {
+                        for &t in elig {
+                            if eval_target(t, state, &mut best_target, &mut best_score, &mut gb)
+                                .is_none()
                             {
                                 break;
                             }
                         }
                     }
-                } else {
-                    for &t in elig {
-                        if !eval_target(
-                            t,
-                            state,
-                            &mut best_target,
-                            &mut best_rescued,
-                            &mut best_score,
-                            &mut hit_budget,
-                        ) {
-                            break;
-                        }
-                    }
-                }
 
-                if model.splittable[u] {
-                    let split_opt = state.find_best_split(model, u);
-                    let pick_split = match (best_target, &split_opt) {
-                        (None, Some(_)) => true,
-                        (Some(bt), Some((parts, split_delta))) => {
-                            let dep_cmp = if has_depend {
-                                state.place(model, u, bt);
-                                let miss_atom = unsatisfied_depend_count(model, state);
-                                state.unplace(model, u);
-                                state.place_split(model, u, parts.clone());
-                                let miss_split = unsatisfied_depend_count(model, state);
-                                if model.has_non_separable_goals {
-                                    state.evaluate_dense(model, &mut cur_score);
-                                }
-                                state.unplace_split(model, u);
-                                miss_split.cmp(&miss_atom)
-                            } else {
-                                if model.has_non_separable_goals {
-                                    state.place_split(model, u, parts.clone());
-                                    state.evaluate_dense(model, &mut cur_score);
-                                    state.unplace_split(model, u);
-                                }
-                                Ordering::Equal
-                            };
-                            if !model.has_non_separable_goals {
-                                for k in 0..num_tiers {
-                                    cur_score[k] = state.separable_scores[k] + split_delta[k];
-                                }
-                            }
-                            match dep_cmp {
-                                Ordering::Less => true,
-                                Ordering::Greater => false,
-                                Ordering::Equal => {
-                                    cmp_dense_lex(&cur_score, &best_score) == Ordering::Less
-                                }
-                            }
-                        }
-                        _ => false,
-                    };
-                    if pick_split && let Some((parts, _)) = split_opt {
-                        state.place_split(model, u, parts);
-                    } else if let Some(t) = best_target {
-                        state.place(model, u, t);
+                    let try_split = model.splittable[u] && !gb.check(evaluations);
+                    if try_split {
+                        evaluations += 1;
                     }
-                } else if let Some(t) = best_target {
-                    state.place(model, u, t);
+                    let placed_kind = place_unit_with_optional_split(
+                        model,
+                        state,
+                        u,
+                        best_target,
+                        &best_score,
+                        &mut cur_score,
+                        try_split,
+                    );
+                    if placed_kind.is_some() {
+                        placed_in_pass += 1;
+                    } else if has_depend {
+                        deferred.push(u);
+                    }
                 }
             }
-            if hit_budget {
+
+            if !has_depend || deferred.is_empty() || placed_in_pass == 0 || gb.hit {
                 break;
             }
+            std::mem::swap(&mut pass_units, &mut deferred);
         }
 
-        (evaluations, decisions, hit_budget)
+        let single_unit_exhausted = unit_count == 1
+            && !model.splittable[first_u]
+            && !used_sampling
+            && !gb.hit
+            && (!has_depend || state.depend_all_ok(model));
+
+        SeedOutcome {
+            evaluations,
+            decisions,
+            single_unit_exhausted,
+            budget_hit: gb.hit,
+        }
     }
 
     /// Three-phase churn-aware rebalance:
@@ -642,40 +1220,39 @@ impl GreedyEngine {
         explain: bool,
         budget: Option<&Budget>,
         start: Option<Instant>,
-    ) -> (u64, Vec<UnitDecision>, bool) {
+    ) -> SeedOutcome {
+        let unit_count = units.len();
+        let first_u = units[0];
         let num_tiers = model.num_tiers();
-        let mut evaluations: u64 = 0;
-        let mut hit_budget = false;
-        let max_evals = budget.and_then(|b| b.max_evaluations);
-        let max_dur = budget.and_then(|b| b.max_duration);
-        let time_expired = || -> bool {
-            matches!((max_dur, start), (Some(max_d), Some(t0)) if t0.elapsed() >= max_d)
-        };
-        let budget_exceeded = |evals: u64| -> bool {
-            if max_evals.is_some_and(|me| evals >= me) {
-                return true;
-            }
-            time_expired()
-        };
         let has_depend = !model.depend_table_sizes.is_empty();
+        let tier_floor = (unit_count == 1).then(|| compute_tier_floors(model));
+        let lr_penalties = last_resort_penalties(model);
+        let mut gb = GreedyBudget::new(budget, start);
+        let mut evaluations: u64 = 0;
+        let mut used_sampling = false;
+        let mut seen_stamp: Vec<u32> = if model.num_targets() > WINDOW_THRESHOLD {
+            vec![0u32; model.num_targets()]
+        } else {
+            Vec::new()
+        };
+        let mut current_stamp: u32 = 0;
 
         let mut anchored: Vec<usize> = Vec::with_capacity(units.len());
         let mut repair: Vec<usize> = Vec::new();
         let mut pending: Vec<usize> = Vec::new();
 
         // Phase 1: Home-Anchor (0 moves spent).
-        for (idx, &u) in units.iter().enumerate() {
-            if max_evals.is_some_and(|me| evaluations >= me)
-                || ((idx == 0 || (idx & 255) == 0) && time_expired())
-            {
-                hit_budget = true;
-                break;
-            }
+        for &u in &units {
             if let Some(init_t) = model.initial_assignment[u] {
+                if gb.check(evaluations) {
+                    repair.push(u);
+                    continue;
+                }
                 evaluations += 1;
                 if !model.drained[init_t]
                     && model.is_statically_eligible(u, init_t)
                     && state.fast_can_place(model, u, init_t)
+                    && (unit_count != 1 || !has_depend || state.depend_ok_if_placed(model, u, init_t))
                 {
                     state.place(model, u, init_t);
                     anchored.push(u);
@@ -687,51 +1264,72 @@ impl GreedyEngine {
             }
         }
 
-        // If Depend constraints exist, retry deferred home-anchors once now that providers placed
-        // later in `units` are present on their home scopes (still 0 moves).
-        if !hit_budget && has_depend && !repair.is_empty() {
-            let mut still_repair = Vec::with_capacity(repair.len());
-            for (idx, u) in repair.into_iter().enumerate() {
-                if max_evals.is_some_and(|me| evaluations >= me)
-                    || ((idx & 255) == 0 && time_expired())
-                {
-                    hit_budget = true;
+        // If Depend constraints exist, retry deferred home-anchors in a fixed-point loop until no
+        // further unit anchors (handles multi-level dependency chains like a -> b -> c -> d at 0 moves).
+        if has_depend && !repair.is_empty() && !gb.hit {
+            let mut progress = true;
+            while progress && !repair.is_empty() && !gb.hit {
+                progress = false;
+                let mut still_repair = Vec::with_capacity(repair.len());
+                for u in repair {
+                    if gb.check(evaluations) {
+                        still_repair.push(u);
+                        continue;
+                    }
+                    if let Some(init_t) = model.initial_assignment[u]
+                        && !model.drained[init_t]
+                        && model.is_statically_eligible(u, init_t)
+                    {
+                        evaluations += 1;
+                        if state.fast_can_place(model, u, init_t)
+                            && (unit_count != 1
+                                || !has_depend
+                                || state.depend_ok_if_placed(model, u, init_t))
+                        {
+                            state.place(model, u, init_t);
+                            anchored.push(u);
+                            progress = true;
+                            continue;
+                        }
+                    }
                     still_repair.push(u);
-                    break;
                 }
-                if let Some(init_t) = model.initial_assignment[u]
-                    && !model.drained[init_t]
-                    && model.is_statically_eligible(u, init_t)
-                    && state.fast_can_place(model, u, init_t)
-                {
-                    evaluations += 1;
-                    state.place(model, u, init_t);
-                    anchored.push(u);
-                } else {
-                    still_repair.push(u);
-                }
+                repair = still_repair;
             }
-            repair = still_repair;
         }
 
         let mut cand_delta = vec![0.0; num_tiers];
         let mut best_score = vec![0.0; num_tiers];
         let mut cur_score = vec![0.0; num_tiers];
 
-        // Phase 2: Feasibility Repair (`repair` first, then `pending`).
-        if !hit_budget {
-            for (step, u) in repair.into_iter().chain(pending).enumerate() {
-                if max_evals.is_some_and(|me| evaluations >= me)
-                    || ((step == 0 || (step & 255) == 0) && time_expired())
-                {
-                    hit_budget = true;
+        // Phase 2: Feasibility Repair (`repair` first, then `pending`), with fixed-point retry
+        // when `Depend` constraints are active.
+        let mut phase2_units: Vec<usize> = repair.into_iter().chain(pending).collect();
+        let mut phase2_deferred: Vec<usize> = Vec::new();
+        let mut phase2_step = 0usize;
+
+        while !phase2_units.is_empty() && !gb.hit {
+            let mut placed_in_pass = 0usize;
+            phase2_deferred.clear();
+
+            for u in phase2_units.drain(..) {
+                if (phase2_step & 63) == 0 {
+                    gb.check_now(evaluations);
+                }
+                if gb.hit {
                     break;
                 }
+                let step = phase2_step;
+                phase2_step += 1;
+
                 let mut best_target: Option<usize> = None;
-                let mut best_rescued: usize = 0;
                 let elig = model.eligible_targets_for(u);
-                let use_window = elig.len() > 512;
-                let window_len = if use_window { 128 } else { elig.len() };
+                let use_window = elig.len() > WINDOW_THRESHOLD;
+                if use_window {
+                    used_sampling = true;
+                    advance_stamp(&mut current_stamp, &mut seen_stamp);
+                }
+                let window_len = if use_window { WINDOW_LEN } else { elig.len() };
                 let stride = if use_window {
                     (elig.len() / window_len).max(1)
                 } else {
@@ -746,180 +1344,158 @@ impl GreedyEngine {
                 let mut eval_target = |t: usize,
                                        state: &mut AssignmentState,
                                        best_target: &mut Option<usize>,
-                                       best_rescued: &mut usize,
                                        best_score: &mut [f64],
-                                       hit_budget: &mut bool|
-                 -> bool {
-                    if max_evals.is_some_and(|me| evaluations >= me) {
-                        *hit_budget = true;
-                        return false;
+                                       gb: &mut GreedyBudget|
+                 -> Option<bool> {
+                    if use_window {
+                        if seen_stamp[t] == current_stamp {
+                            return Some(false);
+                        }
+                        seen_stamp[t] = current_stamp;
+                    }
+                    if gb.check(evaluations) {
+                        return None;
                     }
                     evaluations += 1;
-                    if !state.fast_can_place(model, u, t) {
-                        return true;
+                    if !state.fast_can_place(model, u, t)
+                        || (unit_count == 1
+                            && has_depend
+                            && !state.depend_ok_if_placed(model, u, t))
+                    {
+                        return Some(false);
                     }
-                    if model.has_non_separable_goals {
-                        state.place(model, u, t);
-                        state.evaluate_dense(model, &mut cur_score);
-                        state.unplace(model, u);
-                    } else {
-                        state.delta_place_separable(model, u, t, &mut cand_delta);
-                        for k in 0..num_tiers {
-                            cur_score[k] = state.separable_scores[k] + cand_delta[k];
-                        }
-                    }
-                    let rescued = if has_depend {
-                        depend_rescued_count(model, state, u, t)
-                    } else {
-                        0
-                    };
+                    eval_atomic_score(model, state, u, t, &mut cand_delta, &mut cur_score);
                     let is_better = match *best_target {
                         None => true,
-                        Some(bt) => match rescued.cmp(best_rescued) {
-                            Ordering::Greater => true,
-                            Ordering::Less => false,
-                            Ordering::Equal => match cmp_dense_lex(&cur_score, best_score) {
-                                Ordering::Less => true,
-                                Ordering::Greater => false,
-                                Ordering::Equal => t < bt,
-                            },
+                        Some(bt) => match cmp_for_greedy(
+                            &cur_score,
+                            best_score,
+                            tier_floor.as_deref(),
+                        ) {
+                            Ordering::Less => true,
+                            Ordering::Greater => false,
+                            Ordering::Equal => t < bt,
                         },
                     };
                     if is_better {
                         *best_target = Some(t);
-                        *best_rescued = rescued;
                         best_score.copy_from_slice(&cur_score);
                     }
-                    true
+                    Some(true)
                 };
 
                 if use_window {
+                    let mut stopped = false;
                     if let Some(init_t) = model.initial_assignment[u]
                         && model.is_statically_eligible(u, init_t)
+                        && eval_target(init_t, state, &mut best_target, &mut best_score, &mut gb)
+                            .is_none()
                     {
-                        eval_target(
-                            init_t,
-                            state,
-                            &mut best_target,
-                            &mut best_rescued,
-                            &mut best_score,
-                            &mut hit_budget,
-                        );
+                        stopped = true;
                     }
-                    for &(aff_t, _) in &model.unit_affinity_sparse[u] {
-                        if hit_budget {
-                            break;
-                        }
-                        if model.is_statically_eligible(u, aff_t) {
-                            eval_target(
-                                aff_t,
-                                state,
-                                &mut best_target,
-                                &mut best_rescued,
-                                &mut best_score,
-                                &mut hit_budget,
-                            );
-                        }
-                    }
-                    for k in 0..window_len {
-                        if hit_budget {
-                            break;
-                        }
-                        let t = elig[(offset + k * stride) % elig.len()];
-                        eval_target(
-                            t,
-                            state,
-                            &mut best_target,
-                            &mut best_rescued,
-                            &mut best_score,
-                            &mut hit_budget,
-                        );
-                    }
-                    let need_depend_scan =
-                        has_depend && best_rescued == 0 && !state.depend_all_ok(model);
-                    if !hit_budget && (best_target.is_none() || need_depend_scan) {
-                        for &t in elig {
-                            if !eval_target(
-                                t,
-                                state,
-                                &mut best_target,
-                                &mut best_rescued,
-                                &mut best_score,
-                                &mut hit_budget,
-                            ) {
+                    if !stopped {
+                        for &(aff_t, _) in &model.unit_affinity_sparse[u] {
+                            if model.is_statically_eligible(u, aff_t)
+                                && eval_target(
+                                    aff_t,
+                                    state,
+                                    &mut best_target,
+                                    &mut best_score,
+                                    &mut gb,
+                                )
+                                .is_none()
+                            {
+                                stopped = true;
                                 break;
                             }
-                            if (!need_depend_scan && best_target.is_some())
-                                || (need_depend_scan && best_rescued > 0)
+                        }
+                    }
+                    if !stopped {
+                        for k in 0..window_len {
+                            let t = elig[(offset + k * stride) % elig.len()];
+                            if eval_target(t, state, &mut best_target, &mut best_score, &mut gb)
+                                .is_none()
                             {
+                                stopped = true;
                                 break;
+                            }
+                        }
+                    }
+                    if !stopped && best_target.is_none() {
+                        let mut preferred_found = 0usize;
+                        for i in 0..elig.len() {
+                            let t = elig[(offset + i) % elig.len()];
+                            match eval_target(t, state, &mut best_target, &mut best_score, &mut gb)
+                            {
+                                None => break,
+                                Some(true) => {
+                                    if lr_penalties.is_none_or(|p| p[t] <= EPSILON) {
+                                        preferred_found += 1;
+                                        if preferred_found >= FALLBACK_PREFERRED_CAP {
+                                            break;
+                                        }
+                                    }
+                                }
+                                Some(false) => {}
                             }
                         }
                     }
                 } else {
                     for &t in elig {
-                        if !eval_target(
-                            t,
-                            state,
-                            &mut best_target,
-                            &mut best_rescued,
-                            &mut best_score,
-                            &mut hit_budget,
-                        ) {
+                        if eval_target(t, state, &mut best_target, &mut best_score, &mut gb)
+                            .is_none()
+                        {
                             break;
                         }
                     }
                 }
 
-                if model.splittable[u] {
+                let try_split = model.splittable[u] && !gb.check(evaluations);
+                if try_split {
                     evaluations += 1;
-                    let split_opt = state.find_best_split(model, u);
-                    let pick_split = match (best_target, &split_opt) {
-                        (None, Some(_)) => true,
-                        (Some(_), Some((parts, split_delta))) => {
-                            if model.has_non_separable_goals {
-                                state.place_split(model, u, parts.clone());
-                                state.evaluate_dense(model, &mut cur_score);
-                                state.unplace_split(model, u);
-                            } else {
-                                for k in 0..num_tiers {
-                                    cur_score[k] = state.separable_scores[k] + split_delta[k];
-                                }
-                            }
-                            cmp_dense_lex(&cur_score, &best_score) == Ordering::Less
-                        }
-                        _ => false,
-                    };
-                    if pick_split && let Some((parts, _)) = split_opt {
-                        state.place_split(model, u, parts);
-                    } else if let Some(t) = best_target {
-                        state.place(model, u, t);
-                    }
-                } else if let Some(t) = best_target {
-                    state.place(model, u, t);
                 }
-
-                if hit_budget {
-                    break;
+                let placed_kind = place_unit_with_optional_split(
+                    model,
+                    state,
+                    u,
+                    best_target,
+                    &best_score,
+                    &mut cur_score,
+                    try_split,
+                );
+                if placed_kind.is_some() {
+                    placed_in_pass += 1;
+                } else if has_depend {
+                    phase2_deferred.push(u);
                 }
             }
+
+            if !has_depend || phase2_deferred.is_empty() || placed_in_pass == 0 || gb.hit {
+                break;
+            }
+            std::mem::swap(&mut phase2_units, &mut phase2_deferred);
         }
 
+        let placement_budget_hit = gb.hit;
+
         // Phase 3: Global Benefit-Ranked Move Selection via Lazy Max-Heap.
-        if !hit_budget
-            && !anchored.is_empty()
+        let single_anchored_locked = unit_count == 1
+            && anchored.len() == 1
+            && state.unit_to_target[first_u].is_some_and(|cur_t| {
+                churn_globally_exhausted(model, state)
+                    || !can_unit_leave_home(model, state, first_u, cur_t)
+            });
+
+        let mut phase3_heap_drained = true;
+        if !anchored.is_empty()
             && !churn_globally_exhausted(model, state)
-            && budget_exceeded(evaluations)
-        {
-            hit_budget = true;
-        }
-        if !hit_budget
-            && !anchored.is_empty()
-            && !churn_globally_exhausted(model, state)
+            && !single_anchored_locked
+            && !gb.check_now(evaluations)
         {
             let mut before_score = vec![0.0; num_tiers];
             let mut move_delta = vec![0.0; num_tiers];
             let mut best_delta = vec![0.0; num_tiers];
+            let mut best_cur_score = vec![0.0; num_tiers];
             let mut moved = vec![false; model.num_units()];
             let mut heap: BinaryHeap<RankedMove> = BinaryHeap::new();
             let mut version: u64 = 0;
@@ -927,8 +1503,10 @@ impl GreedyEngine {
             let mut evaluate_best_move = |u: usize,
                                           cur_t: usize,
                                           step_hint: usize,
+                                          prev_action: Option<&MoveAction>,
                                           state: &mut AssignmentState,
-                                          evaluations: &mut u64|
+                                          evaluations: &mut u64,
+                                          gb: &mut GreedyBudget|
              -> Option<(MoveAction, Vec<f64>)> {
                 if !can_unit_leave_home(model, state, u, cur_t) {
                     return None;
@@ -944,8 +1522,12 @@ impl GreedyEngine {
                 let mut best_action: Option<MoveAction> = None;
                 let mut best_atomic_t: Option<usize> = None;
                 let elig = model.eligible_targets_for(u);
-                let use_window = elig.len() > 512;
-                let window_len = if use_window { 128 } else { elig.len() };
+                let use_window = elig.len() > WINDOW_THRESHOLD;
+                if use_window {
+                    used_sampling = true;
+                    advance_stamp(&mut current_stamp, &mut seen_stamp);
+                }
+                let window_len = if use_window { WINDOW_LEN } else { elig.len() };
                 let stride = if use_window {
                     (elig.len() / window_len).max(1)
                 } else {
@@ -960,123 +1542,239 @@ impl GreedyEngine {
                 let mut consider_atomic = |t: usize,
                                            state: &mut AssignmentState,
                                            evaluations: &mut u64,
+                                           gb: &mut GreedyBudget,
                                            best_action: &mut Option<MoveAction>,
                                            best_atomic_t: &mut Option<usize>,
-                                           best_delta: &mut [f64]| {
+                                           best_delta: &mut [f64]|
+                 -> bool {
                     if t == cur_t {
-                        return;
+                        return true;
+                    }
+                    if use_window {
+                        if seen_stamp[t] == current_stamp {
+                            return true;
+                        }
+                        seen_stamp[t] = current_stamp;
+                    }
+                    if gb.check(*evaluations) {
+                        return false;
                     }
                     *evaluations += 1;
                     if !state.can_leave_scope(model, u, cur_t, t)
                         || !state.fast_can_place(model, u, t)
+                        || (unit_count == 1
+                            && has_depend
+                            && !state.depend_ok_if_placed(model, u, t))
                     {
-                        return;
+                        return true;
                     }
-                    if model.has_non_separable_goals {
-                        state.place(model, u, t);
-                        state.evaluate_dense(model, &mut cur_score);
-                        state.unplace(model, u);
-                    } else {
-                        state.delta_place_separable(model, u, t, &mut cand_delta);
-                        for k in 0..num_tiers {
-                            cur_score[k] = state.separable_scores[k] + cand_delta[k];
+                    eval_atomic_score(model, state, u, t, &mut cand_delta, &mut cur_score);
+                    let is_better = if let Some(tf) = tier_floor.as_deref() {
+                        if cmp_dense_lex_scale_aware(&cur_score, &before_score, tf)
+                            != Ordering::Less
+                        {
+                            return true;
                         }
-                    }
-                    for k in 0..num_tiers {
-                        move_delta[k] = cur_score[k] - before_score[k];
-                    }
-                    snap_delta_noise(&mut move_delta);
-                    if !is_strictly_improving(&move_delta) {
-                        return;
-                    }
-                    let is_better = match *best_atomic_t {
-                        None => true,
-                        Some(bt) => match cmp_dense_lex(&move_delta, best_delta) {
-                            Ordering::Less => true,
-                            Ordering::Greater => false,
-                            Ordering::Equal => t < bt,
-                        },
+                        for k in 0..num_tiers {
+                            let diff = cur_score[k] - before_score[k];
+                            let tol =
+                                1e-12 * cur_score[k].abs().max(before_score[k].abs()).max(tf[k]);
+                            move_delta[k] = if diff.abs() <= tol { 0.0 } else { diff };
+                        }
+                        match *best_atomic_t {
+                            None => true,
+                            Some(bt) => {
+                                match cmp_dense_lex_scale_aware(&cur_score, &best_cur_score, tf) {
+                                    Ordering::Less => true,
+                                    Ordering::Greater => false,
+                                    Ordering::Equal => t < bt,
+                                }
+                            }
+                        }
+                    } else {
+                        for k in 0..num_tiers {
+                            move_delta[k] = cur_score[k] - before_score[k];
+                        }
+                        snap_delta_noise(&mut move_delta);
+                        if !is_strictly_improving(&move_delta) {
+                            return true;
+                        }
+                        match *best_atomic_t {
+                            None => true,
+                            Some(bt) => match cmp_dense_lex(&move_delta, best_delta) {
+                                Ordering::Less => true,
+                                Ordering::Greater => false,
+                                Ordering::Equal => t < bt,
+                            },
+                        }
                     };
                     if is_better {
                         *best_atomic_t = Some(t);
                         *best_action = Some(MoveAction::Atomic(t));
                         best_delta.copy_from_slice(&move_delta);
+                        best_cur_score.copy_from_slice(&cur_score);
                     }
+                    true
                 };
 
                 if use_window {
-                    for &(aff_t, _) in &model.unit_affinity_sparse[u] {
-                        if model.is_statically_eligible(u, aff_t) {
-                            consider_atomic(
-                                aff_t,
+                    let mut keep_going = true;
+                    // On lazy re-evaluation, always re-check the previously winning target(s)
+                    // so a valid improving move is never dropped when the strided window rotates.
+                    if let Some(prev) = prev_action {
+                        match prev {
+                            MoveAction::Atomic(prev_t) => {
+                                if model.is_statically_eligible(u, *prev_t) {
+                                    keep_going = consider_atomic(
+                                        *prev_t,
+                                        state,
+                                        evaluations,
+                                        gb,
+                                        &mut best_action,
+                                        &mut best_atomic_t,
+                                        &mut best_delta,
+                                    );
+                                }
+                            }
+                            MoveAction::Split(prev_parts) => {
+                                for &(pt, _) in prev_parts {
+                                    if model.is_statically_eligible(u, pt)
+                                        && !consider_atomic(
+                                            pt,
+                                            state,
+                                            evaluations,
+                                            gb,
+                                            &mut best_action,
+                                            &mut best_atomic_t,
+                                            &mut best_delta,
+                                        )
+                                    {
+                                        keep_going = false;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if keep_going {
+                        for &(aff_t, _) in &model.unit_affinity_sparse[u] {
+                            if model.is_statically_eligible(u, aff_t)
+                                && !consider_atomic(
+                                    aff_t,
+                                    state,
+                                    evaluations,
+                                    gb,
+                                    &mut best_action,
+                                    &mut best_atomic_t,
+                                    &mut best_delta,
+                                )
+                            {
+                                keep_going = false;
+                                break;
+                            }
+                        }
+                    }
+                    if keep_going {
+                        for k in 0..window_len {
+                            let t = elig[(offset + k * stride) % elig.len()];
+                            if !consider_atomic(
+                                t,
                                 state,
                                 evaluations,
+                                gb,
                                 &mut best_action,
                                 &mut best_atomic_t,
                                 &mut best_delta,
-                            );
+                            ) {
+                                break;
+                            }
                         }
-                    }
-                    for k in 0..window_len {
-                        let t = elig[(offset + k * stride) % elig.len()];
-                        consider_atomic(
-                            t,
-                            state,
-                            evaluations,
-                            &mut best_action,
-                            &mut best_atomic_t,
-                            &mut best_delta,
-                        );
                     }
                 } else {
                     for &t in elig {
-                        consider_atomic(
+                        if !consider_atomic(
                             t,
                             state,
                             evaluations,
+                            gb,
                             &mut best_action,
                             &mut best_atomic_t,
                             &mut best_delta,
-                        );
+                        ) {
+                            break;
+                        }
                     }
                 }
 
-                if model.splittable[u] {
+                if model.splittable[u] && !gb.check(*evaluations) {
                     *evaluations += 1;
                     if let Some((parts, split_delta)) = state.find_best_split(model, u) {
-                        let dep_ok = if model.has_non_separable_goals
-                            || !model.depend_table_sizes.is_empty()
+                        let (parts, dep_ok) = if model.has_non_separable_goals
+                            || model.num_quotas > 0
+                            || has_depend
                         {
-                            state.place_split(model, u, parts.clone());
-                            let ok =
-                                model.depend_table_sizes.is_empty() || state.depend_all_ok(model);
+                            state.place_split(model, u, parts);
+                            let ok = !has_depend || state.depend_all_ok(model);
                             if ok {
                                 state.evaluate_dense(model, &mut cur_score);
                             }
-                            state.unplace_split(model, u);
-                            ok
+                            let parts = state.unplace_split(model, u).unwrap();
+                            (parts, ok)
                         } else {
-                            for k in 0..num_tiers {
-                                cur_score[k] = state.separable_scores[k] + split_delta[k];
+                            for ((c, &s), &d) in cur_score
+                                .iter_mut()
+                                .zip(state.separable_scores.iter())
+                                .zip(split_delta.iter())
+                            {
+                                *c = s + d;
                             }
-                            true
+                            (parts, true)
                         };
                         if dep_ok {
-                            for k in 0..num_tiers {
-                                move_delta[k] = cur_score[k] - before_score[k];
-                            }
-                            snap_delta_noise(&mut move_delta);
-                            if is_strictly_improving(&move_delta) {
-                                let pick_split = match best_action {
-                                    None => true,
-                                    Some(_) => {
-                                        cmp_dense_lex(&move_delta, &best_delta) == Ordering::Less
+                            let pick_split = if let Some(tf) = tier_floor.as_deref() {
+                                if cmp_dense_lex_scale_aware(&cur_score, &before_score, tf)
+                                    == Ordering::Less
+                                {
+                                    for k in 0..num_tiers {
+                                        let diff = cur_score[k] - before_score[k];
+                                        let tol = 1e-12
+                                            * cur_score[k]
+                                                .abs()
+                                                .max(before_score[k].abs())
+                                                .max(tf[k]);
+                                        move_delta[k] = if diff.abs() <= tol { 0.0 } else { diff };
                                     }
-                                };
-                                if pick_split {
-                                    best_action = Some(MoveAction::Split(parts));
-                                    best_delta.copy_from_slice(&move_delta);
+                                    match best_action {
+                                        None => true,
+                                        Some(_) => {
+                                            cmp_dense_lex_scale_aware(
+                                                &cur_score,
+                                                &best_cur_score,
+                                                tf,
+                                            ) == Ordering::Less
+                                        }
+                                    }
+                                } else {
+                                    false
                                 }
+                            } else {
+                                for k in 0..num_tiers {
+                                    move_delta[k] = cur_score[k] - before_score[k];
+                                }
+                                snap_delta_noise(&mut move_delta);
+                                is_strictly_improving(&move_delta)
+                                    && match best_action {
+                                        None => true,
+                                        Some(_) => {
+                                            cmp_dense_lex(&move_delta, &best_delta)
+                                                == Ordering::Less
+                                        }
+                                    }
+                            };
+                            if pick_split {
+                                best_action = Some(MoveAction::Split(parts));
+                                best_delta.copy_from_slice(&move_delta);
+                                best_cur_score.copy_from_slice(&cur_score);
                             }
                         }
                     }
@@ -1088,17 +1786,17 @@ impl GreedyEngine {
 
             // Initial global ranking pass over all anchored units.
             for (idx, &u) in anchored.iter().enumerate() {
-                if (idx == 0 || (idx & 63) == 0 || max_evals.is_some())
-                    && budget_exceeded(evaluations)
-                {
-                    hit_budget = true;
+                if (idx & 63) == 0 && gb.check_now(evaluations) {
+                    break;
+                }
+                if gb.hit {
                     break;
                 }
                 let Some(cur_t) = state.unit_to_target[u] else {
                     continue;
                 };
                 if let Some((action, delta)) =
-                    evaluate_best_move(u, cur_t, idx, state, &mut evaluations)
+                    evaluate_best_move(u, cur_t, idx, None, state, &mut evaluations, &mut gb)
                 {
                     heap.push(RankedMove {
                         u,
@@ -1115,10 +1813,16 @@ impl GreedyEngine {
             let max_revals_per_commit: usize = if model.has_splittable_units { 8 } else { 24 };
 
             while !churn_globally_exhausted(model, state) && !heap.is_empty() {
-                if budget_exceeded(evaluations) {
-                    hit_budget = true;
+                // Allow committing a heap-top move that was already freshly verified at the
+                // current `version` (0 extra evaluations), but stop if re-evaluation is needed
+                // and budget is exhausted.
+                if let Some(top) = heap.peek()
+                    && top.version != version
+                    && gb.check_now(evaluations)
+                {
                     break;
                 }
+
                 let mut best_fresh: Option<RankedMove> = None;
                 let mut revals = 0usize;
 
@@ -1158,16 +1862,21 @@ impl GreedyEngine {
                         break;
                     }
 
-                    if budget_exceeded(evaluations) {
-                        hit_budget = true;
+                    if gb.check_now(evaluations) {
                         heap.push(entry);
                         break;
                     }
 
                     revals += 1;
-                    if let Some((new_action, new_delta)) =
-                        evaluate_best_move(entry.u, cur_t, version as usize, state, &mut evaluations)
-                    {
+                    if let Some((new_action, new_delta)) = evaluate_best_move(
+                        entry.u,
+                        cur_t,
+                        version as usize,
+                        Some(&entry.action),
+                        state,
+                        &mut evaluations,
+                        &mut gb,
+                    ) {
                         let fresh = RankedMove {
                             u: entry.u,
                             action: new_action,
@@ -1202,49 +1911,54 @@ impl GreedyEngine {
                 moved[winner.u] = true;
                 version += 1;
             }
+            phase3_heap_drained = heap.is_empty();
         }
 
-        let decisions = if explain {
-            units
-                .iter()
-                .map(|&u| {
-                    let chosen = if let Some(t) = state.unit_to_target[u] {
-                        Some(model.target_names[t].clone())
-                    } else if let Some(parts) = state.unit_splits.get(&u) {
-                        Some(
-                            parts
-                                .iter()
-                                .map(|&(t, f)| format!("{}({:.2})", model.target_names[t], f))
-                                .collect::<Vec<_>>()
-                                .join("+"),
-                        )
-                    } else {
-                        None
-                    };
-                    let candidates = if chosen.is_none() {
-                        (0..model.num_targets())
-                            .map(|t| CandidateReport {
-                                target: model.target_names[t].clone(),
-                                feasible: false,
-                                score: None,
-                                rejection_reasons: state.check_place(model, u, t),
-                            })
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
-                    UnitDecision {
-                        unit: model.unit_names[u].clone(),
-                        chosen,
-                        candidates,
-                    }
-                })
-                .collect()
+        // Capture optimality proof before explanation generation so `--explain` never alters
+        // `SolveStatus` when explanation evaluation exhausts the remaining budget.
+        let single_unit_exhausted = if unit_count == 1
+            && !model.splittable[first_u]
+            && (!has_depend || state.depend_all_ok(model))
+        {
+            if anchored.is_empty() {
+                !used_sampling && !gb.hit
+            } else if single_anchored_locked {
+                !gb.hit
+            } else {
+                !used_sampling && !gb.hit && phase3_heap_drained
+            }
         } else {
-            Vec::new()
+            false
         };
 
-        (evaluations, decisions, hit_budget)
+        let mut decisions = Vec::new();
+        if explain && !gb.check_now(evaluations) {
+            decisions.reserve(units.len());
+            for (idx, &u) in units.iter().enumerate() {
+                if (idx & 63) == 0 && gb.check_now(evaluations) {
+                    break;
+                }
+                if gb.hit {
+                    break;
+                }
+                decisions.push(build_churn_rebalance_decision(
+                    model,
+                    state,
+                    u,
+                    idx,
+                    (&mut cand_delta, &mut cur_score),
+                    &mut evaluations,
+                    &mut gb,
+                ));
+            }
+        }
+
+        SeedOutcome {
+            evaluations,
+            decisions,
+            single_unit_exhausted,
+            budget_hit: placement_budget_hit,
+        }
     }
 }
 
@@ -1257,18 +1971,10 @@ impl Solver for GreedyEngine {
         let start = Instant::now();
         let mut state = model.initial_state_for_solving();
         let units = model.units_to_place();
-        let unit_count = units.len();
-        let first_u = units.first().copied();
         let explain = budget.should_explain(model);
 
-        let (evaluations, decisions, hit_budget) = Self::seed_state_with_budget(
-            model,
-            &mut state,
-            units,
-            explain,
-            Some(&budget),
-            Some(start),
-        );
+        let outcome =
+            Self::seed_state_inner(model, &mut state, units, explain, Some(&budget), Some(start));
 
         let mut assignments = BTreeMap::new();
         for (u, assigned) in state.unit_to_target.iter().enumerate() {
@@ -1290,30 +1996,19 @@ impl Solver for GreedyEngine {
             );
         }
 
-        let proved_optimal = !hit_budget
-            && match first_u {
-                None => true,
-                Some(u) => {
-                    unit_count == 1
-                        && !model.splittable[u]
-                        && model.eligible_targets_for(u).len() <= 512
-                        && !(model.damping_min_improvement > 0.0 && model.num_tiers() > 1)
-                }
-            };
-
         let stats = SolveStats {
             engine: self.name().to_string(),
             elapsed_micros: start.elapsed().as_micros(),
-            evaluations,
+            evaluations: outcome.evaluations,
         };
 
         Ok(verify_and_build_solution_with_splits(
             model,
             assignments,
             split_assignments,
-            proved_optimal,
+            outcome.single_unit_exhausted,
             Explanation {
-                decisions,
+                decisions: outcome.decisions,
                 damping_note: None,
             },
             stats,
@@ -1699,131 +2394,260 @@ mod tests {
         }
     }
 
-    fn cpu_cap_spec() -> ConstraintSpec {
-        ConstraintSpec::Capacity {
-            resource: "cpu".to_string(),
-            max_utilization: Some(1.0),
-            max_absolute: None,
-            scope: None,
-            transient: false,
+    #[test]
+    fn single_unit_provider_respects_pinned_dependent_in_both_modes() {
+        // Pinned dependent `dep` (group svc=app) on t0 (zone=a) requires svc=db in zone=a.
+        // Single movable provider `prov` (svc=db) strongly prefers t1 (zone=b).
+        // Both seed_state_inner and seed_state_churn_rebalance must place `prov` on t0 as Optimal
+        // (never picking t1 and returning false Infeasible).
+        for (with_churn, explain) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut b = Problem::builder()
+                .mode(if with_churn {
+                    SolveMode::Rebalance
+                } else {
+                    SolveMode::PlacePending
+                })
+                .target("t0")
+                .capacity([("cpu", 10.0)])
+                .scope("zone", "a")
+                .done()
+                .target("t1")
+                .capacity([("cpu", 10.0)])
+                .scope("zone", "b")
+                .done()
+                .unit("dep")
+                .demand([("cpu", 1.0)])
+                .group("svc", "app")
+                .assigned("t0")
+                .pinned(true)
+                .done();
+            let mut prov_b = b
+                .unit("prov")
+                .demand([("cpu", 1.0)])
+                .group("svc", "db")
+                .prefer_target("t1", 100.0);
+            if with_churn {
+                prov_b = prov_b.assigned("t1");
+            }
+            b = prov_b
+                .done()
+                .capacity_limit("cpu", 1.0)
+                .constraint(ConstraintSpec::Depend {
+                    group: "svc".to_string(),
+                    scope: "zone".to_string(),
+                    dependencies: vec![("app".to_string(), "db".to_string())],
+                })
+                .goal(GoalSpec::affinity().priority(0));
+            if with_churn {
+                b = b.max_churn(Some(1), None);
+            }
+            let p = b.build();
+            let sol = GreedyEngine
+                .solve(&p, Budget::default().with_explanations(explain))
+                .unwrap();
+            assert_eq!(
+                sol.status,
+                SolveStatus::Optimal,
+                "with_churn={with_churn} explain={explain}: status={:?}, viols={:?}",
+                sol.status,
+                sol.violations
+            );
+            assert_eq!(sol.assignments["prov"], "t0");
+            assert!(sol.violations.is_empty());
         }
     }
 
     #[test]
-    fn greedy_budget_expiry_never_reports_optimal_on_single_unit_max_churn() {
-        let problem = Problem::builder()
+    fn single_unit_small_scale_squares_finds_true_optimum() {
+        // cap = 100_000, dem = 1.0: stacking on t0 gives 4e-10, splitting onto t1 gives 2e-10
+        // (diff 2e-10 < EPSILON = 1e-9). Must still pick t1 and return Optimal in both modes.
+        for with_churn in [false, true] {
+            let mut b = Problem::builder()
+                .mode(if with_churn {
+                    SolveMode::Rebalance
+                } else {
+                    SolveMode::PlacePending
+                })
+                .target("t0")
+                .capacity([("cpu", 100_000.0)])
+                .done()
+                .target("t1")
+                .capacity([("cpu", 100_000.0)])
+                .done()
+                .unit("u0")
+                .demand([("cpu", 1.0)])
+                .assigned("t0")
+                .pinned(true)
+                .done();
+            let mut u1_b = b.unit("u1").demand([("cpu", 1.0)]);
+            if with_churn {
+                u1_b = u1_b.assigned("t0");
+            }
+            b = u1_b
+                .done()
+                .capacity_limit("cpu", 1.0)
+                .goal(GoalSpec::balance("cpu", BalanceFormula::Squares).priority(0));
+            if with_churn {
+                b = b.max_churn(Some(1), None);
+            }
+            let p = b.build();
+            let sol = GreedyEngine.solve(&p, Budget::default()).unwrap();
+            assert_eq!(sol.status, SolveStatus::Optimal);
+            assert_eq!(sol.assignments["u1"], "t1");
+        }
+    }
+
+    #[test]
+    fn explain_over_512_targets_has_zero_observer_effect_under_tight_budget() {
+        let mut b = Problem::builder().mode(SolveMode::Rebalance);
+        for t in 0..600 {
+            b = b
+                .target(format!("t{t:03}"))
+                .capacity([("cpu", 10.0)])
+                .done();
+        }
+        // Overlapping init_t, affinity target, and strided window target t000 + tight eval cap.
+        for u in 0..5 {
+            b = b
+                .unit(format!("u{u}"))
+                .demand([("cpu", 1.0)])
+                .assigned("t000")
+                .prefer_target("t000", 1.0)
+                .prefer_target("t004", 2.0)
+                .done();
+        }
+        let p = b
+            .capacity_limit("cpu", 1.0)
+            .goal(GoalSpec::affinity().priority(0))
+            .goal(GoalSpec::balance("cpu", BalanceFormula::Squares).priority(1))
+            .build();
+        let model = CompiledModel::compile(p).unwrap();
+
+        let sol_no = GreedyEngine
+            .solve_compiled(
+                &model,
+                Budget {
+                    max_evaluations: Some(40),
+                    ..Budget::default()
+                }
+                .with_explanations(false),
+            )
+            .unwrap();
+        let sol_yes = GreedyEngine
+            .solve_compiled(
+                &model,
+                Budget {
+                    max_evaluations: Some(40),
+                    ..Budget::default()
+                }
+                .with_explanations(true),
+            )
+            .unwrap();
+        assert_eq!(sol_no.stats.evaluations, sol_yes.stats.evaluations);
+        assert_eq!(sol_no.assignments, sol_yes.assignments);
+        assert_eq!(sol_no.status, sol_yes.status);
+    }
+
+    #[test]
+    fn churn_rebalance_explain_honors_budget_window_and_unit_specific_depend() {
+        // 1. Over 512 targets: explain window caps candidates to <= WINDOW_LEN (128) and stops on budget.
+        let mut b = Problem::builder().mode(SolveMode::Rebalance);
+        for t in 0..600 {
+            b = b
+                .target(format!("t{t:03}"))
+                .capacity([("cpu", 10.0)])
+                .done();
+        }
+        b = b
+            .unit("u0")
+            .demand([("cpu", 1.0)])
+            .assigned("t000")
+            .done()
+            .capacity_limit("cpu", 1.0)
+            .max_churn(Some(1), None)
+            .goal(GoalSpec::balance("cpu", BalanceFormula::Squares).priority(0));
+        let p = b.build();
+        let sol = GreedyEngine
+            .solve(&p, Budget::millis(2000).with_explanations(true))
+            .unwrap();
+        assert_eq!(sol.explanation.decisions.len(), 1);
+        assert!(
+            sol.explanation.decisions[0].candidates.len() <= WINDOW_LEN,
+            "expected <= {WINDOW_LEN} sampled candidates, got {}",
+            sol.explanation.decisions[0].candidates.len()
+        );
+        let sol_tight = GreedyEngine
+            .solve(
+                &p,
+                Budget {
+                    max_evaluations: Some(5),
+                    ..Budget::default()
+                }
+                .with_explanations(true),
+            )
+            .unwrap();
+        assert!(
+            sol_tight.stats.evaluations <= 5,
+            "churn-rebalance explain must honor eval budget, got {}",
+            sol_tight.stats.evaluations
+        );
+
+        // 2. Unit-specific Depend attribution for split units in partial state with unrelated violation.
+        let p_dep = Problem::builder()
             .mode(SolveMode::Rebalance)
             .target("t0")
-            .capacity([("cpu", 10.0)])
-            .done()
-            .target("t1")
-            .capacity([("cpu", 10.0)])
-            .done()
-            .unit("u0")
-            .demand([("cpu", 2.0)])
-            .assigned("t0")
-            .prefer_target("t1", 50.0)
-            .done()
-            .constraint(cpu_cap_spec())
-            .constraint(ConstraintSpec::MaxChurn {
-                max_total_moves: Some(1),
-                max_moves_per_target: None,
-                max_moved_resource: None,
-            })
-            .goal(GoalSpec {
-                priority: 0,
-                weight: 1.0,
-                kind: GoalKind::Affinity,
-            })
-            .build();
-
-        let tight = Budget {
-            max_evaluations: Some(1),
-            ..Budget::default()
-        };
-        let sol = GreedyEngine.solve(&problem, tight).expect("solve");
-        assert_ne!(
-            sol.status,
-            SolveStatus::Optimal,
-            "budget-expired 1-unit MaxChurn run must NOT claim Optimal"
-        );
-    }
-
-    #[test]
-    fn greedy_rescues_pinned_depend_provider() {
-        let problem = Problem::builder()
-            .mode(SolveMode::PlacePending)
-            .target("t_a")
-            .capacity([("cpu", 10.0)])
+            .capacity([("cpu", 6.0)])
             .scope("zone", "a")
             .done()
-            .target("t_b")
-            .capacity([("cpu", 10.0)])
+            .target("t1")
+            .capacity([("cpu", 6.0)])
             .scope("zone", "b")
             .done()
-            .unit("app_pinned")
-            .demand([("cpu", 2.0)])
-            .group("role", "app")
-            .assigned("t_a")
+            .target("t2")
+            .capacity([("cpu", 10.0)])
+            .scope("zone", "c")
+            .done()
+            .unit("u_unrelated_dep")
+            .demand([("cpu", 1.0)])
+            .group("svc", "broken_app")
+            .assigned("t0")
             .pinned(true)
             .done()
-            .unit("db_movable")
-            .demand([("cpu", 2.0)])
-            .group("role", "db")
-            .prefer_target("t_b", 100.0)
-            .done()
-            .constraint(cpu_cap_spec())
-            .constraint(ConstraintSpec::Depend {
-                group: "role".to_string(),
-                scope: "zone".to_string(),
-                dependencies: vec![("app".to_string(), "db".to_string())],
-            })
-            .goal(GoalSpec {
-                priority: 0,
-                weight: 1.0,
-                kind: GoalKind::Affinity,
-            })
-            .build();
-
-        let sol = GreedyEngine.solve(&problem, Budget::default()).expect("solve");
-        assert!(
-            sol.violations.is_empty(),
-            "Greedy must rescue pinned Depend provider: violations={:?}",
-            sol.violations
-        );
-        assert_eq!(sol.assignments.get("db_movable").map(String::as_str), Some("t_a"));
-    }
-
-    #[test]
-    fn greedy_splittable_non_separable_compares_full_objective() {
-        // Non-separable goal `Balance::Max`: splitting a unit across two empty 10-cpu targets
-        // yields max util 0.4 instead of atomic 0.8 (whereas separable score is 0.0 for both).
-        let problem = Problem::builder()
-            .mode(SolveMode::PlacePending)
-            .target("t0")
-            .capacity([("cpu", 10.0)])
-            .done()
-            .target("t1")
-            .capacity([("cpu", 10.0)])
-            .done()
-            .unit("u0")
+            .unit("u_split")
             .demand([("cpu", 8.0)])
             .splittable(true)
             .done()
-            .constraint(cpu_cap_spec())
-            .goal(GoalSpec::balance("cpu", BalanceFormula::Max).priority(0))
+            .capacity_limit("cpu", 1.0)
+            .constraint(ConstraintSpec::Depend {
+                group: "svc".to_string(),
+                scope: "zone".to_string(),
+                dependencies: vec![("broken_app".to_string(), "missing_db".to_string())],
+            })
             .build();
-
-        for explain in [false, true] {
-            let sol = GreedyEngine
-                .solve(&problem, Budget::default().with_explanations(explain))
-                .expect("solve");
-            assert!(sol.violations.is_empty(), "violations={:?}", sol.violations);
-            assert!(
-                sol.objective.tiers.get(&0).copied().unwrap_or(1.0) <= 0.55,
-                "explain={explain}: expected split to reduce Balance::Max peak, got {:?}",
-                sol.objective
-            );
-        }
+        let model = CompiledModel::compile(p_dep).unwrap();
+        let mut state = model.initial_state_for_solving();
+        let u_split = model.unit_index["u_split"];
+        let t0 = model.target_index["t0"];
+        let t1 = model.target_index["t1"];
+        state.place_split(&model, u_split, vec![(t0, 0.5), (t1, 0.5)]);
+        let mut cd = vec![0.0; model.num_tiers()];
+        let mut cs = vec![0.0; model.num_tiers()];
+        let mut evals = 0u64;
+        let mut gb = GreedyBudget::new(None, None);
+        let dec = build_churn_rebalance_decision(
+            &model,
+            &mut state,
+            u_split,
+            0,
+            (&mut cd, &mut cs),
+            &mut evals,
+            &mut gb,
+        );
+        let t2_rep = dec.candidates.iter().find(|c| c.target == "t2").unwrap();
+        assert!(
+            t2_rep.feasible,
+            "unrelated Depend violation must not mark u_split -> t2 infeasible: {:?}",
+            t2_rep.rejection_reasons
+        );
     }
 }

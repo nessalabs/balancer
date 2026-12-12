@@ -1,6 +1,6 @@
 use crate::instance::CvrpInstance;
 
-/// Reusable zero-allocation workspace for exact Bellman Split (Prins 2004 / Vidal 2016).
+/// Reusable zero-allocation workspace for exact Bellman-Ford Split (Prins 2004).
 pub struct SplitWorkspace {
     pot: Vec<f64>,
     pred: Vec<usize>,
@@ -26,11 +26,15 @@ impl SplitWorkspace {
     ) {
         out_routes.clear();
         let n = tour.len();
-        if n == 0 {
+        if n == 0 || inst.capacity <= 0 {
             return;
         }
-        let cap = inst.capacity;
-        let max_load = if allow_overload { cap * 2 } else { cap };
+        let cap = inst.capacity as i64;
+        let max_load = if allow_overload {
+            cap.saturating_mul(2)
+        } else {
+            cap
+        };
 
         if self.pot.len() < n + 1 {
             self.pot.resize(n + 1, f64::INFINITY);
@@ -45,22 +49,22 @@ impl SplitWorkspace {
             if !base.is_finite() {
                 continue;
             }
-            let mut load = 0i32;
-            let mut dist_acc = 0i32;
+            let mut load: i64 = 0;
+            let mut dist_acc: i64 = 0;
             let mut prev_node = 0usize;
             for j in i..n {
                 let u = tour[j];
-                load += inst.demands[u];
+                load += inst.demands[u] as i64;
                 if j > i && load > max_load {
                     break;
                 }
                 if j == i {
-                    dist_acc = inst.d(0, u);
+                    dist_acc = inst.d_i64(0, u);
                 } else {
-                    dist_acc += inst.d(prev_node, u);
+                    dist_acc += inst.d_i64(prev_node, u);
                 }
                 prev_node = u;
-                let route_dist = (dist_acc + inst.d(u, 0)) as f64;
+                let route_dist = (dist_acc + inst.d_i64(u, 0)) as f64;
                 let excess = (load - cap).max(0) as f64;
                 let cand = base + route_dist + pen_cap * excess;
                 if cand < self.pot[j + 1] {

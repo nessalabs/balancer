@@ -3411,8 +3411,10 @@ fn verifier_rejects_unknown_target_unknown_unit_and_duplicate_atomic_split() {
         &BTreeMap::from([("u1".to_string(), "NO_SUCH_TARGET".to_string())]),
     );
     assert!(
-        v_bad_target.iter().any(|v| v.kind == "unknown_target"),
-        "expected unknown_target violation, got {v_bad_target:?}"
+        v_bad_target
+            .iter()
+            .any(|v| v.kind == "integrity" && v.detail.contains("unknown target")),
+        "expected unknown target integrity violation, got {v_bad_target:?}"
     );
 
     // Negative 2: unknown unit reference.
@@ -3421,8 +3423,10 @@ fn verifier_rejects_unknown_target_unknown_unit_and_duplicate_atomic_split() {
         &BTreeMap::from([("NO_SUCH_UNIT".to_string(), "t1".to_string())]),
     );
     assert!(
-        v_bad_unit.iter().any(|v| v.kind == "unknown_unit"),
-        "expected unknown_unit violation, got {v_bad_unit:?}"
+        v_bad_unit
+            .iter()
+            .any(|v| v.kind == "integrity" && v.detail.contains("unknown unit")),
+        "expected unknown unit integrity violation, got {v_bad_unit:?}"
     );
 
     let model = CompiledModel::compile(prob.clone()).unwrap();

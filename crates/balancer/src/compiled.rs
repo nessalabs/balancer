@@ -146,6 +146,210 @@ pub fn cmp_dense_lex_total(a: &[f64], b: &[f64]) -> Ordering {
     Ordering::Equal
 }
 
+/// Computes a per-tier additive magnitude floor estimating the scale of individual goal summands
+/// on each priority tier. Used with relative tolerance `1e-12 * max(|x|, |y|, floor[k])` so
+/// floating-point cancellation near `0.0` (e.g. `(-0.1) + (-0.2) + 0.3 ~= -5.55e-17`) is treated
+/// as an exact tie while genuine small-scale objectives (e.g. `Balance::Squares` with `cap=100_000`
+/// where `2e-10 < 4e-10`) remain cleanly distinguished.
+pub(crate) fn compute_tier_floors(model: &CompiledModel) -> Vec<f64> {
+    let mut floors = vec![0.0_f64; model.num_tiers()];
+    let nr = model.num_resources();
+    let nt = model.num_targets();
+    let nu = model.num_units();
+
+    let resource_stats = |ri: usize| -> (f64, f64, f64, f64, f64) {
+        let mut max_d = 0.0_f64;
+        let mut total_d = 0.0_f64;
+        for u in 0..nu {
+            let d = if model.unit_target_demand.is_some() {
+                let mut um = 0.0_f64;
+                for &t in model.eligible_targets_for(u) {
+                    um = um.max(model.demand_on(u, t, ri));
+                }
+                if let Some(init_t) = model.initial_assignment[u] {
+                    um = um.max(model.demand_on(u, init_t, ri));
+                }
+                um
+            } else {
+                model.demand(u, ri)
+            };
+            max_d = max_d.max(d);
+            total_d += d;
+        }
+        let mut min_cap = f64::INFINITY;
+        let mut max_cap = 0.0_f64;
+        let mut total_cap = 0.0_f64;
+        for t in 0..nt {
+            if model.drained[t] {
+                continue;
+            }
+            let c = model.target_capacity[t * nr + ri];
+            if c > 0.0 {
+                min_cap = min_cap.min(c);
+                max_cap = max_cap.max(c);
+                total_cap += c;
+            }
+        }
+        (max_d, total_d, min_cap, max_cap, total_cap)
+    };
+
+    for g in &model.goals {
+        if g.weight <= 0.0 {
+            continue;
+        }
+        let scale = match &g.kind {
+            CompiledGoalKind::LastResort { target_penalties } => target_penalties
+                .iter()
+                .copied()
+                .map(f64::abs)
+                .fold(0.0_f64, f64::max),
+            CompiledGoalKind::ReserveSpecialized { penalty, .. } => penalty.abs(),
+            CompiledGoalKind::ConsistentHash { key_ranks, .. } => {
+                if key_ranks.is_some() {
+                    nt.saturating_sub(1).max(1) as f64
+                } else {
+                    1.0
+                }
+            }
+            CompiledGoalKind::Affinity => model
+                .unit_affinity_sparse
+                .iter()
+                .flat_map(|v| v.iter().map(|&(_, s)| s.abs()))
+                .fold(0.0_f64, f64::max),
+            CompiledGoalKind::Balance {
+                resource_idx,
+                formula,
+            } => {
+                let (max_d, total_d, min_cap, _, total_cap) = resource_stats(*resource_idx);
+                let ratio = if nu.saturating_mul(nt) <= 10_000 {
+                    let mut r = 0.0_f64;
+                    for u in 0..nu {
+                        for &t in model.eligible_targets_for(u) {
+                            let c = model.target_capacity[t * nr + *resource_idx];
+                            if c > 0.0 {
+                                r = r.max(model.demand_on(u, t, *resource_idx) / c);
+                            }
+                        }
+                        if let Some(init_t) = model.initial_assignment[u]
+                            && !model.drained[init_t]
+                        {
+                            let c = model.target_capacity[init_t * nr + *resource_idx];
+                            if c > 0.0 {
+                                r = r.max(model.demand_on(u, init_t, *resource_idx) / c);
+                            }
+                        }
+                    }
+                    r
+                } else if min_cap.is_finite() && min_cap > 0.0 {
+                    max_d / min_cap
+                } else {
+                    0.0
+                };
+                let mean_ratio = if total_cap > 0.0 {
+                    total_d / total_cap
+                } else {
+                    0.0
+                };
+                match formula {
+                    BalanceFormula::Squares | BalanceFormula::Concentrate => ratio * ratio,
+                    BalanceFormula::Linear | BalanceFormula::Max => ratio.max(mean_ratio),
+                }
+            }
+            CompiledGoalKind::SoftCapacity { resource_idx } => {
+                let (max_d, _, _, max_cap, _) = resource_stats(*resource_idx);
+                let mut max_soft = 0.0_f64;
+                for t in 0..nt {
+                    if !model.drained[t] {
+                        max_soft = max_soft.max(model.target_soft_capacity[t * nr + *resource_idx]);
+                    }
+                }
+                max_d.max(max_soft).max(max_cap)
+            }
+            CompiledGoalKind::QuotaOverage => {
+                let mut max_lim = 0.0_f64;
+                for c in &model.constraints {
+                    if let CompiledConstraint::Quota {
+                        soft: true, limit, ..
+                    } = c
+                        && limit.is_finite()
+                    {
+                        max_lim = max_lim.max(*limit);
+                    }
+                }
+                max_lim.max(1.0)
+            }
+            CompiledGoalKind::PeakQuotaUtilization => {
+                let mut max_r = 0.0_f64;
+                for c in &model.constraints {
+                    if let CompiledConstraint::Quota {
+                        quota_idx,
+                        resource_idx,
+                        ..
+                    } = c
+                    {
+                        let inv_lim = model.quota_inv_limit[*quota_idx];
+                        if inv_lim > 0.0 {
+                            let inc = match resource_idx {
+                                Some(ri) => resource_stats(*ri).0,
+                                None => 1.0,
+                            };
+                            max_r = max_r.max(inc * inv_lim);
+                        }
+                    }
+                }
+                max_r
+            }
+            CompiledGoalKind::ResourceRatio {
+                resource_a,
+                resource_b,
+                target_ratio,
+            } => {
+                let (max_da, _, _, max_ca, _) = resource_stats(*resource_a);
+                let (max_db, _, _, max_cb, _) = resource_stats(*resource_b);
+                (*target_ratio * max_ca.max(max_da)).max(max_cb.max(max_db))
+            }
+            CompiledGoalKind::Pack => 1.0,
+            CompiledGoalKind::FixedCost => model
+                .target_fixed_cost
+                .iter()
+                .copied()
+                .map(f64::abs)
+                .fold(0.0_f64, f64::max),
+            CompiledGoalKind::MinimizeMovement => model
+                .stickiness
+                .iter()
+                .copied()
+                .map(|s| 1.0 + s)
+                .fold(1.0_f64, f64::max),
+            CompiledGoalKind::MovedResource { resource_idx } => resource_stats(*resource_idx).0,
+            CompiledGoalKind::DampingMoveCost { base_penalty } => model
+                .stickiness
+                .iter()
+                .copied()
+                .map(|s| *base_penalty + s)
+                .fold(*base_penalty, f64::max),
+        };
+        if scale.is_finite() && scale > 0.0 {
+            floors[g.tier_idx] += scale * g.weight;
+        }
+    }
+    floors
+}
+
+/// Scale-aware lexicographical comparison of dense tier-score slices using per-tier tolerance
+/// `1e-12 * max(|a[k]|, |b[k]|, tier_floor[k])`.
+#[inline]
+pub(crate) fn cmp_dense_lex_scale_aware(a: &[f64], b: &[f64], tier_floor: &[f64]) -> Ordering {
+    for (k, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+        let floor = tier_floor.get(k).copied().unwrap_or(0.0);
+        let tol = 1e-12 * x.abs().max(y.abs()).max(floor);
+        if (x - y).abs() > tol {
+            return x.total_cmp(&y);
+        }
+    }
+    Ordering::Equal
+}
+
 #[derive(Clone, Debug)]
 pub enum CompiledConstraint {
     Capacity {
@@ -157,6 +361,18 @@ pub enum CompiledConstraint {
         transient: bool,
         /// Precomputed per-target hard limit when `scope_key.is_none()`.
         target_limits: Vec<f64>,
+        /// Index into `AssignmentState::scoped_cap_used` when `scope_key.is_some()`.
+        scoped_cap_idx: Option<usize>,
+        /// Per-target dense scope ID when `scope_key.is_some()`.
+        target_scope_id: Vec<Option<usize>>,
+        /// Per-unit initial scope ID (`initial_assignment[u]`'s scope) when `scope_key.is_some() && transient`.
+        unit_init_scope_id: Vec<Option<usize>>,
+        /// Total capacity per dense scope ID when `scope_key.is_some()`.
+        scope_caps: Vec<f64>,
+        /// Precomputed hard limit per dense scope ID when `scope_key.is_some()`.
+        scope_limits: Vec<f64>,
+        /// Initial usage per dense scope ID when `scope_key.is_some() && transient`.
+        scope_transient_base: Vec<f64>,
     },
     Spread {
         label: String,
@@ -195,6 +411,9 @@ pub enum CompiledConstraint {
         num_scopes: usize,
         deps_of: Vec<Vec<usize>>,
         rev_deps_of: Vec<Vec<usize>>,
+        /// True for every group on the LHS of any dependency (including self-dependencies
+        /// `("A", "A")`), requiring targets to carry `scope_key`.
+        is_dep_holder: Vec<bool>,
     },
     Drain {
         target_mask: Vec<bool>,
@@ -234,15 +453,104 @@ pub enum CompiledConstraint {
 #[derive(Clone, Debug)]
 pub struct CompiledSplitSpec {
     pub max_parts: Option<usize>,
-    /// Effective minimum fraction per part (`max(min_fraction, max_r min_amount[r] / demand[r])`
-    /// when per-target `target_demand` overrides are absent; otherwise holds only `split.min_fraction`
-    /// and target-dependent minimums are enforced via `min_amounts`).
+    /// Minimum fraction lower bound per part (incorporates constant `min_amount / demand` when no
+    /// `target_demand` is present; callers with a target index should use [`Self::min_frac_on`]).
     pub min_fraction: f64,
-    /// Per-resource minimum absolute amounts `(resource_idx, min_amount)` enforced per split part
-    /// against `model.demand_on(u, t, resource_idx) * frac`.
-    pub min_amounts: Vec<(usize, f64)>,
+    /// Explicit `split.min_fraction` (`0.0` if unset).
+    pub raw_min_fraction: f64,
+    /// Positive `(resource_idx, min_amount)` requirements evaluated against `model.demand_on(u, t, r)`.
+    pub min_amount: Vec<(usize, f64)>,
     pub same_label: Option<String>,
     pub quantum_denominator: Option<u32>,
+}
+
+impl CompiledSplitSpec {
+    /// Computes the exact minimum feasible split fraction for unit `u` on target `t`, combining
+    /// `raw_min_fraction` and target-specific `min_amount[r] / demand_on(u, t, r)`.
+    /// Returns `f64::INFINITY` if `min_amount[r] > 0` while `demand_on(u, t, r) <= 0`.
+    #[inline]
+    pub fn min_frac_on(&self, model: &CompiledModel, u: usize, t: usize) -> f64 {
+        let mut mf = self.raw_min_fraction;
+        for &(ri, amt) in &self.min_amount {
+            if amt > 0.0 {
+                let dem = model.demand_on(u, t, ri);
+                if dem <= 0.0 {
+                    return f64::INFINITY;
+                }
+                let req = amt / dem;
+                if req > mf {
+                    mf = req;
+                }
+            }
+        }
+        mf
+    }
+}
+
+/// Collision-free structured key for deduplicating static `LabelExpr` eligibility groups.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+enum CanonicalLabelValue {
+    Bool(bool),
+    Int(i64),
+    FloatBits(u64),
+    String(String),
+    List(Vec<CanonicalLabelValue>),
+}
+
+impl CanonicalLabelValue {
+    fn from_value(v: &LabelValue) -> Self {
+        match v {
+            LabelValue::Bool(b) => Self::Bool(*b),
+            LabelValue::Int(i) => Self::Int(*i),
+            LabelValue::Float(f) => {
+                let bits = if f.is_nan() {
+                    f64::NAN.to_bits()
+                } else if *f == 0.0 {
+                    0.0_f64.to_bits()
+                } else {
+                    f.to_bits()
+                };
+                Self::FloatBits(bits)
+            }
+            LabelValue::String(s) => Self::String(s.clone()),
+            LabelValue::List(items) => Self::List(items.iter().map(Self::from_value).collect()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+enum CanonicalLabelOp {
+    Eq,
+    Ne,
+    Gte,
+    Lte,
+    In,
+    Exists,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+struct CanonicalLabelExpr {
+    label: String,
+    op: CanonicalLabelOp,
+    value: Option<CanonicalLabelValue>,
+}
+
+impl CanonicalLabelExpr {
+    fn from_expr(expr: &LabelExpr) -> Self {
+        let op = match expr.op {
+            LabelOp::Eq => CanonicalLabelOp::Eq,
+            LabelOp::Ne => CanonicalLabelOp::Ne,
+            LabelOp::Gte => CanonicalLabelOp::Gte,
+            LabelOp::Lte => CanonicalLabelOp::Lte,
+            LabelOp::In => CanonicalLabelOp::In,
+            LabelOp::Exists => CanonicalLabelOp::Exists,
+        };
+        Self {
+            label: expr.label.clone(),
+            op,
+            value: expr.value.as_ref().map(CanonicalLabelValue::from_value),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -269,8 +577,8 @@ pub enum CompiledGoalKind {
     /// Deduplicated Rendezvous (HRW) consistent hashing.
     ConsistentHash {
         unit_key_id: Vec<usize>,
-        /// Either precomputed `[unique_key][target]` rank (when `unique_keys * num_targets <= 2_000_000`),
-        /// or on-the-fly HRW score scaled to `[0, num_targets]` when the dense rank table would exceed 2M entries.
+        /// Either precomputed `[unique_key][target]` rank (when `unique_keys <= 2048`),
+        /// or on-the-fly normalized hash score when every unit has a unique key.
         key_ranks: Option<Vec<Vec<u32>>>,
         unique_keys: Vec<String>,
     },
@@ -360,6 +668,10 @@ pub struct CompiledModel {
     pub quota_inv_limit: Vec<f64>,
     pub has_hard_quotas: bool,
     pub has_scoped_capacity: bool,
+    /// `(num_scopes, transient)` for each scoped `Capacity` constraint.
+    pub scoped_cap_table_sizes: Vec<(usize, bool)>,
+    /// Indices into `constraints` of all scoped `Capacity` constraints.
+    pub scoped_cap_constraints: Vec<usize>,
     /// Indices into `constraints` of all hard (`!soft`) `Quota` constraints.
     pub hard_quota_constraints: Vec<usize>,
     /// Inverted index: `quotas_by_target[t]` holds indices into `constraints` for every `Quota`
@@ -535,13 +847,10 @@ impl CompiledModel {
                 let slot = t_idx * num_resources + r_idx;
                 target_capacity[slot] = cap;
                 target_soft_capacity[slot] = cap;
-                if cap > 1e-150 {
-                    let cap_sq = cap * cap;
-                    if cap_sq.is_finite() && cap_sq > 0.0 {
-                        let inv_sq = 1.0 / cap_sq;
-                        if inv_sq.is_finite() {
-                            target_cap_inv_sq[slot] = inv_sq;
-                        }
+                if cap > 0.0 {
+                    let inv_sq = 1.0 / (cap * cap);
+                    if inv_sq.is_finite() && inv_sq > 0.0 {
+                        target_cap_inv_sq[slot] = inv_sq;
                     }
                 }
             }
@@ -597,19 +906,20 @@ impl CompiledModel {
                     }
                 }
             }
-            if let Some(ref mut utd) = unit_target_demand {
-                for (t_name, res_map) in &spec.target_demand {
-                    let Some(&t_idx) = target_index.get(t_name) else {
-                        continue;
-                    };
+            for (t_name, res_map) in &spec.target_demand {
+                for (r_name, &dem) in res_map {
+                    if !dem.is_finite() || dem < 0.0 {
+                        return Err(CompileError::InvalidDemand {
+                            unit: u_name.clone(),
+                            resource: r_name.clone(),
+                            value: dem,
+                        });
+                    }
+                }
+                if let Some(ref mut utd) = unit_target_demand
+                    && let Some(&t_idx) = target_index.get(t_name)
+                {
                     for (r_name, &dem) in res_map {
-                        if !dem.is_finite() || dem < 0.0 {
-                            return Err(CompileError::InvalidDemand {
-                                unit: u_name.clone(),
-                                resource: r_name.clone(),
-                                value: dem,
-                            });
-                        }
                         if let Some(&r_idx) = resource_index.get(r_name) {
                             utd[(u_idx * num_targets + t_idx) * num_resources + r_idx] = dem;
                         }
@@ -650,7 +960,7 @@ impl CompiledModel {
                         detail: format!("unit '{u_name}' split.max_parts must be >= 1"),
                     });
                 }
-                let mut min_eff_frac = 0.0_f64;
+                let mut raw_min_frac = 0.0_f64;
                 if let Some(mf) = sp.and_then(|s| s.min_fraction) {
                     if !mf.is_finite() || mf <= 0.0 || mf > 1.0 {
                         return Err(CompileError::InvalidConstraint {
@@ -660,10 +970,10 @@ impl CompiledModel {
                             ),
                         });
                     }
-                    min_eff_frac = min_eff_frac.max(mf);
+                    raw_min_frac = mf;
                 }
-                let mut min_amounts: Vec<(usize, f64)> = Vec::new();
-                let has_unit_target_demand = !spec.target_demand.is_empty();
+                let mut min_eff_frac = raw_min_frac;
+                let mut compiled_min_amount: Vec<(usize, f64)> = Vec::new();
                 if let Some(min_amts) = sp.and_then(|s| s.min_amount.as_ref()) {
                     for (r_name, &amt) in min_amts {
                         if !amt.is_finite() || amt < 0.0 {
@@ -675,18 +985,15 @@ impl CompiledModel {
                             });
                         }
                         if amt > 0.0 {
-                            if let Some(&ri) = resource_index.get(r_name) {
-                                min_amounts.push((ri, amt));
-                                if !has_unit_target_demand {
-                                    let dem = unit_demand[u_idx * num_resources + ri];
-                                    if dem <= 0.0 {
-                                        min_eff_frac = 1.0;
-                                    } else {
-                                        min_eff_frac = min_eff_frac.max((amt / dem).min(1.0));
-                                    }
+                            let ri = resource_index[r_name];
+                            compiled_min_amount.push((ri, amt));
+                            if unit_target_demand.is_none() {
+                                let dem = unit_demand[u_idx * num_resources + ri];
+                                if dem <= 0.0 {
+                                    min_eff_frac = 1.0;
+                                } else {
+                                    min_eff_frac = min_eff_frac.max((amt / dem).min(1.0));
                                 }
-                            } else if !has_unit_target_demand {
-                                min_eff_frac = 1.0;
                             }
                         }
                     }
@@ -705,7 +1012,8 @@ impl CompiledModel {
                 unit_split[u_idx] = Some(CompiledSplitSpec {
                     max_parts,
                     min_fraction: min_eff_frac,
-                    min_amounts,
+                    raw_min_fraction: raw_min_frac,
+                    min_amount: compiled_min_amount,
                     same_label: sp.and_then(|s| s.same_label.clone()),
                     quantum_denominator,
                 });
@@ -866,6 +1174,7 @@ impl CompiledModel {
         let mut depend_table_sizes: Vec<usize> = Vec::new();
         let mut distinct_group_table_sizes: Vec<(usize, usize)> = Vec::new();
         let mut colocate_table_sizes: Vec<usize> = Vec::new();
+        let mut scoped_cap_table_sizes: Vec<(usize, bool)> = Vec::new();
         for c in &problem.constraints {
             match c {
                 ConstraintSpec::Capacity {
@@ -897,8 +1206,76 @@ impl CompiledModel {
                         });
                     }
                     let r_idx = resource_index[resource];
-                    let target_limits = if scope.is_none() {
-                        (0..num_targets)
+                    let (
+                        target_limits,
+                        scoped_cap_idx,
+                        target_scope_id,
+                        unit_init_scope_id,
+                        scope_caps,
+                        scope_limits,
+                        scope_transient_base,
+                    ) = if let Some(s_key) = scope {
+                        let mut scope_map: HashMap<String, usize> = HashMap::new();
+                        let mut t_scope_id: Vec<Option<usize>> = vec![None; num_targets];
+                        let mut s_caps: Vec<f64> = Vec::new();
+                        for (t_idx, ts) in target_scopes.iter().enumerate() {
+                            if let Some(s_val) = ts.get(s_key) {
+                                let sid = *scope_map.entry(s_val.clone()).or_insert_with(|| {
+                                    let id = s_caps.len();
+                                    s_caps.push(0.0);
+                                    id
+                                });
+                                t_scope_id[t_idx] = Some(sid);
+                                s_caps[sid] += target_capacity[t_idx * num_resources + r_idx];
+                            }
+                        }
+                        let num_scopes = s_caps.len();
+                        let s_limits: Vec<f64> = s_caps
+                            .iter()
+                            .map(|&cap| {
+                                let mut lim = f64::INFINITY;
+                                if let Some(u) = max_util {
+                                    lim = lim.min(cap * u);
+                                }
+                                if let Some(a) = max_absolute {
+                                    lim = lim.min(*a);
+                                }
+                                lim
+                            })
+                            .collect();
+                        let (u_init_scope, s_tr_base) = if *transient {
+                            let mut u_init_s: Vec<Option<usize>> = vec![None; num_units];
+                            let mut base = vec![0.0_f64; num_scopes];
+                            for (u_idx, &init_opt) in initial_assignment.iter().enumerate() {
+                                if let Some(init_t) = init_opt
+                                    && let Some(sid) = t_scope_id[init_t]
+                                {
+                                    u_init_s[u_idx] = Some(sid);
+                                    let dem = if let Some(ref utd) = unit_target_demand {
+                                        utd[(u_idx * num_targets + init_t) * num_resources + r_idx]
+                                    } else {
+                                        unit_demand[u_idx * num_resources + r_idx]
+                                    };
+                                    base[sid] += dem;
+                                }
+                            }
+                            (u_init_s, base)
+                        } else {
+                            (Vec::new(), Vec::new())
+                        };
+                        let sc_idx = scoped_cap_table_sizes.len();
+                        scoped_cap_table_sizes.push((num_scopes, *transient));
+                        (
+                            Vec::new(),
+                            Some(sc_idx),
+                            t_scope_id,
+                            u_init_scope,
+                            s_caps,
+                            s_limits,
+                            s_tr_base,
+                        )
+                    } else {
+                        let t_lims = (0..num_targets)
                             .map(|t| {
                                 let cap = target_capacity[t * num_resources + r_idx];
                                 let mut lim = f64::INFINITY;
@@ -910,9 +1287,16 @@ impl CompiledModel {
                                 }
                                 lim
                             })
-                            .collect()
-                    } else {
-                        Vec::new()
+                            .collect();
+                        (
+                            t_lims,
+                            None,
+                            Vec::new(),
+                            Vec::new(),
+                            Vec::new(),
+                            Vec::new(),
+                            Vec::new(),
+                        )
                     };
                     constraints.push(CompiledConstraint::Capacity {
                         resource_idx: r_idx,
@@ -922,6 +1306,12 @@ impl CompiledModel {
                         scope_key: scope.clone(),
                         transient: *transient,
                         target_limits,
+                        scoped_cap_idx,
+                        target_scope_id,
+                        unit_init_scope_id,
+                        scope_caps,
+                        scope_limits,
+                        scope_transient_base,
                     });
                 }
                 ConstraintSpec::Require {
@@ -973,13 +1363,13 @@ impl CompiledModel {
                         });
                     }
                     if let Some(min_s) = min_scopes
-                        && *min_s > 1
+                        && *min_s >= 1
                         && scope.is_none()
                         && on_target_label.is_none()
                     {
                         return Err(CompileError::InvalidConstraint {
                             kind: "spread",
-                            detail: "min_scopes > 1 requires `scope` or `on_target_label`"
+                            detail: "min_scopes >= 1 requires `scope` or `on_target_label`"
                                 .to_string(),
                         });
                     }
@@ -1162,9 +1552,11 @@ impl CompiledModel {
                     let num_scopes = scope_map.len();
                     let mut deps_of = vec![Vec::new(); num_groups];
                     let mut rev_deps_of = vec![Vec::new(); num_groups];
+                    let mut is_dep_holder = vec![false; num_groups];
                     for (dep_a, dep_b) in dependencies {
                         let ga = group_map[dep_a];
                         let gb = group_map[dep_b];
+                        is_dep_holder[ga] = true;
                         if ga != gb {
                             if !deps_of[ga].contains(&gb) {
                                 deps_of[ga].push(gb);
@@ -1185,6 +1577,7 @@ impl CompiledModel {
                         num_scopes,
                         deps_of,
                         rev_deps_of,
+                        is_dep_holder,
                     });
                 }
                 ConstraintSpec::Drain { targets } => {
@@ -1421,7 +1814,7 @@ impl CompiledModel {
         // per-unit unique predicates (e.g. flow-specific candidate pools) resolve in O(pool)
         // instead of O(U * T), while preserving ascending `t_idx` order and exact `LabelExpr::matches`
         // semantics for numeric/list values.
-        let mut sig_to_group: HashMap<String, usize> = HashMap::new();
+        let mut sig_to_group: HashMap<Vec<CanonicalLabelExpr>, usize> = HashMap::new();
         let mut elig_groups: Vec<Vec<usize>> = Vec::new();
         let mut elig_group_requires: Vec<Vec<LabelExpr>> = Vec::new();
         let mut unit_elig_group = Vec::with_capacity(num_units);
@@ -1441,10 +1834,10 @@ impl CompiledModel {
                 unit_elig_group.push(g_idx);
                 continue;
             }
-            let mut parts: Vec<String> = reqs.iter().map(|e| format!("{e:?}")).collect();
-            parts.sort();
-            parts.dedup();
-            let sig = format!("{parts:?}");
+            let mut sig: Vec<CanonicalLabelExpr> =
+                reqs.iter().map(CanonicalLabelExpr::from_expr).collect();
+            sig.sort();
+            sig.dedup();
             let g_idx = if let Some(&existing) = sig_to_group.get(&sig) {
                 existing
             } else {
@@ -1573,11 +1966,7 @@ impl CompiledModel {
             }
             damping_min_improvement = damping.min_improvement;
             let any_stickiness = stickiness.iter().any(|&s| s > 0.0);
-            let has_minimize_movement = problem
-                .goals
-                .iter()
-                .any(|g| matches!(g.kind, GoalKind::MinimizeMovement));
-            if damping.move_penalty > 0.0 || (any_stickiness && !has_minimize_movement) {
+            if damping.move_penalty > 0.0 || any_stickiness {
                 let p = damping
                     .penalty_priority
                     .unwrap_or_else(|| tier_set.iter().next_back().copied().unwrap_or(0));
@@ -1793,6 +2182,7 @@ impl CompiledModel {
         let mut non_quota_constraints: Vec<usize> = Vec::new();
         let mut churn_constraints: Vec<usize> = Vec::new();
         let mut hard_quota_constraints: Vec<usize> = Vec::new();
+        let mut scoped_cap_constraints: Vec<usize> = Vec::new();
         let mut total_unit_quota_entries: usize = 0;
         let mut has_hard_quotas = false;
         let mut has_scoped_capacity = false;
@@ -1807,9 +2197,9 @@ impl CompiledModel {
                     soft,
                     ..
                 } => {
-                    if limit.is_finite() && *limit > 1e-300 {
+                    if limit.is_finite() && *limit > 0.0 {
                         let inv = 1.0 / *limit;
-                        if inv.is_finite() {
+                        if inv.is_finite() && inv > 0.0 {
                             quota_inv_limit[*quota_idx] = inv;
                         }
                     }
@@ -1827,6 +2217,7 @@ impl CompiledModel {
                 CompiledConstraint::Capacity { scope_key, .. } => {
                     if scope_key.is_some() {
                         has_scoped_capacity = true;
+                        scoped_cap_constraints.push(ci);
                     }
                     non_quota_constraints.push(ci);
                 }
@@ -1900,6 +2291,8 @@ impl CompiledModel {
             quota_inv_limit,
             has_hard_quotas,
             has_scoped_capacity,
+            scoped_cap_table_sizes,
+            scoped_cap_constraints,
             hard_quota_constraints,
             quotas_by_target,
             quotas_by_unit,
@@ -2107,33 +2500,7 @@ impl CompiledModel {
 
     #[inline]
     pub fn is_statically_eligible(&self, u: usize, t: usize) -> bool {
-        let g = self.unit_elig_group[u];
-        if self.elig_group_requires[g].is_empty() {
-            return t < self.drained.len() && !self.drained[t];
-        }
-        self.elig_groups[g].binary_search(&t).is_ok()
-    }
-
-    /// Minimum feasible fraction for splittable unit `u` on target `t`, combining
-    /// `split.min_fraction` and per-target `split.min_amount` via `demand_on`.
-    /// Returns `f64::INFINITY` if target `t` has zero demand for a resource with positive `min_amount`.
-    #[inline]
-    pub fn min_split_fraction_on(&self, u: usize, t: usize) -> f64 {
-        let Some(ref sp) = self.unit_split[u] else {
-            return 0.0;
-        };
-        let mut mf = sp.min_fraction;
-        for &(ri, min_a) in &sp.min_amounts {
-            let dem = self.demand_on(u, t, ri);
-            if dem <= 0.0 {
-                return f64::INFINITY;
-            }
-            let req = min_a / dem;
-            if req > mf {
-                mf = req;
-            }
-        }
-        mf
+        self.eligible_targets_for(u).binary_search(&t).is_ok()
     }
 
     /// Returns the list of unit indices the solver is responsible for placing/moving.
@@ -2145,7 +2512,7 @@ impl CompiledModel {
                     Some(t) => !self.pinned[u] && self.drained[t],
                 },
                 SolveMode::Rebalance => {
-                    if self.pinned[u] {
+                    if self.pinned[u] && self.initial_assignment[u].is_some() {
                         return false;
                     }
                     if self.cooldown[u]
@@ -2309,8 +2676,12 @@ pub struct AssignmentState {
     pub quota_used: Vec<f64>,
     /// Per `Depend` constraint: flat `[group_id * num_scopes + scope_id]` active unit counts.
     pub depend_counts: Vec<Vec<u32>>,
-    /// Running O(1) count of placed dependent occupancies landing on a target lacking the `Depend` scope.
+    /// Running O(1) count of placed dependent-holder occupancies on targets missing `Depend.scope`.
     pub depend_missing_scope: usize,
+    /// Per scoped `Capacity` constraint: `[scope_id]` steady-state resource usage.
+    pub scoped_cap_used: Vec<Vec<f64>>,
+    /// Per scoped transient `Capacity` constraint: `[scope_id]` incoming demand from outside scope.
+    pub scoped_cap_transient_incoming: Vec<Vec<f64>>,
     /// Per `MaxDistinctGroups` constraint: flat `[loc_id * num_groups + group_id]` occupancy counts.
     pub distinct_group_counts: Vec<Vec<u32>>,
     /// Per `MaxDistinctGroups` constraint: `[loc_id]` count of distinct active groups.
@@ -2328,6 +2699,26 @@ pub struct AssignmentState {
     pub moved_resource: Vec<f64>,
     /// Running dense tier scores for all separable goals.
     pub separable_scores: Vec<f64>,
+}
+
+#[inline]
+fn clamp_tiny_neg(v: &mut f64) {
+    if *v < 0.0 && *v > -1e-9 {
+        *v = 0.0;
+    }
+}
+
+#[inline]
+fn unplaced_member_max_scopes(model: &CompiledModel, other_u: usize, min_s: usize) -> usize {
+    if model.splittable[other_u] {
+        model.unit_split[other_u]
+            .as_ref()
+            .and_then(|s| s.max_parts)
+            .unwrap_or(model.num_targets())
+            .min(min_s)
+    } else {
+        1
+    }
 }
 
 impl AssignmentState {
@@ -2366,6 +2757,16 @@ impl AssignmentState {
                 .map(|&sz| vec![0u32; sz])
                 .collect(),
             depend_missing_scope: 0,
+            scoped_cap_used: model
+                .scoped_cap_table_sizes
+                .iter()
+                .map(|&(ns, _)| vec![0.0; ns])
+                .collect(),
+            scoped_cap_transient_incoming: model
+                .scoped_cap_table_sizes
+                .iter()
+                .map(|&(ns, tr)| if tr { vec![0.0; ns] } else { Vec::new() })
+                .collect(),
             distinct_group_counts: model
                 .distinct_group_table_sizes
                 .iter()
@@ -2407,7 +2808,7 @@ impl AssignmentState {
     }
 
     #[inline]
-    fn is_unit_placed(&self, u: usize) -> bool {
+    pub(crate) fn is_unit_placed(&self, u: usize) -> bool {
         self.unit_to_target[u].is_some()
             || (!self.unit_splits.is_empty() && self.unit_splits.contains_key(&u))
     }
@@ -2425,6 +2826,19 @@ impl AssignmentState {
         u: usize,
         t: usize,
         frac: f64,
+        out: &mut [f64],
+    ) {
+        self.delta_place_part_separable_inner(model, u, t, frac, true, out);
+    }
+
+    #[inline]
+    fn delta_place_part_separable_inner(
+        &self,
+        model: &CompiledModel,
+        u: usize,
+        t: usize,
+        frac: f64,
+        include_quota_overage: bool,
         out: &mut [f64],
     ) {
         out.fill(0.0);
@@ -2454,7 +2868,7 @@ impl AssignmentState {
                         ranks[kid][t] as f64
                     } else {
                         let h = hrw_hash(&unique_keys[kid], &model.target_names[t]);
-                        (1.0 - (h as f64) / (u64::MAX as f64)) * (model.num_targets() as f64)
+                        1.0 - (h as f64) / (u64::MAX as f64)
                     };
                     base * frac
                 }
@@ -2466,28 +2880,34 @@ impl AssignmentState {
                     if model.drained[t] {
                         0.0
                     } else {
-                        let inv_sq = model.target_cap_inv_sq[t * nr + *resource_idx];
-                        if inv_sq > 0.0 {
+                        let slot = t * nr + *resource_idx;
+                        let inv_sq = model.target_cap_inv_sq[slot];
+                        let sq = if inv_sq > 0.0 {
                             let d = model.demand_on(u, t, *resource_idx) * frac;
-                            if d > 0.0 {
-                                let cur = self.target_used[t * nr + *resource_idx];
-                                let sq = d * (d + 2.0 * cur) * inv_sq;
-                                if matches!(
-                                    g.kind,
-                                    CompiledGoalKind::Balance {
-                                        formula: BalanceFormula::Concentrate,
-                                        ..
-                                    }
-                                ) {
-                                    -sq
-                                } else {
-                                    sq
-                                }
+                            let cur = self.target_used[slot];
+                            d * (d + 2.0 * cur) * inv_sq
+                        } else {
+                            let cap = model.target_capacity[slot];
+                            if cap > 0.0 {
+                                let d = model.demand_on(u, t, *resource_idx) * frac;
+                                let cur = self.target_used[slot];
+                                let u_before = cur / cap;
+                                let u_after = (cur + d) / cap;
+                                u_after * u_after - u_before * u_before
                             } else {
                                 0.0
                             }
+                        };
+                        if matches!(
+                            g.kind,
+                            CompiledGoalKind::Balance {
+                                formula: BalanceFormula::Concentrate,
+                                ..
+                            }
+                        ) {
+                            -sq
                         } else {
-                            0.0
+                            sq
                         }
                     }
                 }
@@ -2504,18 +2924,27 @@ impl AssignmentState {
                     }
                 }
                 CompiledGoalKind::QuotaOverage => {
-                    let mut ov_delta = 0.0;
-                    model.for_each_matching_quota(u, t, |quota_idx, resource_idx, limit, soft| {
-                        if soft {
-                            let inc = match resource_idx {
-                                Some(ri) => model.demand_on(u, t, ri) * frac,
-                                None => frac,
-                            };
-                            let cur = self.quota_used[quota_idx];
-                            ov_delta += (cur + inc - limit).max(0.0) - (cur - limit).max(0.0);
-                        }
-                    });
-                    ov_delta
+                    if !include_quota_overage {
+                        0.0
+                    } else {
+                        let mut ov_delta = 0.0;
+                        model.for_each_matching_quota(
+                            u,
+                            t,
+                            |quota_idx, resource_idx, limit, soft| {
+                                if soft {
+                                    let inc = match resource_idx {
+                                        Some(ri) => model.demand_on(u, t, ri) * frac,
+                                        None => frac,
+                                    };
+                                    let cur = self.quota_used[quota_idx];
+                                    ov_delta +=
+                                        (cur + inc - limit).max(0.0) - (cur - limit).max(0.0);
+                                }
+                            },
+                        );
+                        ov_delta
+                    }
                 }
                 CompiledGoalKind::PeakQuotaUtilization => 0.0,
                 CompiledGoalKind::ResourceRatio {
@@ -2583,6 +3012,71 @@ impl AssignmentState {
         }
     }
 
+    /// Computes exact joint separable tier deltas for placing splittable unit `u` across distinct
+    /// `parts = [(t, frac)]`, accumulating shared soft `QuotaOverage` increments across all parts
+    /// together so hinge overage matches sequential [`Self::place_split`] exactly.
+    fn delta_place_split_separable(
+        &self,
+        model: &CompiledModel,
+        u: usize,
+        parts: &[(usize, f64)],
+        out: &mut [f64],
+    ) {
+        out.fill(0.0);
+        let nt = model.num_tiers();
+        let has_quota_overage = model.num_quotas > 0
+            && model
+                .goals
+                .iter()
+                .any(|g| matches!(g.kind, CompiledGoalKind::QuotaOverage) && g.weight > 0.0);
+        let mut part_delta = vec![0.0; nt];
+        for &(t, frac) in parts {
+            self.delta_place_part_separable_inner(
+                model,
+                u,
+                t,
+                frac,
+                !has_quota_overage,
+                &mut part_delta,
+            );
+            for (acc, &v) in out.iter_mut().zip(part_delta.iter()) {
+                *acc += v;
+            }
+        }
+        if has_quota_overage {
+            let mut soft_adds: Vec<(usize, f64, f64)> = Vec::new();
+            for &(t, frac) in parts {
+                model.for_each_matching_quota(u, t, |quota_idx, resource_idx, limit, soft| {
+                    if soft {
+                        let inc = match resource_idx {
+                            Some(ri) => model.demand_on(u, t, ri) * frac,
+                            None => frac,
+                        };
+                        if inc > 0.0 {
+                            if let Some(entry) = soft_adds.iter_mut().find(|e| e.0 == quota_idx) {
+                                entry.1 += inc;
+                            } else {
+                                soft_adds.push((quota_idx, inc, limit));
+                            }
+                        }
+                    }
+                });
+            }
+            if !soft_adds.is_empty() {
+                let mut ov_delta = 0.0;
+                for (quota_idx, sum_inc, limit) in soft_adds {
+                    let cur = self.quota_used[quota_idx];
+                    ov_delta += (cur + sum_inc - limit).max(0.0) - (cur - limit).max(0.0);
+                }
+                for g in &model.goals {
+                    if matches!(g.kind, CompiledGoalKind::QuotaOverage) {
+                        out[g.tier_idx] += ov_delta * g.weight;
+                    }
+                }
+            }
+        }
+    }
+
     /// Computes exact separable tier deltas for placing unassigned `u` onto `t` in $O(D + |G|)$.
     #[inline]
     pub fn delta_place_separable(&self, model: &CompiledModel, u: usize, t: usize, out: &mut [f64]) {
@@ -2619,6 +3113,50 @@ impl AssignmentState {
         }
     }
 
+    #[inline]
+    fn update_scoped_capacity(
+        &mut self,
+        model: &CompiledModel,
+        u: usize,
+        t: usize,
+        frac: f64,
+        add: bool,
+    ) {
+        for &ci in &model.scoped_cap_constraints {
+            if let CompiledConstraint::Capacity {
+                resource_idx,
+                transient,
+                scoped_cap_idx: Some(sc_idx),
+                target_scope_id,
+                unit_init_scope_id,
+                ..
+            } = &model.constraints[ci]
+                && let Some(s_id) = target_scope_id[t]
+            {
+                let d = model.demand_on(u, t, *resource_idx) * frac;
+                if d == 0.0 {
+                    continue;
+                }
+                let used_slot = &mut self.scoped_cap_used[*sc_idx][s_id];
+                if add {
+                    *used_slot += d;
+                } else {
+                    *used_slot -= d;
+                    clamp_tiny_neg(used_slot);
+                }
+                if *transient && unit_init_scope_id[u] != Some(s_id) {
+                    let tr_slot = &mut self.scoped_cap_transient_incoming[*sc_idx][s_id];
+                    if add {
+                        *tr_slot += d;
+                    } else {
+                        *tr_slot -= d;
+                        clamp_tiny_neg(tr_slot);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn place(&mut self, model: &CompiledModel, u: usize, t: usize) {
         debug_assert!(self.unit_to_target[u].is_none());
         self.add_separable_deltas(model, u, t, 1.0);
@@ -2633,6 +3171,9 @@ impl AssignmentState {
             if moved_in {
                 self.target_transient_incoming[t * nr + r] += d;
             }
+        }
+        if model.has_scoped_capacity {
+            self.update_scoped_capacity(model, u, t, 1.0, true);
         }
 
         if let Some(init_t) = model.initial_assignment[u]
@@ -2678,7 +3219,7 @@ impl AssignmentState {
                     unit_group_id,
                     target_scope_id,
                     num_scopes,
-                    deps_of,
+                    is_dep_holder,
                     ..
                 } => {
                     if let Some(g) = unit_group_id[u] {
@@ -2689,7 +3230,7 @@ impl AssignmentState {
                             } else {
                                 *slot -= 1;
                             }
-                        } else if !deps_of[g].is_empty() {
+                        } else if is_dep_holder[g] {
                             if add {
                                 self.depend_missing_scope += 1;
                             } else {
@@ -2766,7 +3307,7 @@ impl AssignmentState {
             self.add_separable_part_deltas(model, u, t, frac, 1.0);
             self.target_unit_count[t] += 1;
             let moved_in = init_t_opt != Some(t);
-            if init_t_opt.is_some() && moved_in {
+            if init_t_opt.is_some() && moved_in && frac > 0.0 {
                 moved_frac += frac;
             }
             for r in 0..nr {
@@ -2775,6 +3316,9 @@ impl AssignmentState {
                 if moved_in {
                     self.target_transient_incoming[t * nr + r] += d;
                 }
+            }
+            if model.has_scoped_capacity {
+                self.update_scoped_capacity(model, u, t, frac, true);
             }
             if model.num_quotas > 0 {
                 model.for_each_matching_quota(u, t, |quota_idx, resource_idx, _, _| {
@@ -2793,18 +3337,20 @@ impl AssignmentState {
             }
         }
 
-        if let Some(init_t) = init_t_opt
-            && moved_frac > EPSILON
-        {
-            self.total_moves += 1;
-            self.outgoing_moves[init_t] += 1;
+        if let Some(init_t) = init_t_opt {
+            let mut moved_any = false;
             for &(t, frac) in &parts {
-                if t != init_t && frac > EPSILON {
+                if t != init_t && frac > 0.0 {
+                    moved_any = true;
                     self.incoming_moves[t] += 1;
                 }
             }
-            for (r, slot) in self.moved_resource.iter_mut().enumerate().take(nr) {
-                *slot += model.demand_on(u, init_t, r) * moved_frac;
+            if moved_any {
+                self.total_moves += 1;
+                self.outgoing_moves[init_t] += 1;
+                for (r, slot) in self.moved_resource.iter_mut().enumerate().take(nr) {
+                    *slot += model.demand_on(u, init_t, r) * moved_frac;
+                }
             }
         }
 
@@ -2825,21 +3371,25 @@ impl AssignmentState {
         let init_t_opt = model.initial_assignment[u];
 
         if let Some(init_t) = init_t_opt {
-            let moved_frac: f64 = parts
-                .iter()
-                .filter(|&&(t, _)| t != init_t)
-                .map(|&(_, frac)| frac)
-                .sum();
-            if moved_frac > EPSILON {
+            let mut moved_frac = 0.0_f64;
+            let mut moved_any = false;
+            for &(t, frac) in &parts {
+                if t != init_t && frac > 0.0 {
+                    moved_any = true;
+                    moved_frac += frac;
+                    self.incoming_moves[t] -= 1;
+                }
+            }
+            if moved_any {
                 self.total_moves -= 1;
                 self.outgoing_moves[init_t] -= 1;
-                for &(t, frac) in &parts {
-                    if t != init_t && frac > EPSILON {
-                        self.incoming_moves[t] -= 1;
+                if self.total_moves == 0 {
+                    self.moved_resource.fill(0.0);
+                } else {
+                    for (r, slot) in self.moved_resource.iter_mut().enumerate().take(nr) {
+                        *slot -= model.demand_on(u, init_t, r) * moved_frac;
+                        clamp_tiny_neg(slot);
                     }
-                }
-                for (r, slot) in self.moved_resource.iter_mut().enumerate().take(nr) {
-                    *slot -= model.demand_on(u, init_t, r) * moved_frac;
                 }
             }
         }
@@ -2849,12 +3399,24 @@ impl AssignmentState {
         for &(t, frac) in parts.iter().rev() {
             self.target_unit_count[t] -= 1;
             let moved_in = init_t_opt != Some(t);
+            let target_empty = self.target_unit_count[t] == 0;
             for r in 0..nr {
-                let d = model.demand_on(u, t, r) * frac;
-                self.target_used[t * nr + r] -= d;
-                if moved_in {
-                    self.target_transient_incoming[t * nr + r] -= d;
+                let slot = t * nr + r;
+                if target_empty {
+                    self.target_used[slot] = 0.0;
+                    self.target_transient_incoming[slot] = 0.0;
+                } else {
+                    let d = model.demand_on(u, t, r) * frac;
+                    self.target_used[slot] -= d;
+                    clamp_tiny_neg(&mut self.target_used[slot]);
+                    if moved_in {
+                        self.target_transient_incoming[slot] -= d;
+                        clamp_tiny_neg(&mut self.target_transient_incoming[slot]);
+                    }
                 }
+            }
+            if model.has_scoped_capacity {
+                self.update_scoped_capacity(model, u, t, frac, false);
             }
             if model.num_quotas > 0 {
                 model.for_each_matching_quota(u, t, |quota_idx, resource_idx, _, _| {
@@ -2863,6 +3425,7 @@ impl AssignmentState {
                         None => frac,
                     };
                     self.quota_used[quota_idx] -= dec;
+                    clamp_tiny_neg(&mut self.quota_used[quota_idx]);
                 });
             }
             if !model.depend_table_sizes.is_empty()
@@ -2878,18 +3441,21 @@ impl AssignmentState {
     }
 
     /// Computes the maximum feasible fraction in `[0.0, 1.0]` of splittable unit `u` that target
-    /// `t` can absorb under all hard `Capacity` and hard (non-soft) `Quota` constraints.
+    /// `t` can absorb under all hard `Capacity` (unscoped, scoped, and transient) and hard
+    /// (non-soft) `Quota` constraints.
     pub fn max_feasible_fraction(&self, model: &CompiledModel, u: usize, t: usize) -> f64 {
         let nr = model.num_resources();
         let mut max_f = 1.0_f64;
         for &ci in &model.non_quota_constraints {
             if let CompiledConstraint::Capacity {
                 resource_idx,
-                max_utilization,
-                max_absolute,
-                scope_key,
                 transient,
                 target_limits,
+                scoped_cap_idx,
+                target_scope_id,
+                unit_init_scope_id,
+                scope_limits,
+                scope_transient_base,
                 ..
             } = &model.constraints[ci]
             {
@@ -2897,25 +3463,18 @@ impl AssignmentState {
                 if dem <= 0.0 {
                     continue;
                 }
-                if let Some(s_key) = scope_key {
-                    if let Some(s_val) = model.target_scopes[t].get(s_key) {
-                        let mut scope_used = 0.0;
-                        let mut scope_cap = 0.0;
-                        for other_t in 0..model.num_targets() {
-                            if model.target_scopes[other_t].get(s_key) == Some(s_val) {
-                                scope_used += self.target_used[other_t * nr + *resource_idx];
-                                scope_cap += model.target_capacity[other_t * nr + *resource_idx];
-                            }
-                        }
-                        let mut lim = f64::INFINITY;
-                        if let Some(max_u) = max_utilization {
-                            lim = lim.min(scope_cap * max_u);
-                        }
-                        if let Some(max_a) = max_absolute {
-                            lim = lim.min(*max_a);
-                        }
-                        let rem = (lim - scope_used).max(0.0);
+                if let Some(sc_idx) = scoped_cap_idx {
+                    if let Some(sid) = target_scope_id[t] {
+                        let lim = scope_limits[sid];
+                        let rem = (lim - self.scoped_cap_used[*sc_idx][sid]).max(0.0);
                         max_f = max_f.min(rem / dem);
+                        if *transient && unit_init_scope_id[u] != Some(sid) {
+                            let tr_rem = (lim
+                                - scope_transient_base[sid]
+                                - self.scoped_cap_transient_incoming[*sc_idx][sid])
+                                .max(0.0);
+                            max_f = max_f.min(tr_rem / dem);
+                        }
                     }
                 } else {
                     let slot = t * nr + *resource_idx;
@@ -2948,41 +3507,116 @@ impl AssignmentState {
         max_f.clamp(0.0, 1.0)
     }
 
-    /// Verifies in exact resource space that adding fraction `f` of unit `u` onto target `t`
-    /// respects all unscoped hard `Capacity` constraints (including `transient` peak capacity).
+    /// Exact resource-space check that a single split part `(t, frac)` of unplaced unit `u`
+    /// respects every hard `Capacity` (unscoped, scoped, transient) and hard `Quota` constraint.
     #[inline]
-    fn part_fits_unscoped_capacity(
+    fn single_part_satisfies_hard_resources(
         &self,
         model: &CompiledModel,
         u: usize,
         t: usize,
-        f: f64,
+        frac: f64,
     ) -> bool {
         let nr = model.num_resources();
         for &ci in &model.non_quota_constraints {
             if let CompiledConstraint::Capacity {
                 resource_idx,
-                scope_key: None,
                 transient,
                 target_limits,
+                scoped_cap_idx,
+                target_scope_id,
+                unit_init_scope_id,
+                scope_limits,
+                scope_transient_base,
                 ..
             } = &model.constraints[ci]
             {
-                let dem = model.demand_on(u, t, *resource_idx) * f;
-                if dem <= 0.0 {
+                let add = model.demand_on(u, t, *resource_idx) * frac;
+                if add <= 0.0 {
                     continue;
                 }
-                let slot = t * nr + *resource_idx;
-                let lim = target_limits[t];
-                if self.target_used[slot] + dem > lim + EPSILON {
-                    return false;
+                if let Some(sc_idx) = scoped_cap_idx {
+                    if let Some(sid) = target_scope_id[t] {
+                        let lim = scope_limits[sid];
+                        if self.scoped_cap_used[*sc_idx][sid] + add > lim + EPSILON {
+                            return false;
+                        }
+                        if *transient
+                            && unit_init_scope_id[u] != Some(sid)
+                            && scope_transient_base[sid]
+                                + self.scoped_cap_transient_incoming[*sc_idx][sid]
+                                + add
+                                > lim + EPSILON
+                        {
+                            return false;
+                        }
+                    }
+                } else {
+                    let slot = t * nr + *resource_idx;
+                    let lim = target_limits[t];
+                    if self.target_used[slot] + add > lim + EPSILON {
+                        return false;
+                    }
+                    if *transient
+                        && model.initial_assignment[u] != Some(t)
+                        && model.target_transient_base[slot]
+                            + self.target_transient_incoming[slot]
+                            + add
+                            > lim + EPSILON
+                    {
+                        return false;
+                    }
                 }
-                if *transient
-                    && model.initial_assignment[u] != Some(t)
-                    && model.target_transient_base[slot]
-                        + self.target_transient_incoming[slot]
-                        + dem
-                        > lim + EPSILON
+            }
+        }
+        !model.has_hard_quotas
+            || model.for_each_matching_quota_while(u, t, |q, resource_idx, limit, soft| {
+                if !soft {
+                    let inc = match resource_idx {
+                        Some(ri) => model.demand_on(u, t, ri) * frac,
+                        None => frac,
+                    };
+                    if inc > 0.0 && self.quota_used[q] + inc > limit + EPSILON {
+                        return false;
+                    }
+                }
+                true
+            })
+    }
+
+    /// Exact resource-space check that a single split part `(t, frac)` satisfies `raw_min_fraction`,
+    /// per-target `min_amount`, and (when `pin_init` and `t == init_t`) `max_moved_resource`.
+    #[inline]
+    fn single_part_satisfies_min_bounds(
+        &self,
+        model: &CompiledModel,
+        u: usize,
+        t: usize,
+        frac: f64,
+        pin_init: bool,
+    ) -> bool {
+        if let Some(sp) = model.unit_split[u].as_ref() {
+            if sp.raw_min_fraction > 0.0 && frac + EPSILON < sp.raw_min_fraction {
+                return false;
+            }
+            for &(ri, amt) in &sp.min_amount {
+                if amt > 0.0 {
+                    let dem = model.demand_on(u, t, ri);
+                    if dem <= 0.0 || dem * frac + EPSILON < amt {
+                        return false;
+                    }
+                }
+            }
+        }
+        if pin_init && model.initial_assignment[u] == Some(t) {
+            let moved_frac = (1.0 - frac).max(0.0);
+            for &ci in &model.churn_constraints {
+                if let CompiledConstraint::MaxChurn {
+                    max_moved_resource: Some((ri, _, max_abs)),
+                    ..
+                } = &model.constraints[ci]
+                    && self.moved_resource[*ri] + model.demand_on(u, t, *ri) * moved_frac
+                        > *max_abs + EPSILON
                 {
                     return false;
                 }
@@ -2991,43 +3625,150 @@ impl AssignmentState {
         true
     }
 
-    /// Maximum fraction in `[0.0, 1.0]` of unit `u` that fits all unscoped hard `Capacity`
-    /// constraints (including `transient`) on target `t` in exact resource space.
-    #[inline]
-    fn max_unscoped_capacity_fraction(&self, model: &CompiledModel, u: usize, t: usize) -> f64 {
-        let nr = model.num_resources();
-        let mut max_f = 1.0_f64;
-        for &ci in &model.non_quota_constraints {
-            if let CompiledConstraint::Capacity {
-                resource_idx,
-                scope_key: None,
-                transient,
-                target_limits,
-                ..
-            } = &model.constraints[ci]
-            {
-                let dem = model.demand_on(u, t, *resource_idx);
-                if dem <= 0.0 {
-                    continue;
+    /// Exact resource-space verification across all `parts` of splittable unit `u`:
+    /// checks per-part `raw_min_fraction` & `min_amount`, unscoped/scoped/transient `Capacity`,
+    /// coupled hard `Quota`, and `MaxChurn.max_moved_resource`.
+    fn parts_satisfy_hard_resources(
+        &self,
+        model: &CompiledModel,
+        u: usize,
+        parts: &[(usize, f64)],
+    ) -> bool {
+        if let Some(sp) = model.unit_split[u].as_ref() {
+            for &(t, f) in parts {
+                if sp.raw_min_fraction > 0.0 && f + EPSILON < sp.raw_min_fraction {
+                    return false;
                 }
-                let slot = t * nr + *resource_idx;
-                let lim = target_limits[t];
-                let rem = (lim - self.target_used[slot]).max(0.0);
-                max_f = max_f.min(rem / dem);
-                if *transient && model.initial_assignment[u] != Some(t) {
-                    let tr_rem = (lim
-                        - model.target_transient_base[slot]
-                        - self.target_transient_incoming[slot])
-                        .max(0.0);
-                    max_f = max_f.min(tr_rem / dem);
+                for &(ri, amt) in &sp.min_amount {
+                    if amt > 0.0 {
+                        let dem = model.demand_on(u, t, ri);
+                        if dem <= 0.0 || dem * f + EPSILON < amt {
+                            return false;
+                        }
+                    }
                 }
             }
         }
-        max_f = max_f.clamp(0.0, 1.0);
-        if max_f > 0.0 && !self.part_fits_unscoped_capacity(model, u, t, max_f) {
-            max_f = (max_f * (1.0 - 1e-15)).max(0.0);
+
+        let nr = model.num_resources();
+        for &ci in &model.non_quota_constraints {
+            if let CompiledConstraint::Capacity {
+                resource_idx,
+                transient,
+                target_limits,
+                scoped_cap_idx,
+                target_scope_id,
+                unit_init_scope_id,
+                scope_limits,
+                scope_transient_base,
+                ..
+            } = &model.constraints[ci]
+            {
+                if let Some(sc_idx) = scoped_cap_idx {
+                    for (i, &(t, _)) in parts.iter().enumerate() {
+                        let Some(sid) = target_scope_id[t] else {
+                            continue;
+                        };
+                        if parts[..i]
+                            .iter()
+                            .any(|&(pt, _)| target_scope_id[pt] == Some(sid))
+                        {
+                            continue;
+                        }
+                        let mut add = 0.0_f64;
+                        for &(pt, pf) in parts {
+                            if target_scope_id[pt] == Some(sid) {
+                                add += model.demand_on(u, pt, *resource_idx) * pf;
+                            }
+                        }
+                        if add <= 0.0 {
+                            continue;
+                        }
+                        let lim = scope_limits[sid];
+                        if self.scoped_cap_used[*sc_idx][sid] + add > lim + EPSILON {
+                            return false;
+                        }
+                        if *transient
+                            && unit_init_scope_id[u] != Some(sid)
+                            && scope_transient_base[sid]
+                                + self.scoped_cap_transient_incoming[*sc_idx][sid]
+                                + add
+                                > lim + EPSILON
+                        {
+                            return false;
+                        }
+                    }
+                } else {
+                    for &(t, f) in parts {
+                        let add = model.demand_on(u, t, *resource_idx) * f;
+                        if add <= 0.0 {
+                            continue;
+                        }
+                        let slot = t * nr + *resource_idx;
+                        let lim = target_limits[t];
+                        if self.target_used[slot] + add > lim + EPSILON {
+                            return false;
+                        }
+                        if *transient
+                            && model.initial_assignment[u] != Some(t)
+                            && model.target_transient_base[slot]
+                                + self.target_transient_incoming[slot]
+                                + add
+                                > lim + EPSILON
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
         }
-        max_f
+
+        if let Some(init_t) = model.initial_assignment[u] {
+            let moved_frac: f64 = parts
+                .iter()
+                .filter(|&&(t, _)| t != init_t)
+                .map(|&(_, f)| f)
+                .sum();
+            for &ci in &model.churn_constraints {
+                if let CompiledConstraint::MaxChurn {
+                    max_moved_resource: Some((ri, _, max_abs)),
+                    ..
+                } = &model.constraints[ci]
+                    && self.moved_resource[*ri] + model.demand_on(u, init_t, *ri) * moved_frac
+                        > *max_abs + EPSILON
+                {
+                    return false;
+                }
+            }
+        }
+
+        if model.has_hard_quotas {
+            let mut hard_adds: Vec<(usize, f64, f64)> = Vec::new();
+            for &(t, f) in parts {
+                model.for_each_matching_quota(u, t, |q, resource_idx, limit, soft| {
+                    if !soft {
+                        let inc = match resource_idx {
+                            Some(ri) => model.demand_on(u, t, ri) * f,
+                            None => f,
+                        };
+                        if inc > 0.0 {
+                            if let Some(entry) = hard_adds.iter_mut().find(|e| e.0 == q) {
+                                entry.1 += inc;
+                            } else {
+                                hard_adds.push((q, inc, limit));
+                            }
+                        }
+                    }
+                });
+            }
+            for (q, add, limit) in hard_adds {
+                if self.quota_used[q] + add > limit + EPSILON {
+                    return false;
+                }
+            }
+        }
+
+        true
     }
 
     /// Checks whether a single fractional part of splittable unit `u` on target `t` respects all
@@ -3044,7 +3785,6 @@ impl AssignmentState {
                     location_key,
                     target_location_id,
                     max_per_scope,
-                    min_scopes,
                     ..
                 } => {
                     let Some(bid) = unit_bucket_id[u] else {
@@ -3075,55 +3815,6 @@ impl AssignmentState {
                                 }
                             });
                             if existing + 1 > *max_s {
-                                return false;
-                            }
-                        }
-                    }
-                    if let Some(min_s) = min_scopes
-                        && *min_s > 1
-                        && target_location_id[t].is_none()
-                    {
-                        let other_parts_cap = model.unit_split[u]
-                            .as_ref()
-                            .and_then(|s| s.max_parts)
-                            .map_or(usize::MAX, |mp| mp.saturating_sub(1));
-                        if other_parts_cap < *min_s {
-                            let mut seen_locs: [usize; 16] = [usize::MAX; 16];
-                            let mut distinct = 0usize;
-                            let mut extra_locs: Vec<usize> = Vec::new();
-                            let mut remaining_unplaced = 0usize;
-                            for &other_u in members {
-                                if other_u == u {
-                                    continue;
-                                }
-                                if self.is_unit_placed(other_u) {
-                                    self.for_each_unit_target(other_u, |ot| {
-                                        if let Some(lid) = target_location_id[ot] {
-                                            let already = if distinct <= 16 {
-                                                seen_locs[..distinct].contains(&lid)
-                                            } else {
-                                                seen_locs.contains(&lid)
-                                                    || extra_locs.contains(&lid)
-                                            };
-                                            if !already {
-                                                if distinct < 16 {
-                                                    seen_locs[distinct] = lid;
-                                                } else {
-                                                    extra_locs.push(lid);
-                                                }
-                                                distinct += 1;
-                                            }
-                                        }
-                                    });
-                                } else {
-                                    remaining_unplaced += 1;
-                                }
-                            }
-                            if distinct
-                                .saturating_add(remaining_unplaced)
-                                .saturating_add(other_parts_cap)
-                                < *min_s
-                            {
                                 return false;
                             }
                         }
@@ -3181,18 +3872,21 @@ impl AssignmentState {
                     target_scope_id,
                     num_scopes,
                     deps_of,
+                    is_dep_holder,
                     ..
                 } => {
                     if let Some(g) = unit_group_id[u]
-                        && !deps_of[g].is_empty()
+                        && is_dep_holder[g]
                     {
                         let Some(s) = target_scope_id[t] else {
                             return false;
                         };
-                        let counts = &self.depend_counts[*depend_idx];
-                        for &dep_g in &deps_of[g] {
-                            if counts[dep_g * *num_scopes + s] == 0 {
-                                return false;
+                        if !deps_of[g].is_empty() {
+                            let counts = &self.depend_counts[*depend_idx];
+                            for &dep_g in &deps_of[g] {
+                                if counts[dep_g * *num_scopes + s] == 0 {
+                                    return false;
+                                }
                             }
                         }
                     }
@@ -3305,7 +3999,7 @@ impl AssignmentState {
                 min_scopes: Some(min_s),
                 ..
             } = &model.constraints[ci]
-                && *min_s > 1
+                && *min_s >= 1
                 && let Some(bid) = unit_bucket_id[u]
             {
                 let mut seen_locs: [usize; 16] = [usize::MAX; 16];
@@ -3343,10 +4037,11 @@ impl AssignmentState {
                             }
                         });
                     } else {
-                        remaining_unplaced += 1;
+                        remaining_unplaced = remaining_unplaced
+                            .saturating_add(unplaced_member_max_scopes(model, other_u, *min_s));
                     }
                 }
-                if distinct + remaining_unplaced < *min_s {
+                if distinct.saturating_add(remaining_unplaced) < *min_s {
                     return false;
                 }
             }
@@ -3355,8 +4050,9 @@ impl AssignmentState {
     }
 
     /// Checks whether placing unplaced splittable unit `u` with fractional `parts` (len >= 2)
-    /// satisfies all `SplitSpec` rules and all hard constraints (`Drain`, `Capacity`, scoped
-    /// `Capacity`, hard `Quota`, `Spread`, `Colocate`, `MaxDistinctGroups`, `MaxChurn`).
+    /// satisfies all `SplitSpec` rules and all hard constraints (`Drain`, `Require`, `Capacity`,
+    /// scoped/transient `Capacity`, hard `Quota`, `Spread`, `Colocate`, `MaxDistinctGroups`,
+    /// `MaxChurn`).
     /// Caller should also verify `self.depend_all_ok(model)` after `place_split` if
     /// `!model.depend_table_sizes.is_empty()`.
     pub fn can_place_split_parts(
@@ -3374,33 +4070,30 @@ impl AssignmentState {
         {
             return false;
         }
-        let min_f = sp.map_or(0.0, |s| s.min_fraction);
         let q_den = sp.and_then(|s| s.quantum_denominator);
         let same_label = sp.and_then(|s| s.same_label.as_deref());
 
         let mut sum_f = 0.0_f64;
-        let mut first_lbl: Option<&LabelValue> = None;
+        let mut first_lbl: Option<String> = None;
         let mut picked_targets: Vec<usize> = Vec::with_capacity(parts.len());
 
         for (i, &(t, f)) in parts.iter().enumerate() {
             if !f.is_finite() || f <= EPSILON || f > 1.0 + EPSILON {
                 return false;
             }
-            if min_f > 0.0 && f + EPSILON < min_f {
-                return false;
-            }
-            if let Some(sp) = sp {
-                for &(ri, min_a) in &sp.min_amounts {
-                    if model.demand_on(u, t, ri) * f + 1e-6 < min_a {
-                        return false;
-                    }
-                }
-            }
             if let Some(q) = q_den {
+                if q < 2 {
+                    return false;
+                }
                 let qf = q as f64;
                 let scaled = f * qf;
                 let ticks = scaled.round();
-                if ticks < 1.0 || ticks >= qf || (scaled - ticks).abs() > 1e-6 {
+                let q_tol = (qf * 64.0 * f64::EPSILON).clamp(1e-6, 1e-4);
+                if !scaled.is_finite()
+                    || ticks < 1.0
+                    || ticks >= qf
+                    || (scaled - ticks).abs() > q_tol
+                {
                     return false;
                 }
             }
@@ -3413,22 +4106,16 @@ impl AssignmentState {
                 }
             }
             if let Some(lbl) = same_label {
-                let Some(cur) = model.target_labels[t].get(lbl) else {
+                let Some(cur) = model.target_labels[t].get(lbl).map(ToString::to_string) else {
                     return false;
                 };
-                match first_lbl {
+                match &first_lbl {
                     None => first_lbl = Some(cur),
-                    Some(exp) => {
-                        if !values_equal(exp, cur) {
-                            return false;
-                        }
-                    }
+                    Some(exp) if exp != &cur => return false,
+                    _ => {}
                 }
             }
             if !self.fast_can_place_split_part(model, u, t) {
-                return false;
-            }
-            if !self.part_fits_unscoped_capacity(model, u, t, f) {
                 return false;
             }
             sum_f += f;
@@ -3441,8 +4128,7 @@ impl AssignmentState {
             return false;
         }
 
-        // Intra-split coupled checks: Spread.max_per_scope, Colocate, MaxChurn, Scoped Capacity.
-        let nr = model.num_resources();
+        // Intra-split coupled checks: Spread.max_per_scope, Colocate, MaxChurn move counts.
         for &ci in &model.non_quota_constraints {
             match &model.constraints[ci] {
                 CompiledConstraint::Spread {
@@ -3510,7 +4196,7 @@ impl AssignmentState {
                 CompiledConstraint::MaxChurn {
                     max_total_moves,
                     max_moves_per_target,
-                    max_moved_resource,
+                    ..
                 } => {
                     if let Some(init_t) = model.initial_assignment[u] {
                         if let Some(max_total) = max_total_moves
@@ -3528,97 +4214,15 @@ impl AssignmentState {
                                 }
                             }
                         }
-                        if let Some((ri, _, max_abs)) = max_moved_resource {
-                            let moved_frac: f64 = parts
-                                .iter()
-                                .filter(|&&(t, _)| t != init_t)
-                                .map(|&(_, f)| f)
-                                .sum();
-                            let add = model.demand_on(u, init_t, *ri) * moved_frac;
-                            if self.moved_resource[*ri] + add > *max_abs + EPSILON {
-                                return false;
-                            }
-                        }
-                    }
-                }
-                CompiledConstraint::Capacity {
-                    resource_idx,
-                    max_utilization,
-                    max_absolute,
-                    scope_key: Some(s_key),
-                    ..
-                } => {
-                    for (i, &(t, _)) in parts.iter().enumerate() {
-                        let Some(s_val) = model.target_scopes[t].get(s_key) else {
-                            continue;
-                        };
-                        if parts[..i]
-                            .iter()
-                            .any(|&(pt, _)| model.target_scopes[pt].get(s_key) == Some(s_val))
-                        {
-                            continue;
-                        }
-                        let mut add = 0.0_f64;
-                        for &(pt, pf) in parts {
-                            if model.target_scopes[pt].get(s_key) == Some(s_val) {
-                                add += model.demand_on(u, pt, *resource_idx) * pf;
-                            }
-                        }
-                        if add <= 0.0 {
-                            continue;
-                        }
-                        let mut scope_used = 0.0_f64;
-                        let mut scope_cap = 0.0_f64;
-                        for other_t in 0..model.num_targets() {
-                            if model.target_scopes[other_t].get(s_key) == Some(s_val) {
-                                scope_used += self.target_used[other_t * nr + *resource_idx];
-                                scope_cap += model.target_capacity[other_t * nr + *resource_idx];
-                            }
-                        }
-                        let mut lim = f64::INFINITY;
-                        if let Some(max_u) = max_utilization {
-                            lim = lim.min(scope_cap * max_u);
-                        }
-                        if let Some(max_a) = max_absolute {
-                            lim = lim.min(*max_a);
-                        }
-                        if scope_used + add > lim + EPSILON {
-                            return false;
-                        }
                     }
                 }
                 _ => {}
             }
         }
 
-        // Coupled hard quotas across multiple parts of `u`.
-        if model.has_hard_quotas {
-            let mut hard_adds: Vec<(usize, f64, f64)> = Vec::new();
-            for &(t, f) in parts {
-                model.for_each_matching_quota(u, t, |q, resource_idx, limit, soft| {
-                    if !soft {
-                        let inc = match resource_idx {
-                            Some(ri) => model.demand_on(u, t, ri) * f,
-                            None => f,
-                        };
-                        if inc > 0.0 {
-                            if let Some(entry) = hard_adds.iter_mut().find(|e| e.0 == q) {
-                                entry.1 += inc;
-                            } else {
-                                hard_adds.push((q, inc, limit));
-                            }
-                        }
-                    }
-                });
-            }
-            for (q, add, limit) in hard_adds {
-                if self.quota_used[q] + add > limit + EPSILON {
-                    return false;
-                }
-            }
-        }
-
-        true
+        // Exact resource-space checks: min_fraction, min_amount, unscoped/scoped/transient
+        // Capacity, MaxChurn.max_moved_resource, and coupled hard Quotas.
+        self.parts_satisfy_hard_resources(model, u, parts)
     }
 
     /// Finds the best feasible split of splittable unit `u` across `2..=max_parts` targets
@@ -3638,6 +4242,11 @@ impl AssignmentState {
         if max_parts < 2 {
             return None;
         }
+        if let Some(q) = quantum_denom
+            && q < 2
+        {
+            return None;
+        }
         let same_label = sp.and_then(|s| s.same_label.as_deref());
 
         // Check whether `u` participates in any constraint that can create pairwise conflicts
@@ -3655,7 +4264,7 @@ impl AssignmentState {
                     if max_per_scope.is_some() {
                         has_part_conflicts = true;
                     }
-                    if min_scopes.is_some_and(|m| m > 1) {
+                    if min_scopes.is_some_and(|m| m >= 1) {
                         has_min_scopes = true;
                     }
                 }
@@ -3679,6 +4288,7 @@ impl AssignmentState {
         // to satisfy every `max_moved_resource` churn budget.
         let init_target = model.initial_assignment[u];
         let mut min_stay_frac = 0.0_f64;
+        let mut pin_init = false;
         if let Some(init_t) = init_target {
             let mut max_moved_frac = 1.0_f64;
             for &ci in &model.churn_constraints {
@@ -3703,7 +4313,10 @@ impl AssignmentState {
                         let dem = model.demand_on(u, init_t, *ri);
                         if dem > EPSILON {
                             let rem = (*max_abs - self.moved_resource[*ri]).max(0.0);
-                            max_moved_frac = max_moved_frac.min((rem / dem).clamp(0.0, 1.0));
+                            if rem + EPSILON < dem {
+                                pin_init = true;
+                                max_moved_frac = max_moved_frac.min((rem / dem).clamp(0.0, 1.0));
+                            }
                         }
                     }
                 }
@@ -3713,7 +4326,6 @@ impl AssignmentState {
                 return None;
             }
         }
-        let pin_init = init_target.is_some() && min_stay_frac > EPSILON;
 
         // Partition eligible targets by `same_label` value (or a single cohort if `None`).
         let mut cohorts: BTreeMap<String, Vec<usize>> = BTreeMap::new();
@@ -3733,7 +4345,8 @@ impl AssignmentState {
         let mut best_score: Option<Vec<f64>> = None;
 
         for targets in cohorts.values() {
-            // Compute max feasible fraction and per-target floor, filtering by placement constraints.
+            // Compute per-target `(t, cap_frac, floor_frac, per_frac_score)` using exact
+            // `min_frac_on` and exact resource-space tick bounds when quantized.
             let mut cands: Vec<(usize, f64, f64, Vec<f64>)> = Vec::new();
             for &t in targets {
                 if let Some(init_t) = init_target
@@ -3750,26 +4363,50 @@ impl AssignmentState {
                 {
                     continue;
                 }
-                let t_min_f = model.min_split_fraction_on(u, t);
-                if !t_min_f.is_finite() || t_min_f > 1.0 + EPSILON {
+                let mut mf = self.max_feasible_fraction(model, u, t);
+                if mf <= EPSILON {
                     continue;
                 }
-                let min_cand_cap = match quantum_denom {
-                    Some(q) => t_min_f.max(1.0 / (q as f64)),
-                    None => t_min_f.max(1e-9),
-                };
-                let mut mf = self.max_feasible_fraction(model, u, t);
+                let mut t_floor = sp.map_or(0.0, |s| s.min_frac_on(model, u, t));
+                if pin_init && init_target == Some(t) {
+                    t_floor = t_floor.max(min_stay_frac);
+                }
+                if !t_floor.is_finite() || t_floor >= 1.0 - EPSILON {
+                    continue;
+                }
                 if let Some(q) = quantum_denom {
                     let qf = q as f64;
-                    let mut hi_t = (mf * qf + EPSILON).floor().max(0.0) as u64;
+                    let q_u64 = q as u64;
+                    let tick_eps = (qf * 64.0 * f64::EPSILON).clamp(EPSILON, 1e-4);
+                    let mut hi_t = ((mf * qf + tick_eps).floor().max(0.0) as u64).min(q_u64 - 1);
                     while hi_t > 0
-                        && !self.part_fits_unscoped_capacity(model, u, t, (hi_t as f64) / qf)
+                        && !self.single_part_satisfies_hard_resources(
+                            model,
+                            u,
+                            t,
+                            (hi_t as f64) / qf,
+                        )
                     {
                         hi_t -= 1;
                     }
+                    let mut lo_t = (t_floor * qf - tick_eps).ceil().max(1.0) as u64;
+                    while lo_t <= hi_t
+                        && !self.single_part_satisfies_min_bounds(
+                            model,
+                            u,
+                            t,
+                            (lo_t as f64) / qf,
+                            pin_init,
+                        )
+                    {
+                        lo_t += 1;
+                    }
+                    if lo_t > hi_t || lo_t >= q_u64 {
+                        continue;
+                    }
                     mf = (hi_t as f64) / qf;
-                }
-                if mf + EPSILON < min_cand_cap {
+                    t_floor = (lo_t as f64) / qf;
+                } else if mf + 1e-12 < t_floor.max(1e-9) {
                     continue;
                 }
                 if !self.fast_can_place_split_part(model, u, t) {
@@ -3781,29 +4418,24 @@ impl AssignmentState {
                 for v in &mut d {
                     *v /= scale;
                 }
-                cands.push((t, mf, t_min_f, d));
+                cands.push((t, mf, t_floor, d));
             }
             if cands.len() < 2 {
                 continue;
             }
 
             // If churn requires keeping `min_stay_frac` on `init_t`, pin `init_t` at index 0.
-            let init_floor = if pin_init {
+            if pin_init {
                 let init_t = init_target.unwrap();
                 let Some(pos) = cands.iter().position(|c| c.0 == init_t) else {
                     continue;
                 };
-                let floor = cands[pos].2.max(min_stay_frac);
-                if cands[pos].1 + EPSILON < floor {
-                    continue;
-                }
                 cands.swap(0, pos);
                 cands[1..].sort_by(|a, b| {
                     cmp_dense_lex_total(&a.3, &b.3)
                         .then_with(|| b.1.total_cmp(&a.1))
                         .then_with(|| a.0.cmp(&b.0))
                 });
-                floor
             } else {
                 // Strictly transitive sort: best per-fraction tier score, then larger capacity, then id.
                 cands.sort_by(|a, b| {
@@ -3811,18 +4443,20 @@ impl AssignmentState {
                         .then_with(|| b.1.total_cmp(&a.1))
                         .then_with(|| a.0.cmp(&b.0))
                 });
-                0.0
-            };
+            }
 
             let max_k = cands.len().min(max_parts);
-            let min_other_floor = cands
-                .iter()
-                .skip(usize::from(pin_init))
-                .map(|c| c.2)
-                .fold(f64::INFINITY, f64::min);
-            let max_k_by_min = if min_other_floor.is_finite() && min_other_floor > EPSILON {
+            let min_other_floor = if pin_init {
+                cands[1..]
+                    .iter()
+                    .map(|c| c.2)
+                    .fold(f64::INFINITY, f64::min)
+            } else {
+                cands.iter().map(|c| c.2).fold(f64::INFINITY, f64::min)
+            };
+            let max_k_by_min = if min_other_floor > EPSILON {
                 if pin_init {
-                    1 + ((1.0 - init_floor + EPSILON).max(0.0) / min_other_floor).floor() as usize
+                    1 + ((1.0 - cands[0].2 + EPSILON).max(0.0) / min_other_floor).floor() as usize
                 } else {
                     ((1.0 + EPSILON) / min_other_floor).floor() as usize
                 }
@@ -3836,6 +4470,9 @@ impl AssignmentState {
             }
 
             let may_have_coupled = model.has_hard_quotas || model.has_scoped_capacity;
+            let has_hetero_floors = cands
+                .windows(2)
+                .any(|w| (w[0].2 - w[1].2).abs() > EPSILON);
 
             // Zero-clone index-based allocator: picks compatible candidate indices without
             // copying `cands` or its score vectors.
@@ -3848,6 +4485,7 @@ impl AssignmentState {
                 let mut floors: Vec<f64> = Vec::with_capacity(upper_k);
                 let mut rows_a: Vec<f64> = Vec::new();
                 let mut rows_b: Vec<f64> = Vec::new();
+                let mut pruned_targets: Vec<usize> = Vec::new();
 
                 let mut try_from_indices = |indices: &[usize],
                                             targets_buf: &[usize],
@@ -3863,13 +4501,9 @@ impl AssignmentState {
                         }
                         caps.clear();
                         floors.clear();
-                        for (pos, &ci) in indices[..k].iter().enumerate() {
+                        for &ci in &indices[..k] {
                             caps.push(cands[ci].1);
-                            floors.push(if pin_init && pos == 0 {
-                                init_floor
-                            } else {
-                                cands[ci].2
-                            });
+                            floors.push(cands[ci].2);
                         }
                         let fracs_opt = if may_have_coupled {
                             self.collect_coupled_rows(
@@ -3906,47 +4540,14 @@ impl AssignmentState {
                             if parts.len() < 2 || (sum_kept - 1.0).abs() > 1e-6 {
                                 continue;
                             }
-                            // If continuous renormalization slightly exceeded resource-space
-                            // capacity on a saturated part, trim it back and shift the tiny
-                            // deficit to parts with remaining headroom.
-                            if quantum_denom.is_none() {
-                                let mut deficit = 0.0_f64;
-                                let mut part_caps = Vec::with_capacity(parts.len());
-                                let mut any_over = false;
-                                for &mut (t, ref mut f) in &mut parts {
-                                    let cap_f = self.max_unscoped_capacity_fraction(model, u, t);
-                                    part_caps.push(cap_f);
-                                    if !self.part_fits_unscoped_capacity(model, u, t, *f) {
-                                        any_over = true;
-                                        let new_f = (*f).min(cap_f);
-                                        deficit += *f - new_f;
-                                        *f = new_f;
-                                    }
-                                }
-                                if any_over && deficit > 0.0 {
-                                    for (&mut (t, ref mut f), &cap_f) in
-                                        parts.iter_mut().zip(part_caps.iter())
-                                    {
-                                        let slack = (cap_f - *f).max(0.0);
-                                        if slack > 0.0 {
-                                            let add = deficit.min(slack);
-                                            if self.part_fits_unscoped_capacity(
-                                                model,
-                                                u,
-                                                t,
-                                                *f + add,
-                                            ) {
-                                                *f += add;
-                                                deficit -= add;
-                                                if deficit <= 1e-15 {
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                    }
+                            if parts.len() < k && has_min_scopes {
+                                pruned_targets.clear();
+                                pruned_targets.extend(parts.iter().map(|&(t, _)| t));
+                                if !self.split_set_satisfies_min_scopes(model, u, &pruned_targets) {
+                                    continue;
                                 }
                             }
-                            if !self.can_place_split_parts(model, u, &parts) {
+                            if !self.parts_satisfy_hard_resources(model, u, &parts) {
                                 continue;
                             }
                             return Some(parts);
@@ -3955,8 +4556,8 @@ impl AssignmentState {
                     None
                 };
 
-                if !has_part_conflicts {
-                    // Fast path: no pairwise part conflicts; pure index range 0..upper_k.
+                if !has_part_conflicts && !has_min_scopes {
+                    // Fast path: no pairwise part conflicts or min_scopes; pure index range 0..upper_k.
                     for (i, cand) in cands.iter().enumerate().take(upper_k) {
                         picked_idx.push(i);
                         picked_targets.push(cand.0);
@@ -3966,11 +4567,11 @@ impl AssignmentState {
                     {
                         return Some(parts);
                     }
-                    if !may_have_coupled {
+                    if !may_have_coupled && !has_hetero_floors {
                         return None;
                     }
-                    // Coupled fallback: probe non-prefix pairs when early targets share a tight
-                    // hard quota or scoped capacity.
+                    // Coupled / heterogeneous-floor fallback: probe non-prefix pairs when early
+                    // targets share a tight hard quota, scoped capacity, or have incompatible floors.
                     if pin_init {
                         let second_limit = cands.len().min(32);
                         for second in 1..second_limit {
@@ -4033,82 +4634,156 @@ impl AssignmentState {
                 }
 
                 // General path: greedily assemble mutually compatible non-prefix index subsets,
-                // wrapping around `0..start` so earlier compatible partitions (e.g. `t0(a1, c1)`
-                // paired with `t2(a2, c3) + t3(a2, c3)`) are never missed.
-                if pin_init {
-                    let second_limit = cands.len().min(32);
-                    for second in 1..second_limit {
-                        picked_idx.clear();
-                        picked_targets.clear();
-                        picked_idx.push(0);
-                        picked_targets.push(cands[0].0);
-                        if !self.split_target_compatible_with_picked(
-                            model,
-                            u,
-                            cands[second].0,
-                            &picked_targets,
-                        ) {
-                            continue;
-                        }
-                        picked_idx.push(second);
-                        picked_targets.push(cands[second].0);
-                        for idx in (second + 1..cands.len()).chain(1..second) {
-                            if picked_idx.len() >= upper_k {
-                                break;
-                            }
-                            let cand_t = cands[idx].0;
-                            if self.split_target_compatible_with_picked(
-                                model,
-                                u,
-                                cand_t,
-                                &picked_targets,
-                            ) {
-                                picked_idx.push(idx);
-                                picked_targets.push(cand_t);
-                            }
-                        }
-                        if picked_idx.len() >= 2
-                            && let Some(parts) = try_from_indices(
-                                &picked_idx,
-                                &picked_targets,
-                                &mut caps,
-                                &mut floors,
-                            )
+                // wrapping around `0..start` so earlier compatible partitions are never missed.
+                // When `has_min_scopes` is active and the first pass finds no feasible subset,
+                // run a scope-diversified pass prioritizing candidates in unseen `Spread` scopes.
+                let adds_new_min_scope = |cand_t: usize, picked: &[usize]| -> bool {
+                    for &ci in &model.non_quota_constraints {
+                        if let CompiledConstraint::Spread {
+                            unit_bucket_id,
+                            target_location_id,
+                            min_scopes: Some(min_s),
+                            ..
+                        } = &model.constraints[ci]
+                            && *min_s >= 1
+                            && unit_bucket_id[u].is_some()
+                            && let Some(cand_loc) = target_location_id[cand_t]
+                            && !picked
+                                .iter()
+                                .any(|&pt| target_location_id[pt] == Some(cand_loc))
                         {
-                            return Some(parts);
+                            return true;
                         }
                     }
+                    false
+                };
+
+                let passes: &[bool] = if has_min_scopes {
+                    &[false, true]
                 } else {
-                    let start_limit = cands.len().min(32);
-                    for start in 0..start_limit {
-                        picked_idx.clear();
-                        picked_targets.clear();
-                        picked_idx.push(start);
-                        picked_targets.push(cands[start].0);
-                        for idx in (start + 1..cands.len()).chain(0..start) {
-                            if picked_idx.len() >= upper_k {
-                                break;
-                            }
-                            let cand_t = cands[idx].0;
-                            if self.split_target_compatible_with_picked(
+                    &[false]
+                };
+
+                for &diversify in passes {
+                    if pin_init {
+                        let second_limit = cands.len().min(32);
+                        for second in 1..second_limit {
+                            picked_idx.clear();
+                            picked_targets.clear();
+                            picked_idx.push(0);
+                            picked_targets.push(cands[0].0);
+                            if !self.split_target_compatible_with_picked(
                                 model,
                                 u,
-                                cand_t,
+                                cands[second].0,
                                 &picked_targets,
                             ) {
-                                picked_idx.push(idx);
-                                picked_targets.push(cand_t);
+                                continue;
+                            }
+                            picked_idx.push(second);
+                            picked_targets.push(cands[second].0);
+                            if diversify {
+                                for idx in (second + 1..cands.len()).chain(1..second) {
+                                    if picked_idx.len() >= upper_k {
+                                        break;
+                                    }
+                                    let cand_t = cands[idx].0;
+                                    if adds_new_min_scope(cand_t, &picked_targets)
+                                        && self.split_target_compatible_with_picked(
+                                            model,
+                                            u,
+                                            cand_t,
+                                            &picked_targets,
+                                        )
+                                    {
+                                        picked_idx.push(idx);
+                                        picked_targets.push(cand_t);
+                                    }
+                                }
+                            }
+                            for idx in (second + 1..cands.len()).chain(1..second) {
+                                if picked_idx.len() >= upper_k {
+                                    break;
+                                }
+                                if diversify && picked_idx.contains(&idx) {
+                                    continue;
+                                }
+                                let cand_t = cands[idx].0;
+                                if self.split_target_compatible_with_picked(
+                                    model,
+                                    u,
+                                    cand_t,
+                                    &picked_targets,
+                                ) {
+                                    picked_idx.push(idx);
+                                    picked_targets.push(cand_t);
+                                }
+                            }
+                            if picked_idx.len() >= 2
+                                && let Some(parts) = try_from_indices(
+                                    &picked_idx,
+                                    &picked_targets,
+                                    &mut caps,
+                                    &mut floors,
+                                )
+                            {
+                                return Some(parts);
                             }
                         }
-                        if picked_idx.len() >= 2
-                            && let Some(parts) = try_from_indices(
-                                &picked_idx,
-                                &picked_targets,
-                                &mut caps,
-                                &mut floors,
-                            )
-                        {
-                            return Some(parts);
+                    } else {
+                        let start_limit = cands.len().min(32);
+                        for start in 0..start_limit {
+                            picked_idx.clear();
+                            picked_targets.clear();
+                            picked_idx.push(start);
+                            picked_targets.push(cands[start].0);
+                            if diversify {
+                                for idx in (start + 1..cands.len()).chain(0..start) {
+                                    if picked_idx.len() >= upper_k {
+                                        break;
+                                    }
+                                    let cand_t = cands[idx].0;
+                                    if adds_new_min_scope(cand_t, &picked_targets)
+                                        && self.split_target_compatible_with_picked(
+                                            model,
+                                            u,
+                                            cand_t,
+                                            &picked_targets,
+                                        )
+                                    {
+                                        picked_idx.push(idx);
+                                        picked_targets.push(cand_t);
+                                    }
+                                }
+                            }
+                            for idx in (start + 1..cands.len()).chain(0..start) {
+                                if picked_idx.len() >= upper_k {
+                                    break;
+                                }
+                                if diversify && picked_idx.contains(&idx) {
+                                    continue;
+                                }
+                                let cand_t = cands[idx].0;
+                                if self.split_target_compatible_with_picked(
+                                    model,
+                                    u,
+                                    cand_t,
+                                    &picked_targets,
+                                ) {
+                                    picked_idx.push(idx);
+                                    picked_targets.push(cand_t);
+                                }
+                            }
+                            if picked_idx.len() >= 2
+                                && let Some(parts) = try_from_indices(
+                                    &picked_idx,
+                                    &picked_targets,
+                                    &mut caps,
+                                    &mut floors,
+                                )
+                            {
+                                return Some(parts);
+                            }
                         }
                     }
                 }
@@ -4127,17 +4802,28 @@ impl AssignmentState {
                 }
                 chosen = try_allocate(&cands, upper_k);
             }
+            if chosen.is_none() && has_hetero_floors {
+                if pin_init {
+                    cands[1..].sort_by(|a, b| {
+                        a.2.total_cmp(&b.2)
+                            .then_with(|| b.1.total_cmp(&a.1))
+                            .then_with(|| a.0.cmp(&b.0))
+                    });
+                } else {
+                    cands.sort_by(|a, b| {
+                        a.2.total_cmp(&b.2)
+                            .then_with(|| b.1.total_cmp(&a.1))
+                            .then_with(|| a.0.cmp(&b.0))
+                    });
+                }
+                chosen = try_allocate(&cands, upper_k);
+            }
 
             if let Some(parts) = chosen {
-                // Evaluate total incremental score of this cohort's split.
+                // Evaluate exact joint incremental score of this cohort's split (accumulating
+                // shared soft `QuotaOverage` across all parts together).
                 let mut total_delta = vec![0.0; nt];
-                let mut part_delta = vec![0.0; nt];
-                for &(t, frac) in &parts {
-                    self.delta_place_part_separable(model, u, t, frac, &mut part_delta);
-                    for (acc, &v) in total_delta.iter_mut().zip(part_delta.iter()) {
-                        *acc += v;
-                    }
-                }
+                self.delta_place_split_separable(model, u, &parts, &mut total_delta);
                 let is_better = match &best_score {
                     None => true,
                     Some(bs) => cmp_dense_lex(&total_delta, bs) == Ordering::Less,
@@ -4170,12 +4856,24 @@ impl AssignmentState {
         self.target_unit_count[t] -= 1;
         let nr = model.num_resources();
         let moved_in = model.initial_assignment[u] != Some(t);
+        let target_empty = self.target_unit_count[t] == 0;
         for r in 0..nr {
-            let d = model.demand_on(u, t, r);
-            self.target_used[t * nr + r] -= d;
-            if moved_in {
-                self.target_transient_incoming[t * nr + r] -= d;
+            let slot = t * nr + r;
+            if target_empty {
+                self.target_used[slot] = 0.0;
+                self.target_transient_incoming[slot] = 0.0;
+            } else {
+                let d = model.demand_on(u, t, r);
+                self.target_used[slot] -= d;
+                clamp_tiny_neg(&mut self.target_used[slot]);
+                if moved_in {
+                    self.target_transient_incoming[slot] -= d;
+                    clamp_tiny_neg(&mut self.target_transient_incoming[slot]);
+                }
             }
+        }
+        if model.has_scoped_capacity {
+            self.update_scoped_capacity(model, u, t, 1.0, false);
         }
 
         if let Some(init_t) = model.initial_assignment[u]
@@ -4184,8 +4882,13 @@ impl AssignmentState {
             self.total_moves -= 1;
             self.outgoing_moves[init_t] -= 1;
             self.incoming_moves[t] -= 1;
-            for (r, slot) in self.moved_resource.iter_mut().enumerate().take(nr) {
-                *slot -= model.demand_on(u, init_t, r);
+            if self.total_moves == 0 {
+                self.moved_resource.fill(0.0);
+            } else {
+                for (r, slot) in self.moved_resource.iter_mut().enumerate().take(nr) {
+                    *slot -= model.demand_on(u, init_t, r);
+                    clamp_tiny_neg(slot);
+                }
             }
         }
 
@@ -4196,6 +4899,7 @@ impl AssignmentState {
                     None => 1.0,
                 };
                 self.quota_used[quota_idx] -= dec;
+                clamp_tiny_neg(&mut self.quota_used[quota_idx]);
             });
         }
         if !model.depend_table_sizes.is_empty()
@@ -4234,34 +4938,31 @@ impl AssignmentState {
             match &model.constraints[ci] {
                 CompiledConstraint::Capacity {
                     resource_idx,
-                    max_utilization,
-                    max_absolute,
-                    scope_key,
                     transient,
                     target_limits,
+                    scoped_cap_idx,
+                    target_scope_id,
+                    unit_init_scope_id,
+                    scope_limits,
+                    scope_transient_base,
                     ..
                 } => {
                     let dem = model.demand_on(u, t, *resource_idx);
                     if dem <= 0.0 {
                         continue;
                     }
-                    if let Some(s_key) = scope_key {
-                        if let Some(s_val) = model.target_scopes[t].get(s_key) {
-                            let mut scope_used = dem;
-                            let mut scope_cap = 0.0;
-                            for other_t in 0..model.num_targets() {
-                                if model.target_scopes[other_t].get(s_key) == Some(s_val) {
-                                    scope_used += self.target_used[other_t * nr + *resource_idx];
-                                    scope_cap += model.target_capacity[other_t * nr + *resource_idx];
-                                }
-                            }
-                            if let Some(max_u) = max_utilization
-                                && scope_used > scope_cap * max_u + EPSILON
-                            {
+                    if let Some(sc_idx) = scoped_cap_idx {
+                        if let Some(sid) = target_scope_id[t] {
+                            let lim = scope_limits[sid];
+                            if self.scoped_cap_used[*sc_idx][sid] + dem > lim + EPSILON {
                                 return false;
                             }
-                            if let Some(max_a) = max_absolute
-                                && scope_used > *max_a + EPSILON
+                            if *transient
+                                && unit_init_scope_id[u] != Some(sid)
+                                && scope_transient_base[sid]
+                                    + self.scoped_cap_transient_incoming[*sc_idx][sid]
+                                    + dem
+                                    > lim + EPSILON
                             {
                                 return false;
                             }
@@ -4353,7 +5054,7 @@ impl AssignmentState {
                         }
                     }
                     if let Some(min_s) = min_scopes
-                        && *min_s > 1
+                        && *min_s >= 1
                     {
                         let mut seen_locs: [usize; 16] = [usize::MAX; 16];
                         let mut distinct = 0usize;
@@ -4386,10 +5087,12 @@ impl AssignmentState {
                                     }
                                 });
                             } else {
-                                remaining_unplaced += 1;
+                                remaining_unplaced = remaining_unplaced.saturating_add(
+                                    unplaced_member_max_scopes(model, other_u, *min_s),
+                                );
                             }
                         }
-                        if distinct + remaining_unplaced < *min_s {
+                        if distinct.saturating_add(remaining_unplaced) < *min_s {
                             return false;
                         }
                     }
@@ -4438,15 +5141,16 @@ impl AssignmentState {
                     target_scope_id,
                     num_scopes,
                     deps_of,
+                    is_dep_holder,
                     ..
                 } => {
                     if let Some(g) = unit_group_id[u]
-                        && !deps_of[g].is_empty()
+                        && is_dep_holder[g]
                     {
                         let Some(s) = target_scope_id[t] else {
                             return false;
                         };
-                        if check_depend {
+                        if check_depend && !deps_of[g].is_empty() {
                             let counts = &self.depend_counts[*depend_idx];
                             for &dep_g in &deps_of[g] {
                                 if counts[dep_g * *num_scopes + s] == 0 {
@@ -4498,6 +5202,10 @@ impl AssignmentState {
         from_t: usize,
         to_t: usize,
     ) -> bool {
+        debug_assert!(
+            !self.is_unit_placed(u),
+            "can_leave_scope must be called after unplacing unit {u}"
+        );
         for &ci in &model.non_quota_constraints {
             if let CompiledConstraint::Depend {
                 depend_idx,
@@ -4558,6 +5266,60 @@ impl AssignmentState {
         true
     }
 
+    /// Read-only check of whether placing unplaced `u` onto `t` leaves all `Depend` constraints
+    /// satisfied across every scope (both `u`'s outgoing dependencies and any already-placed
+    /// dependent groups that require `u` as a provider).
+    pub(crate) fn depend_ok_if_placed(&self, model: &CompiledModel, u: usize, t: usize) -> bool {
+        debug_assert!(
+            !self.is_unit_placed(u),
+            "depend_ok_if_placed must be called while unit {u} is unplaced"
+        );
+        if self.depend_missing_scope > 0 {
+            return false;
+        }
+        for &ci in &model.non_quota_constraints {
+            if let CompiledConstraint::Depend {
+                depend_idx,
+                unit_group_id,
+                target_scope_id,
+                num_scopes,
+                deps_of,
+                is_dep_holder,
+                ..
+            } = &model.constraints[ci]
+            {
+                let u_g = unit_group_id[u];
+                let t_s = target_scope_id[t];
+                if let Some(ug) = u_g
+                    && is_dep_holder[ug]
+                    && t_s.is_none()
+                {
+                    return false;
+                }
+                let counts = &self.depend_counts[*depend_idx];
+                let eff = |g: usize, s: usize| -> u32 {
+                    counts[g * *num_scopes + s]
+                        + u32::from(u_g == Some(g) && t_s == Some(s))
+                };
+                for (g, deps) in deps_of.iter().enumerate() {
+                    if deps.is_empty() {
+                        continue;
+                    }
+                    for s in 0..*num_scopes {
+                        if eff(g, s) > 0 {
+                            for &dep_g in deps {
+                                if eff(dep_g, s) == 0 {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
     /// Detailed rejection reasons for placing `u` onto `t` (called only when building explanations).
     pub fn check_place(&self, model: &CompiledModel, u: usize, t: usize) -> Vec<String> {
         let mut reasons = model.static_rejection_reasons(u, t);
@@ -4573,21 +5335,25 @@ impl AssignmentState {
                     scope_key,
                     transient,
                     target_limits,
+                    scoped_cap_idx,
+                    target_scope_id,
+                    unit_init_scope_id,
+                    scope_caps,
+                    scope_limits,
+                    scope_transient_base,
                 } => {
                     let dem = model.demand_on(u, t, *resource_idx);
                     if dem <= 0.0 {
                         continue;
                     }
-                    if let Some(s_key) = scope_key {
-                        if let Some(s_val) = model.target_scopes[t].get(s_key) {
-                            let mut scope_used = dem;
-                            let mut scope_cap = 0.0;
-                            for other_t in 0..model.num_targets() {
-                                if model.target_scopes[other_t].get(s_key) == Some(s_val) {
-                                    scope_used += self.target_used[other_t * nr + *resource_idx];
-                                    scope_cap += model.target_capacity[other_t * nr + *resource_idx];
-                                }
-                            }
+                    if let (Some(s_key), Some(sc_idx)) = (scope_key, scoped_cap_idx) {
+                        if let Some(sid) = target_scope_id[t] {
+                            let s_val = model.target_scopes[t]
+                                .get(s_key)
+                                .map(String::as_str)
+                                .unwrap_or("");
+                            let scope_used = self.scoped_cap_used[*sc_idx][sid] + dem;
+                            let scope_cap = scope_caps[sid];
                             if let Some(max_u) = max_utilization {
                                 let limit = scope_cap * max_u;
                                 if scope_used > limit + EPSILON {
@@ -4602,6 +5368,17 @@ impl AssignmentState {
                                 reasons.push(format!(
                                     "scope absolute capacity exceeded ({s_key}={s_val}, {resource_name}): {scope_used:.2} > {max_a:.2}"
                                 ));
+                            }
+                            if *transient && unit_init_scope_id[u] != Some(sid) {
+                                let tr_used = scope_transient_base[sid]
+                                    + self.scoped_cap_transient_incoming[*sc_idx][sid]
+                                    + dem;
+                                if tr_used > scope_limits[sid] + EPSILON {
+                                    reasons.push(format!(
+                                        "scope transient capacity exceeded ({s_key}={s_val}, {resource_name}): {tr_used:.2} > {:.2}",
+                                        scope_limits[sid]
+                                    ));
+                                }
                             }
                         }
                     } else {
@@ -4693,7 +5470,7 @@ impl AssignmentState {
                         }
                     }
                     if let Some(min_s) = min_scopes
-                        && *min_s > 1
+                        && *min_s >= 1
                     {
                         let mut seen = std::collections::HashSet::new();
                         if let Some(cand_loc) = target_location_id[t] {
@@ -4711,14 +5488,23 @@ impl AssignmentState {
                                     }
                                 });
                             } else {
-                                remaining_unplaced += 1;
+                                remaining_unplaced = remaining_unplaced.saturating_add(
+                                    unplaced_member_max_scopes(model, other_u, *min_s),
+                                );
                             }
                         }
-                        if seen.len() + remaining_unplaced < *min_s {
-                            reasons.push(format!(
-                                "min_scopes violated ({label}={bucket}): {} distinct scopes < min {min_s}",
-                                seen.len() + remaining_unplaced
-                            ));
+                        let max_possible = seen.len().saturating_add(remaining_unplaced);
+                        if max_possible < *min_s {
+                            if target_location_id[t].is_none() {
+                                reasons.push(format!(
+                                    "min_scopes violated ({label}={bucket}): target '{}' missing location ({max_possible} distinct scopes < min {min_s})",
+                                    model.target_names[t]
+                                ));
+                            } else {
+                                reasons.push(format!(
+                                    "min_scopes violated ({label}={bucket}): {max_possible} distinct scopes < min {min_s}"
+                                ));
+                            }
                         }
                     }
                 }
@@ -4762,7 +5548,9 @@ impl AssignmentState {
                                 return;
                             }
                             if let Some(loc_key) = location_key {
-                                if target_location[t] != target_location[other_t] {
+                                if target_location[other_t].as_deref().is_some_and(|other_loc| {
+                                    Some(other_loc) != target_location[t].as_deref()
+                                }) {
                                     reasons.push(format!(
                                         "colocate violated ({label}={bucket}{within_suffix} must share {loc_key} {:?} with '{}')",
                                         target_location[other_t], model.unit_names[other_u]
@@ -4790,10 +5578,11 @@ impl AssignmentState {
                     target_scope_id,
                     num_scopes,
                     deps_of,
+                    is_dep_holder,
                     ..
                 } => {
                     if let Some(g) = unit_group_id[u]
-                        && !deps_of[g].is_empty()
+                        && is_dep_holder[g]
                     {
                         match target_scope_id[t] {
                             None => reasons.push(format!(
@@ -4944,11 +5733,8 @@ impl AssignmentState {
                                     continue;
                                 }
                                 let cap = model.target_capacity[t * nr + *resource_idx];
-                                if cap > 1e-150 {
-                                    let util = self.target_used[t * nr + *resource_idx] / cap;
-                                    if util.is_finite() {
-                                        mx = mx.max(util);
-                                    }
+                                if cap > 0.0 {
+                                    mx = mx.max(self.target_used[t * nr + *resource_idx] / cap);
                                 }
                             }
                             mx
@@ -4961,15 +5747,12 @@ impl AssignmentState {
                                     continue;
                                 }
                                 let cap = model.target_capacity[t * nr + *resource_idx];
-                                if cap > 1e-150 {
-                                    let util = self.target_used[t * nr + *resource_idx] / cap;
-                                    if util.is_finite() {
-                                        sum += util;
-                                        cnt += 1;
-                                    }
+                                if cap > 0.0 {
+                                    sum += self.target_used[t * nr + *resource_idx] / cap;
+                                    cnt += 1;
                                 }
                             }
-                            if cnt == 0 || !sum.is_finite() {
+                            if cnt == 0 {
                                 0.0
                             } else {
                                 let mean = sum / (cnt as f64);
@@ -4979,11 +5762,10 @@ impl AssignmentState {
                                         continue;
                                     }
                                     let cap = model.target_capacity[t * nr + *resource_idx];
-                                    if cap > 1e-150 {
-                                        let util = self.target_used[t * nr + *resource_idx] / cap;
-                                        if util.is_finite() {
-                                            dev += (util - mean).abs();
-                                        }
+                                    if cap > 0.0 {
+                                        dev += (self.target_used[t * nr + *resource_idx] / cap
+                                            - mean)
+                                            .abs();
                                     }
                                 }
                                 dev
@@ -5123,9 +5905,10 @@ impl AssignmentState {
     pub fn violation_score(&self, model: &CompiledModel) -> f64 {
         let mut v = 0.0;
         let nr = model.num_resources();
-        // Static eligibility (`require` / `drain` rules): count +100.0 once per placed occupancy
-        // that violates static eligibility or lands on a drained target (consistent with
-        // `delta_violation_place`).
+        // Static eligibility (`require` / `forbid` / `drain` rules): a pre-assigned unit in
+        // Rebalance mode may start on a drained or statically ineligible target. Since
+        // `eligible_targets_for(u)` already excludes drained targets, count once per occupancy to
+        // avoid double-counting drained targets.
         for u in 0..model.num_units() {
             self.for_each_unit_target(u, |t| {
                 if (model.has_drained_targets && model.drained[t])
@@ -5142,33 +5925,26 @@ impl AssignmentState {
             match &model.constraints[ci] {
                 CompiledConstraint::Capacity {
                     resource_idx,
-                    scope_key,
-                    max_utilization,
-                    max_absolute,
                     transient,
                     target_limits,
+                    scoped_cap_idx,
+                    scope_limits,
+                    scope_transient_base,
                     ..
                 } => {
-                    if let Some(sk) = scope_key {
-                        let mut scope_totals: HashMap<&str, (f64, f64)> = HashMap::new();
-                        for (t, scopes) in model.target_scopes.iter().enumerate() {
-                            if let Some(sv) = scopes.get(sk) {
-                                let slot = t * nr + *resource_idx;
-                                let entry = scope_totals.entry(sv.as_str()).or_insert((0.0, 0.0));
-                                entry.0 += self.target_used[slot];
-                                entry.1 += model.target_capacity[slot];
+                    if let Some(sc_idx) = scoped_cap_idx {
+                        let used_slice = &self.scoped_cap_used[*sc_idx];
+                        for (sid, &lim) in scope_limits.iter().enumerate() {
+                            let used = used_slice[sid];
+                            if used > lim + EPSILON {
+                                v += used - lim;
                             }
-                        }
-                        for (scope_used, scope_cap) in scope_totals.into_values() {
-                            let mut lim = f64::INFINITY;
-                            if let Some(mu) = max_utilization {
-                                lim = lim.min(scope_cap * mu);
-                            }
-                            if let Some(ma) = max_absolute {
-                                lim = lim.min(*ma);
-                            }
-                            if scope_used > lim + EPSILON {
-                                v += scope_used - lim;
+                            if *transient {
+                                let tr = scope_transient_base[sid]
+                                    + self.scoped_cap_transient_incoming[*sc_idx][sid];
+                                if tr > lim + EPSILON {
+                                    v += tr - lim;
+                                }
                             }
                         }
                     } else {
@@ -5212,18 +5988,14 @@ impl AssignmentState {
                         }
                         if max_per_scope.is_some() || min_scopes.is_some() {
                             let mut s_counts: HashMap<usize, usize> = HashMap::new();
-                            let mut placed_members = 0usize;
+                            let mut placed_any = false;
                             for &u in members {
-                                let mut seen = false;
                                 self.for_each_unit_target(u, |t| {
-                                    seen = true;
+                                    placed_any = true;
                                     if let Some(loc) = target_location_id[t] {
                                         *s_counts.entry(loc).or_insert(0) += 1;
                                     }
                                 });
-                                if seen {
-                                    placed_members += 1;
-                                }
                             }
                             if let Some(mps) = max_per_scope {
                                 for cnt in s_counts.values() {
@@ -5233,8 +6005,7 @@ impl AssignmentState {
                                 }
                             }
                             if let Some(ms) = min_scopes
-                                && *ms > 1
-                                && placed_members > 0
+                                && placed_any
                                 && s_counts.len() < *ms
                             {
                                 v += ((*ms - s_counts.len()) as f64) * 100.0;
@@ -5248,6 +6019,7 @@ impl AssignmentState {
                     target_scope_id,
                     deps_of,
                     num_scopes,
+                    is_dep_holder,
                     ..
                 } => {
                     let counts = &self.depend_counts[*depend_idx];
@@ -5255,7 +6027,7 @@ impl AssignmentState {
                         let Some(g) = *grp else {
                             continue;
                         };
-                        if deps_of[g].is_empty() {
+                        if !is_dep_holder[g] {
                             continue;
                         }
                         self.for_each_unit_target(u, |t| {
@@ -5356,57 +6128,244 @@ impl AssignmentState {
     }
 
     /// Exact incremental change in [`Self::violation_score`] from placing currently-unplaced unit
-    /// `u` atomically on target `t`, valid when all constraints are unscoped `Capacity`, `Quota`,
-    /// or `Drain` (i.e. no `Colocate` / `MaxDistinctGroups`). Runs in `O(nr + |Q(u, t)|)`.
+    /// `u` atomically on target `t`, valid when all constraints are `Capacity` (unscoped or
+    /// scoped), `Quota`, `Require`, `Drain`, `Spread`, `MaxChurn`, or `MaxDistinctGroups` (i.e.
+    /// no `Colocate` or `Depend`). Runs in `O(nr + |Q(u, t)| + |bucket(u)|)`.
     #[inline]
     pub fn delta_violation_place(&self, model: &CompiledModel, u: usize, t: usize) -> f64 {
+        debug_assert!(!self.is_unit_placed(u));
         let mut dv = 0.0;
         let nr = model.num_resources();
         if (model.has_drained_targets && model.drained[t]) || !model.is_statically_eligible(u, t) {
             dv += 100.0;
         }
         for &ci in &model.non_quota_constraints {
-            if let CompiledConstraint::Capacity {
-                resource_idx,
-                scope_key,
-                transient,
-                target_limits,
-                ..
-            } = &model.constraints[ci]
-                && scope_key.is_none()
-            {
-                let dem = model.demand_on(u, t, *resource_idx);
-                if dem > 0.0 {
-                    let slot = t * nr + *resource_idx;
-                    let lim = target_limits[t];
-                    let old_u = self.target_used[slot];
-                    let new_u = old_u + dem;
-                    let old_ex = if old_u > lim + EPSILON {
-                        old_u - lim
-                    } else {
-                        0.0
-                    };
-                    let new_ex = if new_u > lim + EPSILON {
-                        new_u - lim
-                    } else {
-                        0.0
-                    };
-                    dv += new_ex - old_ex;
-                    if *transient && model.initial_assignment[u] != Some(t) {
-                        let old_tr = model.target_transient_base[slot]
-                            + self.target_transient_incoming[slot];
-                        let new_tr = old_tr + dem;
-                        let old_tr_ex = if old_tr > lim + EPSILON {
-                            old_tr - lim
+            match &model.constraints[ci] {
+                CompiledConstraint::Capacity {
+                    resource_idx,
+                    transient,
+                    target_limits,
+                    scoped_cap_idx,
+                    target_scope_id,
+                    unit_init_scope_id,
+                    scope_limits,
+                    scope_transient_base,
+                    ..
+                } => {
+                    let dem = model.demand_on(u, t, *resource_idx);
+                    if dem > 0.0 {
+                        if let Some(sc_idx) = scoped_cap_idx {
+                            if let Some(sid) = target_scope_id[t] {
+                                let lim = scope_limits[sid];
+                                let old_u = self.scoped_cap_used[*sc_idx][sid];
+                                let new_u = old_u + dem;
+                                let old_ex = if old_u > lim + EPSILON {
+                                    old_u - lim
+                                } else {
+                                    0.0
+                                };
+                                let new_ex = if new_u > lim + EPSILON {
+                                    new_u - lim
+                                } else {
+                                    0.0
+                                };
+                                dv += new_ex - old_ex;
+                                if *transient && unit_init_scope_id[u] != Some(sid) {
+                                    let old_tr = scope_transient_base[sid]
+                                        + self.scoped_cap_transient_incoming[*sc_idx][sid];
+                                    let new_tr = old_tr + dem;
+                                    let old_tr_ex = if old_tr > lim + EPSILON {
+                                        old_tr - lim
+                                    } else {
+                                        0.0
+                                    };
+                                    let new_tr_ex = if new_tr > lim + EPSILON {
+                                        new_tr - lim
+                                    } else {
+                                        0.0
+                                    };
+                                    dv += new_tr_ex - old_tr_ex;
+                                }
+                            }
                         } else {
-                            0.0
-                        };
-                        let new_tr_ex = if new_tr > lim + EPSILON {
-                            new_tr - lim
-                        } else {
-                            0.0
-                        };
-                        dv += new_tr_ex - old_tr_ex;
+                            let slot = t * nr + *resource_idx;
+                            let lim = target_limits[t];
+                            let old_u = self.target_used[slot];
+                            let new_u = old_u + dem;
+                            let old_ex = if old_u > lim + EPSILON {
+                                old_u - lim
+                            } else {
+                                0.0
+                            };
+                            let new_ex = if new_u > lim + EPSILON {
+                                new_u - lim
+                            } else {
+                                0.0
+                            };
+                            dv += new_ex - old_ex;
+                            if *transient && model.initial_assignment[u] != Some(t) {
+                                let old_tr = model.target_transient_base[slot]
+                                    + self.target_transient_incoming[slot];
+                                let new_tr = old_tr + dem;
+                                let old_tr_ex = if old_tr > lim + EPSILON {
+                                    old_tr - lim
+                                } else {
+                                    0.0
+                                };
+                                let new_tr_ex = if new_tr > lim + EPSILON {
+                                    new_tr - lim
+                                } else {
+                                    0.0
+                                };
+                                dv += new_tr_ex - old_tr_ex;
+                            }
+                        }
+                    }
+                }
+                CompiledConstraint::Spread {
+                    unit_bucket_id,
+                    bucket_units,
+                    max_per_target,
+                    target_location_id,
+                    max_per_scope,
+                    min_scopes,
+                    ..
+                } => {
+                    if let Some(bid) = unit_bucket_id[u] {
+                        let members = &bucket_units[bid];
+                        if let Some(mpt) = max_per_target {
+                            let mut cnt = 0usize;
+                            for &other_u in members {
+                                self.for_each_unit_target(other_u, |ot| {
+                                    if ot == t {
+                                        cnt += 1;
+                                    }
+                                });
+                            }
+                            if cnt >= *mpt {
+                                dv += 100.0;
+                            }
+                        }
+                        if let Some(mps) = max_per_scope
+                            && let Some(loc) = target_location_id[t]
+                        {
+                            let mut cnt = 0usize;
+                            for &other_u in members {
+                                self.for_each_unit_target(other_u, |ot| {
+                                    if target_location_id[ot] == Some(loc) {
+                                        cnt += 1;
+                                    }
+                                });
+                            }
+                            if cnt >= *mps {
+                                dv += 100.0;
+                            }
+                        }
+                        if let Some(ms) = min_scopes {
+                            let mut seen_locs = [usize::MAX; 16];
+                            let mut distinct = 0usize;
+                            let mut extra_locs: Vec<usize> = Vec::new();
+                            let mut other_placed_any = false;
+                            let t_loc = target_location_id[t];
+                            let mut t_loc_seen = false;
+                            for &other_u in members {
+                                self.for_each_unit_target(other_u, |ot| {
+                                    other_placed_any = true;
+                                    if let Some(lid) = target_location_id[ot] {
+                                        if Some(lid) == t_loc {
+                                            t_loc_seen = true;
+                                        }
+                                        let already = if distinct <= 16 {
+                                            seen_locs[..distinct].contains(&lid)
+                                        } else {
+                                            seen_locs.contains(&lid) || extra_locs.contains(&lid)
+                                        };
+                                        if !already {
+                                            if distinct < 16 {
+                                                seen_locs[distinct] = lid;
+                                            } else {
+                                                extra_locs.push(lid);
+                                            }
+                                            distinct += 1;
+                                        }
+                                    }
+                                });
+                            }
+                            let before_v = if other_placed_any && distinct < *ms {
+                                ((*ms - distinct) as f64) * 100.0
+                            } else {
+                                0.0
+                            };
+                            let after_distinct =
+                                distinct + usize::from(t_loc.is_some() && !t_loc_seen);
+                            let after_v = if after_distinct < *ms {
+                                ((*ms - after_distinct) as f64) * 100.0
+                            } else {
+                                0.0
+                            };
+                            dv += after_v - before_v;
+                        }
+                    }
+                }
+                CompiledConstraint::MaxDistinctGroups {
+                    distinct_idx,
+                    unit_group_id,
+                    target_loc_id,
+                    num_groups,
+                    max_distinct,
+                    ..
+                } => {
+                    if let (Some(g), Some(loc)) = (unit_group_id[u], target_loc_id[t])
+                        && self.distinct_group_counts[*distinct_idx][loc * *num_groups + g] == 0
+                        && self.distinct_groups_in_scope[*distinct_idx][loc] >= *max_distinct
+                    {
+                        dv += 100.0;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !model.churn_constraints.is_empty()
+            && let Some(init_t) = model.initial_assignment[u]
+            && init_t != t
+        {
+            for &ci in &model.churn_constraints {
+                if let CompiledConstraint::MaxChurn {
+                    max_total_moves,
+                    max_moves_per_target,
+                    max_moved_resource,
+                } = &model.constraints[ci]
+                {
+                    if let Some(max_total) = max_total_moves
+                        && self.total_moves >= *max_total
+                    {
+                        dv += 100.0;
+                    }
+                    if let Some(max_per) = max_moves_per_target {
+                        if self.outgoing_moves[init_t] >= *max_per {
+                            dv += 100.0;
+                        }
+                        if self.incoming_moves[t] >= *max_per {
+                            dv += 100.0;
+                        }
+                    }
+                    if let Some((ri, _, max_abs)) = max_moved_resource {
+                        let dem = model.demand_on(u, init_t, *ri);
+                        if dem > 0.0 {
+                            let old_m = self.moved_resource[*ri];
+                            let new_m = old_m + dem;
+                            let old_ex = if old_m > *max_abs + EPSILON {
+                                old_m - *max_abs
+                            } else {
+                                0.0
+                            };
+                            let new_ex = if new_m > *max_abs + EPSILON {
+                                new_m - *max_abs
+                            } else {
+                                0.0
+                            };
+                            dv += (new_ex - old_ex) * 100.0;
+                        }
                     }
                 }
             }
@@ -5440,8 +6399,9 @@ impl AssignmentState {
     }
 
     /// Collects linear coupling rows `sum_j a_{m,j} * f_j <= b_m` for hard `Quota` and scoped
-    /// `Capacity` constraints that touch at least 2 targets in `targets`. Single-target rows are
-    /// skipped because they are already folded into `max_feasible_fraction`.
+    /// `Capacity` (including scoped transient capacity) constraints that touch at least 2 targets
+    /// in `targets`. Single-target rows are skipped because they are already folded into
+    /// `max_feasible_fraction`.
     fn collect_coupled_rows(
         &self,
         model: &CompiledModel,
@@ -5481,7 +6441,7 @@ impl AssignmentState {
                     while end < hits.len() && hits[end].0 == qid {
                         end += 1;
                     }
-                    if end - i >= 2 {
+                    if end - i >= 2 && lim.is_finite() {
                         let start = rows_a.len();
                         rows_a.resize(start + k, 0.0);
                         for &(_, _, j, inc) in &hits[i..end] {
@@ -5494,22 +6454,24 @@ impl AssignmentState {
             }
         }
         if model.has_scoped_capacity {
-            let nr = model.num_resources();
-            for &ci in &model.non_quota_constraints {
+            for &ci in &model.scoped_cap_constraints {
                 if let CompiledConstraint::Capacity {
                     resource_idx,
-                    max_utilization,
-                    max_absolute,
-                    scope_key: Some(s_key),
+                    transient,
+                    scoped_cap_idx: Some(sc_idx),
+                    target_scope_id,
+                    unit_init_scope_id,
+                    scope_limits,
+                    scope_transient_base,
                     ..
                 } = &model.constraints[ci]
                 {
-                    let mut sh: Vec<(&str, usize, f64)> = Vec::new();
+                    let mut sh: Vec<(usize, usize, f64)> = Vec::new();
                     for (j, &t) in targets.iter().enumerate() {
-                        if let Some(s_val) = model.target_scopes[t].get(s_key) {
+                        if let Some(sid) = target_scope_id[t] {
                             let dem = model.demand_on(u, t, *resource_idx);
                             if dem > 0.0 {
-                                sh.push((s_val.as_str(), j, dem));
+                                sh.push((sid, j, dem));
                             }
                         }
                     }
@@ -5519,38 +6481,29 @@ impl AssignmentState {
                     sh.sort_unstable_by_key(|x| x.0);
                     let mut i = 0;
                     while i < sh.len() {
-                        let s_val = sh[i].0;
+                        let sid = sh[i].0;
                         let mut end = i + 1;
-                        while end < sh.len() && sh[end].0 == s_val {
+                        while end < sh.len() && sh[end].0 == sid {
                             end += 1;
                         }
                         if end - i >= 2 {
-                            let mut scope_used = 0.0;
-                            let mut scope_cap = 0.0;
-                            for other_t in 0..model.num_targets() {
-                                if model.target_scopes[other_t]
-                                    .get(s_key)
-                                    .map(String::as_str)
-                                    == Some(s_val)
-                                {
-                                    scope_used += self.target_used[other_t * nr + *resource_idx];
-                                    scope_cap += model.target_capacity[other_t * nr + *resource_idx];
-                                }
-                            }
-                            let mut lim = f64::INFINITY;
-                            if let Some(max_u) = max_utilization {
-                                lim = lim.min(scope_cap * max_u);
-                            }
-                            if let Some(max_a) = max_absolute {
-                                lim = lim.min(*max_a);
-                            }
+                            let lim = scope_limits[sid];
                             if lim.is_finite() {
+                                let mut rem =
+                                    (lim - self.scoped_cap_used[*sc_idx][sid]).max(0.0);
+                                if *transient && unit_init_scope_id[u] != Some(sid) {
+                                    let tr_rem = (lim
+                                        - scope_transient_base[sid]
+                                        - self.scoped_cap_transient_incoming[*sc_idx][sid])
+                                        .max(0.0);
+                                    rem = rem.min(tr_rem);
+                                }
                                 let start = rows_a.len();
                                 rows_a.resize(start + k, 0.0);
                                 for &(_, j, dem) in &sh[i..end] {
                                     rows_a[start + j] += dem;
                                 }
-                                rows_b.push((lim - scope_used).max(0.0));
+                                rows_b.push(rem);
                             }
                         }
                         i = end;
@@ -5620,11 +6573,12 @@ fn allocate_split_fractions(
         }
         let qf = q as f64;
         let q_u64 = q as u64;
+        let tick_eps = (qf * 64.0 * f64::EPSILON).clamp(1e-12, 1e-4);
         let mut lo = vec![0u64; k];
         let mut hi = vec![0u64; k];
         for i in 0..k {
-            lo[i] = (floors[i] * qf - EPSILON).ceil().max(1.0) as u64;
-            hi[i] = (caps[i] * qf + EPSILON).floor().max(0.0) as u64;
+            lo[i] = (floors[i] * qf - tick_eps).ceil().max(1.0) as u64;
+            hi[i] = (caps[i] * qf + tick_eps).floor().max(0.0) as u64;
             if lo[i] > hi[i] {
                 return None;
             }
@@ -5679,18 +6633,23 @@ fn allocate_split_fractions(
     let mut sum_floor = 0.0;
     let mut sum_cap = 0.0;
     for i in 0..k {
-        if floors[i] > caps[i] + EPSILON {
+        if floors[i] > caps[i] + 1e-12 {
             return None;
         }
         sum_floor += floors[i];
         sum_cap += caps[i];
     }
-    if sum_floor > 1.0 + EPSILON || sum_cap + EPSILON < 1.0 {
+    if sum_floor > 1.0 + 1e-12 || sum_cap + 1e-12 < 1.0 {
         return None;
     }
 
-    let mut fracs = floors.to_vec();
-    let mut rem = (1.0 - sum_floor).max(0.0);
+    let mut fracs: Vec<f64> = floors
+        .iter()
+        .zip(caps.iter())
+        .map(|(&fl, &cp)| fl.min(cp))
+        .collect();
+    let init_sum: f64 = fracs.iter().sum();
+    let mut rem = (1.0 - init_sum).max(0.0);
     let mut active: Vec<usize> = (0..k).collect();
     while rem > 1e-12 && !active.is_empty() {
         let total_slack: f64 = active.iter().map(|&i| (caps[i] - fracs[i]).max(0.0)).sum();
@@ -5702,8 +6661,9 @@ fn allocate_split_fractions(
         for &i in &active {
             let slack = (caps[i] - fracs[i]).max(0.0);
             let add = (rem * (slack / total_slack)).min(slack);
-            fracs[i] += add;
-            distributed += add;
+            let next_v = (fracs[i] + add).min(caps[i]);
+            distributed += next_v - fracs[i];
+            fracs[i] = next_v;
             if caps[i] - fracs[i] > 1e-12 {
                 next_active.push(i);
             }
@@ -5715,45 +6675,43 @@ fn allocate_split_fractions(
         }
     }
 
+    // Absorb residual rounding error strictly inside remaining `[floors[i], caps[i]]` slack so
+    // renormalization never pushes a capped target above `caps[i]` or below `floors[i]`.
     let mut sum_f: f64 = fracs.iter().sum();
-    if (sum_f - 1.0).abs() > 1e-6 || fracs.iter().any(|&f| f <= EPSILON) {
-        return None;
+    if sum_f < 1.0 - 1e-15 {
+        let mut need = 1.0 - sum_f;
+        for (f, &cap) in fracs.iter_mut().zip(caps.iter()) {
+            if need <= 1e-15 {
+                break;
+            }
+            let slack = (cap - *f).max(0.0);
+            let add = need.min(slack);
+            *f += add;
+            need -= add;
+        }
+        sum_f = fracs.iter().sum();
+    } else if sum_f > 1.0 + 1e-15 {
+        let mut excess = sum_f - 1.0;
+        for (f, &floor) in fracs.iter_mut().zip(floors.iter()) {
+            if excess <= 1e-15 {
+                break;
+            }
+            let slack = (*f - floor).max(0.0);
+            let sub = excess.min(slack);
+            *f -= sub;
+            excess -= sub;
+        }
+        sum_f = fracs.iter().sum();
     }
-    if (sum_f - 1.0).abs() > 1e-15 {
-        if sum_f < 1.0 {
-            let mut deficit = 1.0 - sum_f;
-            for (f, &cap) in fracs.iter_mut().zip(caps.iter()) {
-                let slack = (cap - *f).max(0.0);
-                if slack > 0.0 {
-                    let add = deficit.min(slack);
-                    *f += add;
-                    deficit -= add;
-                    if deficit <= 1e-15 {
-                        break;
-                    }
-                }
-            }
-            sum_f = fracs.iter().sum();
-        } else {
-            let mut excess = sum_f - 1.0;
-            for (f, &floor) in fracs.iter_mut().zip(floors.iter()) {
-                let room = (*f - floor).max(0.0);
-                if room > 0.0 {
-                    let sub = excess.min(room);
-                    *f -= sub;
-                    excess -= sub;
-                    if excess <= 1e-15 {
-                        break;
-                    }
-                }
-            }
-            sum_f = fracs.iter().sum();
-        }
-        if (sum_f - 1.0).abs() > 1e-15 {
-            for f in &mut fracs {
-                *f /= sum_f;
-            }
-        }
+
+    if (sum_f - 1.0).abs() > 1e-9
+        || fracs.iter().any(|&f| f <= EPSILON)
+        || fracs
+            .iter()
+            .enumerate()
+            .any(|(i, &f)| f + 1e-12 < floors[i] || f > caps[i] + 1e-12)
+    {
+        return None;
     }
     Some(fracs)
 }
@@ -5793,7 +6751,7 @@ fn allocate_split_fractions_coupled(
                 return None;
             }
         }
-        if lo_f > hi_f + EPSILON {
+        if lo_f > hi_f + 1e-12 {
             return None;
         }
         if let Some(q) = quantum_denominator {
@@ -5802,17 +6760,18 @@ fn allocate_split_fractions_coupled(
             }
             let qf = q as f64;
             let q_u64 = q as u64;
-            let lo0 = (floors[0] * qf - EPSILON).ceil().max(1.0) as u64;
-            let hi0 = (caps[0] * qf + EPSILON).floor().max(0.0) as u64;
-            let lo1 = (floors[1] * qf - EPSILON).ceil().max(1.0) as u64;
-            let hi1 = (caps[1] * qf + EPSILON).floor().max(0.0) as u64;
+            let tick_eps = (qf * 64.0 * f64::EPSILON).clamp(1e-12, 1e-4);
+            let lo0 = (floors[0] * qf - tick_eps).ceil().max(1.0) as u64;
+            let hi0 = (caps[0] * qf + tick_eps).floor().max(0.0) as u64;
+            let lo1 = (floors[1] * qf - tick_eps).ceil().max(1.0) as u64;
+            let hi1 = (caps[1] * qf + tick_eps).floor().max(0.0) as u64;
             if lo0 > hi0 || lo1 > hi1 {
                 return None;
             }
-            let l_q = ((lo_f * qf - EPSILON).ceil().max(1.0) as u64)
+            let l_q = ((lo_f * qf - tick_eps).ceil().max(1.0) as u64)
                 .max(lo0)
                 .max(q_u64.saturating_sub(hi1));
-            let u_q = ((hi_f * qf + EPSILON).floor().max(0.0) as u64)
+            let u_q = ((hi_f * qf + tick_eps).floor().max(0.0) as u64)
                 .min(q_u64 - 1)
                 .min(hi0)
                 .min(q_u64.saturating_sub(lo1));
@@ -5851,10 +6810,10 @@ fn allocate_split_fractions_coupled(
         if f0 <= EPSILON || f1 <= EPSILON {
             return None;
         }
-        if f0 + EPSILON < floors[0]
-            || f0 > caps[0] + EPSILON
-            || f1 + EPSILON < floors[1]
-            || f1 > caps[1] + EPSILON
+        if f0 + 1e-12 < floors[0]
+            || f0 > caps[0] + 1e-12
+            || f1 + 1e-12 < floors[1]
+            || f1 > caps[1] + 1e-12
         {
             return None;
         }
@@ -5889,14 +6848,14 @@ fn allocate_split_fractions_coupled_continuous(
     let mut sum_cap = 0.0;
     let mut u_box = vec![0.0; k];
     for j in 0..k {
-        if floors[j] > caps[j] + EPSILON {
+        if floors[j] > caps[j] + 1e-12 {
             return None;
         }
         u_box[j] = (caps[j] - floors[j]).max(0.0);
         sum_floor += floors[j];
         sum_cap += caps[j];
     }
-    if sum_floor > 1.0 + EPSILON || sum_cap + EPSILON < 1.0 {
+    if sum_floor > 1.0 + 1e-12 || sum_cap + 1e-12 < 1.0 {
         return None;
     }
     let r_total = (1.0 - sum_floor).max(0.0);
@@ -5978,13 +6937,13 @@ fn allocate_split_fractions_coupled_continuous(
     }
 
     // Stage 2b: Exact small primal simplex fallback if coupled water-filling left a deficit.
-    if delta > EPSILON {
+    if delta > 1e-12 {
         if k > 32 || num_rows > 64 {
             return None;
         }
         let y_star = simplex_max_sum(k, rows_a, &r_rhs, &u_box)?;
         let z_star: f64 = y_star.iter().sum();
-        if z_star + EPSILON < r_total {
+        if z_star + 1e-12 < r_total {
             return None;
         }
         let sum_wf: f64 = y.iter().sum();
@@ -6003,13 +6962,13 @@ fn allocate_split_fractions_coupled_continuous(
     let mut sum_f = 0.0;
     for j in 0..k {
         let f = floors[j] + y[j];
-        if f + EPSILON < floors[j] || f > caps[j] + EPSILON {
+        if f + 1e-12 < floors[j] || f > caps[j] + 1e-12 {
             return None;
         }
         fracs[j] = if f <= EPSILON { 0.0 } else { f };
         sum_f += fracs[j];
     }
-    if (sum_f - 1.0).abs() > 1e-6 {
+    if (sum_f - 1.0).abs() > 1e-9 {
         return None;
     }
     for m in 0..num_rows {
@@ -6144,12 +7103,13 @@ fn allocate_split_fractions_coupled_discrete(
     let num_rows = rows_b.len();
     let qf = q as f64;
     let q_u64 = q as u64;
+    let tick_eps = (qf * 64.0 * f64::EPSILON).clamp(1e-12, 1e-4);
 
     let mut lo = vec![0u64; k];
     let mut hi = vec![0u64; k];
     for j in 0..k {
-        lo[j] = (floors[j] * qf - EPSILON).ceil().max(1.0) as u64;
-        hi[j] = (caps[j] * qf + EPSILON).floor().max(0.0) as u64;
+        lo[j] = (floors[j] * qf - tick_eps).ceil().max(1.0) as u64;
+        hi[j] = (caps[j] * qf + tick_eps).floor().max(0.0) as u64;
         if lo[j] > hi[j] {
             return None;
         }
@@ -6314,7 +7274,7 @@ fn allocate_split_fractions_coupled_discrete(
             if used > rows_b[m] + EPSILON {
                 return None;
             }
-            rb[m] = (rows_b[m] - used).max(0.0);
+            rb[m] = rows_b[m] - used;
         }
 
         let mut deficit = q_u64 - sum_r;
@@ -6323,16 +7283,23 @@ fn allocate_split_fractions_coupled_discrete(
                 .map(|j| (f_star[j] * qf - (rounded[j] as f64), j))
                 .collect();
             order.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-            for &(_, j) in &order {
-                if deficit == 0 {
-                    break;
-                }
-                if can_add_one(&rounded, j, &rb) {
-                    rounded[j] += 1;
-                    for m in 0..num_rows {
-                        rb[m] = (rb[m] - rows_a[m * k + j] / qf).max(0.0);
+            while deficit > 0 {
+                let mut progressed = false;
+                for &(_, j) in &order {
+                    if deficit == 0 {
+                        break;
                     }
-                    deficit -= 1;
+                    if can_add_one(&rounded, j, &rb) {
+                        rounded[j] += 1;
+                        for m in 0..num_rows {
+                            rb[m] -= rows_a[m * k + j] / qf;
+                        }
+                        deficit -= 1;
+                        progressed = true;
+                    }
+                }
+                if !progressed {
+                    break;
                 }
             }
         }
@@ -6370,7 +7337,7 @@ fn allocate_split_fractions_coupled_discrete(
                                     let delta = (rows_a[m * k + i] + rows_a[m * k + j]
                                         - rows_a[m * k + p])
                                         / qf;
-                                    rb[m] = (rb[m] - delta).max(0.0);
+                                    rb[m] -= delta;
                                 }
                                 deficit -= 1;
                                 continue 'exchange;
@@ -6409,5 +7376,352 @@ fn allocate_split_fractions_coupled_discrete(
     }
     Some(ticks.into_iter().map(|t| (t as f64) / qf).collect())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{GoalSpec, SplitSpec};
+    use crate::verifier::{verify_independent_full, SplitPart};
+
+    #[test]
+    fn compile_rejects_invalid_target_demand_on_unknown_target() {
+        let mut p = Problem::builder()
+            .target("t0")
+            .capacity([("cpu", 10.0)])
+            .done()
+            .unit("u0")
+            .demand([("cpu", 1.0)])
+            .done()
+            .build();
+        let mut bad_map = BTreeMap::new();
+        bad_map.insert("cpu".to_string(), -5.0);
+        p.units
+            .get_mut("u0")
+            .unwrap()
+            .target_demand
+            .insert("unknown_target".to_string(), bad_map);
+        assert!(matches!(
+            CompiledModel::compile(p.clone()),
+            Err(CompileError::InvalidDemand { .. })
+        ));
+
+        p.units
+            .get_mut("u0")
+            .unwrap()
+            .target_demand
+            .get_mut("unknown_target")
+            .unwrap()
+            .insert("cpu".to_string(), f64::NAN);
+        assert!(matches!(
+            CompiledModel::compile(p),
+            Err(CompileError::InvalidDemand { .. })
+        ));
+    }
+
+    #[test]
+    fn discrete_quantum_large_denominators_survive_ulp_roundtrip() {
+        for q in [65_774_u32, 100_000, 1_000_000, u32::MAX] {
+            let qf = q as f64;
+            let k0 = (q / 2) as u64;
+            let k1 = (q as u64) - k0;
+            // Tight equality caps == floors: exercises exact ULP round-trip of `(k / q) * q`.
+            let f0 = (k0 as f64) / qf;
+            let f1 = (k1 as f64) / qf;
+            let alloc = allocate_split_fractions(&[f0, f1], &[f0, f1], Some(q));
+            assert!(alloc.is_some(), "uncoupled q={q} failed ULP round-trip");
+
+            let alloc_c2 = allocate_split_fractions_coupled(
+                &[f0, f1],
+                &[f0, f1],
+                &[1.0, 1.0],
+                &[1.0],
+                Some(q),
+            );
+            assert!(alloc_c2.is_some(), "coupled k=2 q={q} failed ULP round-trip");
+
+            let a = (q / 3) as u64;
+            let b = (q / 3) as u64;
+            let c = (q as u64) - a - b;
+            let fa = (a as f64) / qf;
+            let fb = (b as f64) / qf;
+            let fc = (c as f64) / qf;
+            let alloc_c3 = allocate_split_fractions_coupled(
+                &[fa, fb, fc],
+                &[fa, fb, fc],
+                &[1.0, 1.0, 1.0],
+                &[1.0],
+                Some(q),
+            );
+            assert!(alloc_c3.is_some(), "coupled k=3 q={q} failed ULP round-trip");
+
+            // End-to-end find_best_split + independent verifier check.
+            let mut p = Problem::builder()
+                .target("t0")
+                .capacity([("cpu", (k0 as f64) / qf * 100.0)])
+                .done()
+                .target("t1")
+                .capacity([("cpu", (k1 as f64) / qf * 100.0)])
+                .done()
+                .unit("u0")
+                .demand([("cpu", 100.0)])
+                .done()
+                .capacity_limit("cpu", 1.0)
+                .build();
+            p.units.get_mut("u0").unwrap().split = Some(SplitSpec {
+                quantum_denominator: Some(q),
+                min_fraction: Some(f0.min(f1)),
+                ..Default::default()
+            });
+            let model = CompiledModel::compile(p.clone()).unwrap();
+            let state = model.initial_state_for_solving();
+            let (parts, _) = state
+                .find_best_split(&model, 0)
+                .unwrap_or_else(|| panic!("find_best_split failed for q={q}"));
+            let mut split_map = BTreeMap::new();
+            split_map.insert(
+                "u0".to_string(),
+                parts
+                    .iter()
+                    .map(|&(t, fraction)| SplitPart {
+                        target: model.target_names[t].clone(),
+                        fraction,
+                    })
+                    .collect(),
+            );
+            let viols = verify_independent_full(&p, &BTreeMap::new(), &split_map);
+            assert!(viols.is_empty(), "q={q} produced violations: {viols:?}");
+        }
+    }
+
+    #[test]
+    fn find_best_split_probes_non_prefix_heterogeneous_floors() {
+        // t0 and t1 have better affinity but demand=10 -> min_amount=6 gives floor 0.6 each
+        // (0.6 + 0.6 = 1.2 > 1.0, infeasible prefix!). t2 has demand=15 -> floor 6/15 = 0.4.
+        // Valid non-prefix split: [(t0, 0.6), (t2, 0.4)].
+        let mut p = Problem::builder()
+            .target("t0")
+            .capacity([("cpu", 6.0)])
+            .done()
+            .target("t1")
+            .capacity([("cpu", 6.0)])
+            .done()
+            .target("t2")
+            .capacity([("cpu", 7.5)])
+            .done()
+            .unit("u0")
+            .demand([("cpu", 10.0)])
+            .prefer_target("t0", 10.0)
+            .prefer_target("t1", 9.0)
+            .prefer_target("t2", 1.0)
+            .done()
+            .capacity_limit("cpu", 1.0)
+            .goal(GoalSpec::affinity().priority(0))
+            .build();
+        let u0_spec = p.units.get_mut("u0").unwrap();
+        u0_spec.split = Some(SplitSpec {
+            max_parts: Some(2),
+            min_amount: Some(BTreeMap::from([("cpu".to_string(), 6.0)])),
+            ..Default::default()
+        });
+        u0_spec
+            .target_demand
+            .insert("t2".to_string(), BTreeMap::from([("cpu".to_string(), 15.0)]));
+
+        let model = CompiledModel::compile(p.clone()).unwrap();
+        let state = model.initial_state_for_solving();
+        let (parts, _) = state
+            .find_best_split(&model, 0)
+            .expect("must find non-prefix [(t0, 0.6), (t2, 0.4)] split");
+        assert_eq!(parts.len(), 2);
+        let mut split_map = BTreeMap::new();
+        split_map.insert(
+            "u0".to_string(),
+            parts
+                .iter()
+                .map(|&(t, fraction)| SplitPart {
+                    target: model.target_names[t].clone(),
+                    fraction,
+                })
+                .collect(),
+        );
+        let viols = verify_independent_full(&p, &BTreeMap::new(), &split_map);
+        assert!(viols.is_empty(), "unexpected violations: {viols:?}");
+    }
+
+    #[test]
+    fn place_and_unplace_split_counts_sub_epsilon_churn_with_exact_parity() {
+        let p = Problem::builder()
+            .mode(SolveMode::Rebalance)
+            .target("t0")
+            .capacity([("mem", 1e13)])
+            .done()
+            .target("t1")
+            .capacity([("mem", 1e13)])
+            .done()
+            .unit("u0")
+            .demand([("mem", 1e12)])
+            .assigned("t0")
+            .splittable(true)
+            .done()
+            .build();
+        let model = CompiledModel::compile(p).unwrap();
+        let mut state = AssignmentState::new(&model);
+        let t0 = model.target_index["t0"];
+        let t1 = model.target_index["t1"];
+        state.place_split(&model, 0, vec![(t0, 1.0 - 5e-10), (t1, 5e-10)]);
+        assert_eq!(state.total_moves, 1);
+        assert_eq!(state.outgoing_moves[t0], 1);
+        assert_eq!(state.incoming_moves[t1], 1);
+        assert!((state.moved_resource[0] - 500.0).abs() < 1e-6);
+
+        state.unplace_split(&model, 0);
+        assert_eq!(state.total_moves, 0);
+        assert_eq!(state.outgoing_moves[t0], 0);
+        assert_eq!(state.incoming_moves[t1], 0);
+        assert_eq!(state.moved_resource[0], 0.0);
+    }
+
+    #[test]
+    fn delta_violation_place_matches_violation_score_across_all_fast_constraints() {
+        use crate::model::ResourceChurnLimit;
+
+        // Combine unscoped & scoped transient Capacity, hard Quota, Drain, Spread
+        // (max_per_target + max_per_scope + min_scopes), MaxChurn (total + per-target +
+        // moved_resource), and MaxDistinctGroups, and verify exact delta parity for every
+        // `(unit, target)` transition.
+        let p = Problem::builder()
+            .mode(SolveMode::Rebalance)
+            .target("t0")
+            .capacity([("cpu", 10.0)])
+            .scope("rack", "r0")
+            .label("tier", "a")
+            .done()
+            .target("t1")
+            .capacity([("cpu", 10.0)])
+            .scope("rack", "r0")
+            .label("tier", "a")
+            .done()
+            .target("t2")
+            .capacity([("cpu", 10.0)])
+            .scope("rack", "r1")
+            .label("tier", "b")
+            .done()
+            .target("t3")
+            .capacity([("cpu", 10.0)])
+            .scope("rack", "r1")
+            .label("tier", "b")
+            .done()
+            .unit("u0")
+            .demand([("cpu", 6.0)])
+            .group("svc", "s0")
+            .group("tenant", "g0")
+            .assigned("t0")
+            .done()
+            .unit("u1")
+            .demand([("cpu", 6.0)])
+            .group("svc", "s0")
+            .group("tenant", "g1")
+            .assigned("t0")
+            .done()
+            .unit("u2")
+            .demand([("cpu", 5.0)])
+            .group("svc", "s0")
+            .group("tenant", "g2")
+            .assigned("t1")
+            .done()
+            .unit("u3")
+            .demand([("cpu", 4.0)])
+            .group("svc", "s1")
+            .group("tenant", "g3")
+            .assigned("t3")
+            .done()
+            .constraint(ConstraintSpec::Capacity {
+                resource: "cpu".to_string(),
+                max_utilization: Some(1.0),
+                max_absolute: None,
+                scope: None,
+                transient: true,
+            })
+            .constraint(ConstraintSpec::Capacity {
+                resource: "cpu".to_string(),
+                max_utilization: Some(0.8),
+                max_absolute: None,
+                scope: Some("rack".to_string()),
+                transient: true,
+            })
+            .constraint(ConstraintSpec::Quota {
+                where_unit: vec![],
+                where_target: vec![LabelExpr::eq("tier", "a")],
+                resource: "cpu".to_string(),
+                max_absolute: Some(12.0),
+                max_share: None,
+                soft: false,
+            })
+            .constraint(ConstraintSpec::Drain {
+                targets: vec!["t3".to_string()],
+            })
+            .constraint(ConstraintSpec::Spread {
+                group: Some("svc".to_string()),
+                max_per_target: Some(1),
+                scope: Some("rack".to_string()),
+                on_target_label: None,
+                max_per_scope: Some(2),
+                min_scopes: Some(2),
+                where_unit: vec![],
+            })
+            .constraint(ConstraintSpec::MaxDistinctGroups {
+                group: "tenant".to_string(),
+                scope: Some("rack".to_string()),
+                on_target_label: None,
+                where_unit: vec![],
+                max_distinct: 2,
+            })
+            .constraint(ConstraintSpec::MaxChurn {
+                max_total_moves: Some(1),
+                max_moves_per_target: Some(1),
+                max_moved_resource: Some(ResourceChurnLimit {
+                    resource: "cpu".to_string(),
+                    max_absolute: 5.0,
+                }),
+            })
+            .build();
+
+        let model = CompiledModel::compile(p).unwrap();
+        let mut state = AssignmentState::new(&model);
+        for u in 0..model.num_units() {
+            if let Some(t) = model.initial_assignment[u] {
+                state.place(&model, u, t);
+            }
+        }
+
+        // Check removing and re-placing each unit onto every target (including empty, partial,
+        // overloaded, and moved configurations).
+        for step in 0..2 {
+            if step == 1 {
+                // Create a moved state so MaxChurn counters are non-zero.
+                state.unplace(&model, 0);
+                state.place(&model, 0, 2);
+            }
+            for u in 0..model.num_units() {
+                let orig = state.unit_to_target[u].unwrap();
+                state.unplace(&model, u);
+                let v_before = state.violation_score(&model);
+                for t in 0..model.num_targets() {
+                    let dv = state.delta_violation_place(&model, u, t);
+                    state.place(&model, u, t);
+                    let v_after = state.violation_score(&model);
+                    state.unplace(&model, u);
+                    let exact_dv = v_after - v_before;
+                    assert!(
+                        (dv - exact_dv).abs() <= 1e-8,
+                        "step={step} u={u} t={t}: delta_violation_place={dv} != exact={exact_dv}"
+                    );
+                }
+                state.place(&model, u, orig);
+            }
+        }
+    }
+}
+
 
 

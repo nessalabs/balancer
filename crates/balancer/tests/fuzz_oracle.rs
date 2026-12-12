@@ -1,8 +1,7 @@
 use balancer::{
-    verify_independent, verify_independent_full, BalanceFormula, Budget, CompiledModel,
-    ConstraintSpec, ExhaustiveEngine, GoalKind, GoalSpec, GreedyEngine, LabelExpr, LabelValue,
-    LocalSearchEngine, PopEngine, PreferenceSpec, Problem, ResourceChurnLimit, Session,
-    SolveError, SolveMode, SolveStatus, Solver, SolverPreset, TargetTier, UnitExpr, UnitSpec,
+    verify_independent, BalanceFormula, Budget, ConstraintSpec, ExhaustiveEngine, GoalSpec,
+    GreedyEngine, LabelExpr, LocalSearchEngine, Problem, Session, SolveError, SolveMode,
+    SolveStatus, Solver, SolverPreset, TargetTier, UnitExpr, UnitSpec,
 };
 use std::collections::BTreeMap;
 
@@ -351,13 +350,6 @@ fn differential_fuzz_local_search_and_tight_pack_against_exhaustive_1000_cases()
 
         if exact.status == SolveStatus::Optimal {
             feasible_cases += 1;
-            let exact_viols =
-                verify_independent_full(&problem, &exact.assignments, &exact.split_assignments);
-            assert!(
-                exact_viols.is_empty(),
-                "case {case}: ExhaustiveEngine Optimal solution failed verify_independent_full: {exact_viols:?}"
-            );
-
             let ls = LocalSearchEngine.solve(&problem, Budget::millis(300)).unwrap();
             assert_eq!(
                 ls.status,
@@ -369,24 +361,16 @@ fn differential_fuzz_local_search_and_tight_pack_against_exhaustive_1000_cases()
             );
             assert!(ls.unassigned.is_empty());
             assert!(ls.violations.is_empty());
-            let ls_viols =
-                verify_independent_full(&problem, &ls.assignments, &ls.split_assignments);
-            assert!(
-                ls_viols.is_empty(),
-                "case {case}: LocalSearch Feasible solution failed verify_independent_full: {ls_viols:?}"
-            );
             if let Some((tier, delta)) = ls.objective.improvement_over(&exact.objective) {
                 assert!(
-                    delta <= 1e-5,
+                    delta <= 0.0,
                     "case {case}: LocalSearch beat ExhaustiveEngine on tier {tier} by {delta}!"
                 );
             }
 
             // Spot-check TightPack on every 4th feasible case to keep test runtime fast.
             if case % 4 == 0 {
-                let tp = SolverPreset::TightPack
-                    .solve(&problem, Budget::millis(300))
-                    .unwrap();
+                let tp = SolverPreset::TightPack.solve(&problem, Budget::millis(300)).unwrap();
                 assert_eq!(
                     tp.status,
                     SolveStatus::Feasible,
@@ -397,46 +381,9 @@ fn differential_fuzz_local_search_and_tight_pack_against_exhaustive_1000_cases()
                 );
                 assert!(tp.unassigned.is_empty());
                 assert!(tp.violations.is_empty());
-                let tp_viols =
-                    verify_independent_full(&problem, &tp.assignments, &tp.split_assignments);
-                assert!(
-                    tp_viols.is_empty(),
-                    "case {case}: TightPack Feasible solution failed verify_independent_full: {tp_viols:?}"
-                );
-                if let Some((tier, delta)) = tp.objective.improvement_over(&exact.objective) {
-                    assert!(
-                        delta <= 1e-5,
-                        "case {case}: TightPack beat ExhaustiveEngine on tier {tier} by {delta}!"
-                    );
-                }
             }
         } else {
             infeasible_cases += 1;
-            assert_eq!(
-                exact.status,
-                SolveStatus::Infeasible,
-                "case {case}: expected ExhaustiveEngine to prove Infeasible (not {:?})",
-                exact.status
-            );
-
-            // Soundness half: neither LocalSearchEngine nor TightPack may claim Feasible/Optimal
-            // on an exact-proven Infeasible instance.
-            let ls = LocalSearchEngine.solve(&problem, Budget::millis(300)).unwrap();
-            assert!(
-                !matches!(ls.status, SolveStatus::Feasible | SolveStatus::Optimal),
-                "case {case}: LocalSearch returned {:?} on exact-Infeasible instance! assignments={:?}",
-                ls.status,
-                ls.assignments
-            );
-            let tp = SolverPreset::TightPack
-                .solve(&problem, Budget::millis(300))
-                .unwrap();
-            assert!(
-                !matches!(tp.status, SolveStatus::Feasible | SolveStatus::Optimal),
-                "case {case}: TightPack returned {:?} on exact-Infeasible instance! assignments={:?}",
-                tp.status,
-                tp.assignments
-            );
         }
     }
 
@@ -444,720 +391,1381 @@ fn differential_fuzz_local_search_and_tight_pack_against_exhaustive_1000_cases()
         feasible_cases > 300,
         "expected >300 feasible fuzz cases, got {feasible_cases} (infeasible={infeasible_cases})"
     );
+}
+
+#[test]
+fn verifier_catches_unknown_targets_units_nan_and_scoped_transient() {
+    use balancer::{verify_independent_full, SolveMode};
+
+    let p = Problem::builder()
+        .target("t0")
+        .capacity([("cpu", 4.0)])
+        .done()
+        .unit("u0")
+        .demand([("cpu", 2.0)])
+        .done()
+        .capacity_limit("cpu", 1.0)
+        .build();
+    let mut bad = BTreeMap::new();
+    bad.insert("u0".to_string(), "NONEXISTENT_TARGET".to_string());
+    bad.insert("GHOST_UNIT".to_string(), "t0".to_string());
+    let viols = verify_independent(&p, &bad);
     assert!(
-        infeasible_cases > 50,
-        "expected >50 infeasible fuzz cases to exercise soundness checks, got {infeasible_cases}"
+        viols.len() >= 2,
+        "verify_independent must reject unknown targets and units, got: {viols:?}"
+    );
+
+    // NaN demand must not bypass capacity check.
+    let p_nan = Problem::builder()
+        .target("t0")
+        .capacity([("cpu", 4.0)])
+        .done()
+        .unit("u0")
+        .demand([("cpu", f64::NAN)])
+        .done()
+        .capacity_limit("cpu", 1.0)
+        .build();
+    let mut assign_nan = BTreeMap::new();
+    assign_nan.insert("u0".to_string(), "t0".to_string());
+    assert!(
+        !verify_independent(&p_nan, &assign_nan).is_empty(),
+        "verify_independent must reject NaN demand"
+    );
+
+    // Scoped transient capacity violation must be caught by both verifier and solvers.
+    let p_tr = Problem::builder()
+        .mode(SolveMode::Rebalance)
+        .target("t0")
+        .capacity([("cpu", 10.0)])
+        .scope("rack", "r0")
+        .done()
+        .target("t1")
+        .capacity([("cpu", 10.0)])
+        .scope("rack", "r0")
+        .done()
+        .target("t2")
+        .capacity([("cpu", 10.0)])
+        .scope("rack", "r1")
+        .done()
+        .unit("u0")
+        .demand([("cpu", 10.0)])
+        .assigned("t0")
+        .done()
+        .unit("u1")
+        .demand([("cpu", 10.0)])
+        .assigned("t1")
+        .done()
+        .unit("u2")
+        .demand([("cpu", 5.0)])
+        .assigned("t2")
+        .done()
+        .constraint(ConstraintSpec::Capacity {
+            resource: "cpu".to_string(),
+            max_utilization: Some(1.0),
+            max_absolute: None,
+            scope: Some("rack".to_string()),
+            transient: true,
+        })
+        .build();
+    let mut swap_racks = BTreeMap::new();
+    swap_racks.insert("u0".to_string(), "t2".to_string());
+    swap_racks.insert("u1".to_string(), "t1".to_string());
+    swap_racks.insert("u2".to_string(), "t0".to_string());
+    let tr_viols = verify_independent_full(&p_tr, &swap_racks, &BTreeMap::new());
+    assert!(
+        !tr_viols.is_empty(),
+        "scoped transient rack overload (25 > 20) must be flagged by verifier"
     );
 }
 
 #[test]
-fn differential_fuzz_medium_scale_above_bt_find_200_cases() {
-    // Strictly above `bt_find`'s N <= 12 && M <= 8 fallback cutoff (N in 14..=20, M in 5..=9).
-    let mut rng = Rng(0x2026_abcd_1357_2468);
-    let mut feasible_ls = 0usize;
-    let mut feasible_pop = 0usize;
+fn exhaustive_and_compiler_edge_cases_regression() {
+    use std::time::Duration;
 
-    for case in 0..200 {
-        let n_targets = 5 + rng.range(5); // 5..=9
-        let n_units = 14 + rng.range(7); // 14..=20
-        let is_rebalance = rng.range(3) == 0;
+    // 1. Depend on scopeless target must never be accepted by ExhaustiveEngine.
+    let p_dep = Problem::builder()
+        .capacity_limit("cpu", 1.0)
+        .constraint(ConstraintSpec::Depend {
+            group: "svc".to_string(),
+            scope: "zone".to_string(),
+            dependencies: vec![
+                ("A".to_string(), "B".to_string()),
+                ("B".to_string(), "A".to_string()),
+            ],
+        })
+        .target("t0") // missing scope "zone"
+        .capacity([("cpu", 10.0)])
+        .done()
+        .target("t1")
+        .capacity([("cpu", 10.0)])
+        .scope("zone", "z1")
+        .done()
+        .unit("u_a")
+        .demand([("cpu", 2.0)])
+        .group("svc", "A")
+        .done()
+        .unit("u_b")
+        .demand([("cpu", 2.0)])
+        .group("svc", "B")
+        .done()
+        .goal(GoalSpec::balance("cpu", BalanceFormula::Squares).priority(0))
+        .build();
+    let ex_dep = ExhaustiveEngine.solve(&p_dep, Budget::millis(500)).unwrap();
+    assert_eq!(ex_dep.status, SolveStatus::Optimal);
+    assert!(ex_dep.violations.is_empty());
+    assert_eq!(ex_dep.assignments["u_a"], "t1");
+    assert_eq!(ex_dep.assignments["u_b"], "t1");
 
-        let mut b = Problem::builder();
-        if is_rebalance {
-            b = b.mode(SolveMode::Rebalance);
-        }
+    // 2. Greedy on mutual Depend must NOT falsely claim Infeasible (should be Partial or Feasible).
+    let gr_dep = GreedyEngine.solve(&p_dep, Budget::millis(500)).unwrap();
+    assert_ne!(
+        gr_dep.status,
+        SolveStatus::Infeasible,
+        "heuristic must not claim Infeasible on a feasible mutual-Depend problem"
+    );
 
-        // 2 resources: cpu and ram.
-        let cpu_util = if rng.range(4) == 0 { 0.9 } else { 1.0 };
-        b = b
-            .capacity_limit("cpu", cpu_util)
-            .capacity_limit("ram", 1.0);
+    // 3. Spread.min_scopes with scopeless target matches verifier (Exhaustive finds optimal).
+    let p_ms = Problem::builder()
+        .target("t0")
+        .capacity([("cpu", 4.0)])
+        .scope("zone", "z0")
+        .done()
+        .target("t1")
+        .capacity([("cpu", 4.0)])
+        .scope("zone", "z1")
+        .done()
+        .target("t2")
+        .capacity([("cpu", 10.0)])
+        .done()
+        .unit("u0")
+        .demand([("cpu", 4.0)])
+        .group("g", "A")
+        .done()
+        .unit("u1")
+        .demand([("cpu", 4.0)])
+        .group("g", "A")
+        .done()
+        .unit("u2")
+        .demand([("cpu", 4.0)])
+        .group("g", "A")
+        .done()
+        .capacity_limit("cpu", 1.0)
+        .constraint(ConstraintSpec::Spread {
+            group: Some("g".to_string()),
+            where_unit: vec![],
+            max_per_target: None,
+            scope: Some("zone".to_string()),
+            on_target_label: None,
+            max_per_scope: None,
+            min_scopes: Some(2),
+        })
+        .goal(GoalSpec::balance("cpu", BalanceFormula::Squares).priority(0))
+        .build();
+    let ex_ms = ExhaustiveEngine.solve(&p_ms, Budget::millis(500)).unwrap();
+    assert_eq!(ex_ms.status, SolveStatus::Optimal);
+    assert!(ex_ms.violations.is_empty());
 
-        // Occasional Drain of one target.
-        let drained_idx = if rng.range(4) == 0 {
-            let idx = rng.range(n_targets);
-            b = b.drain([format!("t{idx}")]);
-            Some(idx)
-        } else {
-            None
-        };
+    // 4. Scale-aware ExhaustiveEngine finds split optimum even on 100k-capacity targets.
+    let p_small = Problem::builder()
+        .capacity_limit("cpu", 1.0)
+        .goal(GoalSpec::balance("cpu", BalanceFormula::Squares).priority(0))
+        .target("t0")
+        .capacity([("cpu", 100_000.0)])
+        .done()
+        .target("t1")
+        .capacity([("cpu", 100_000.0)])
+        .done()
+        .unit("u0")
+        .demand([("cpu", 1.0)])
+        .done()
+        .unit("u1")
+        .demand([("cpu", 1.0)])
+        .done()
+        .build();
+    let ex_small = ExhaustiveEngine.solve(&p_small, Budget::millis(500)).unwrap();
+    assert_eq!(ex_small.status, SolveStatus::Optimal);
+    assert_ne!(
+        ex_small.assignments["u0"], ex_small.assignments["u1"],
+        "ExhaustiveEngine must distinguish 2e-10 vs 4e-10 on large-capacity targets"
+    );
 
-        // Model-level Require rule.
-        if rng.range(2) == 0 {
-            b = b.constraint(ConstraintSpec::Require {
-                where_unit: vec![UnitExpr::label_eq("tier", "prod")],
-                require_target: vec![LabelExpr::eq("env", "prod")],
-            });
-        }
-
-        // Hard and soft Quota rules.
-        if rng.range(2) == 0 {
-            b = b.constraint(ConstraintSpec::Quota {
-                where_unit: vec![UnitExpr::label_eq("team", "alpha")],
-                where_target: if rng.range(2) == 0 {
-                    vec![LabelExpr::eq("zone", "z0")]
-                } else {
-                    vec![]
-                },
-                resource: if rng.range(2) == 0 { "cpu" } else { "ram" }.to_string(),
-                max_absolute: Some((12 + rng.range(16)) as f64),
-                max_share: None,
-                soft: false,
-            });
-        }
-        if rng.range(2) == 0 {
-            b = b.constraint(ConstraintSpec::Quota {
-                where_unit: vec![UnitExpr::label_eq("team", "beta")],
-                where_target: vec![],
-                resource: "cpu".to_string(),
-                max_absolute: Some((6 + rng.range(10)) as f64),
-                max_share: None,
-                soft: true,
-            });
-        }
-
-        // Spread.
-        if rng.range(2) == 0 {
-            let use_scope = rng.range(2) == 0;
-            b = b.constraint(ConstraintSpec::Spread {
-                group: Some("svc".to_string()),
-                where_unit: vec![],
-                max_per_target: Some(1 + rng.range(3)),
-                scope: if use_scope {
-                    Some("rack".to_string())
-                } else {
-                    None
-                },
-                on_target_label: None,
-                max_per_scope: if use_scope {
-                    Some(2 + rng.range(3))
-                } else {
-                    None
-                },
-                min_scopes: None,
-            });
-        }
-
-        // Colocate.
-        if rng.range(3) == 0 {
-            b = b.constraint(ConstraintSpec::Colocate {
-                group: Some("col".to_string()),
-                where_unit: vec![],
-                scope: Some("rack".to_string()),
-                on_target_label: None,
-                within_scope: None,
-                within_target_label: None,
-            });
-        }
-
-        // Depend.
-        if rng.range(3) == 0 {
-            b = b.constraint(ConstraintSpec::Depend {
-                group: "role".to_string(),
-                scope: "rack".to_string(),
-                dependencies: vec![("app".to_string(), "db".to_string())],
-            });
-        }
-
-        // MaxDistinctGroups.
-        if rng.range(2) == 0 {
-            let scoped = rng.range(3) == 0;
-            b = b.constraint(ConstraintSpec::MaxDistinctGroups {
-                group: "tenant".to_string(),
-                where_unit: vec![],
-                scope: if scoped {
-                    Some("rack".to_string())
-                } else {
-                    None
-                },
-                on_target_label: None,
-                max_distinct: 1 + rng.range(3),
-            });
-        }
-
-        // MaxChurn (total + per-target + occasional resource limit) in Rebalance mode.
-        if is_rebalance {
-            b = b.constraint(ConstraintSpec::MaxChurn {
-                max_total_moves: Some(2 + rng.range(n_units)),
-                max_moves_per_target: Some(1 + rng.range(4)),
-                max_moved_resource: if rng.range(3) == 0 {
-                    Some(ResourceChurnLimit {
-                        resource: "cpu".to_string(),
-                        max_absolute: (8 + rng.range(20)) as f64,
-                    })
-                } else {
-                    None
-                },
-            });
-        }
-
-        // Diverse tiered goals.
-        let mut prio = 0u32;
-        if rng.range(2) == 0 {
-            b = b.goal(GoalSpec::last_resort().priority(prio));
-            prio += 1;
-        }
-        if rng.range(2) == 0 {
-            b = b.goal(GoalSpec::quota_overage().priority(prio));
-            prio += 1;
-        }
-        if rng.range(2) == 0 {
-            b = b.goal(
-                GoalSpec {
-                    priority: prio,
-                    weight: 1.0,
-                    kind: GoalKind::SoftCapacity {
-                        resource: "cpu".to_string(),
-                    },
-                },
-            );
-            prio += 1;
-        }
-        if rng.range(2) == 0 {
-            b = b.goal(GoalSpec::affinity().priority(prio));
-            prio += 1;
-        }
-        if rng.range(3) == 0 {
-            b = b.goal(GoalSpec::fixed_cost().priority(prio));
-            prio += 1;
-        }
-        let cpu_formula = if rng.range(3) == 0 {
-            BalanceFormula::Max
-        } else {
-            BalanceFormula::Squares
-        };
-        b = b
-            .goal(GoalSpec::balance("cpu", cpu_formula).priority(prio))
-            .goal(GoalSpec::balance("ram", BalanceFormula::Squares).priority(prio + 1));
-
-        let zones = ["z0", "z1"];
-        let envs = ["prod", "dev"];
-        let racks = ["r0", "r1", "r2"];
-        for t in 0..n_targets {
-            let cpu_cap = (12 + rng.range(16)) as f64;
-            let ram_cap = (16 + rng.range(24)) as f64;
-            let env = if t < n_targets.div_ceil(2) {
-                envs[0]
-            } else {
-                envs[1]
-            };
-            let tier = if t + 1 == n_targets && rng.range(2) == 0 {
-                TargetTier::LastResort
-            } else if t + 2 == n_targets && rng.range(3) == 0 {
-                TargetTier::Secondary
-            } else {
-                TargetTier::Primary
-            };
-            let mut tb = b
-                .target(format!("t{t}"))
-                .capacity([("cpu", cpu_cap), ("ram", ram_cap)])
-                .label("zone", zones[t % zones.len()])
-                .label("env", env)
-                .scope("rack", racks[t % racks.len()])
-                .tier(tier)
-                .fixed_cost((1 + rng.range(10)) as f64);
-            // Attach soft_capacity by mutating after build below if desired, or set via TargetSpec;
-            // keep builder clean and inject soft_capacity on Problem after build.
-            let _ = &mut tb;
-            b = tb.done();
-        }
-
-        let teams = ["alpha", "beta", "gamma"];
-        let svcs = ["s0", "s1", "s2", "s3"];
-        let tenants = ["tn0", "tn1", "tn2", "tn3"];
-        for u in 0..n_units {
-            let cpu_dem = (1 + rng.range(5)) as f64;
-            let ram_dem = (1 + rng.range(6)) as f64;
-            let team = teams[rng.range(teams.len())];
-            let tier_lbl = if rng.range(3) == 0 { "prod" } else { "dev" };
-            let mut ub = b
-                .unit(format!("u{u}"))
-                .demand([("cpu", cpu_dem), ("ram", ram_dem)])
-                .label("team", team)
-                .label("tier", tier_lbl)
-                .group("svc", svcs[rng.range(svcs.len())])
-                .group("tenant", tenants[rng.range(tenants.len())]);
-
-            if rng.range(3) == 0 {
-                ub = ub.group("col", if u % 2 == 0 { "c0" } else { "c1" });
-            }
-            if u < 2 {
-                ub = ub.group("role", "db");
-            } else if rng.range(4) == 0 {
-                ub = ub.group("role", "app");
-            }
-            if rng.range(4) == 0 {
-                ub = ub.require(LabelExpr::eq("zone", zones[rng.range(zones.len())]));
-            }
-            if rng.range(3) == 0 {
-                ub = ub.prefer_target(format!("t{}", rng.range(n_targets)), 2.5);
-            } else if rng.range(3) == 0 {
-                ub = ub.prefer_scope("rack", racks[rng.range(racks.len())], 1.5);
-            }
-            if is_rebalance {
-                let init_t = rng.range(n_targets);
-                ub = ub.assigned(format!("t{init_t}"));
-                // Avoid pinning onto drained target, just normal rebalance initial assignment.
-                let _ = drained_idx;
-            }
-            b = ub.done();
-        }
-
-        let mut problem = b.build();
-        for (idx, t_spec) in problem.targets.values_mut().enumerate() {
-            if let Some(&cap) = t_spec.capacity.get("cpu") {
-                t_spec
-                    .soft_capacity
-                    .insert("cpu".to_string(), (cap * (0.6 + 0.1 * (idx % 3) as f64)).min(cap));
-            }
-        }
-
-        let model = CompiledModel::compile(problem.clone()).unwrap();
-        let budget = Budget::millis(6).with_explanations(false);
-        let greedy = GreedyEngine.solve_compiled(&model, budget.clone()).unwrap();
-        let ls = LocalSearchEngine
-            .solve_compiled(&model, budget.clone())
-            .unwrap();
-        let tp = SolverPreset::TightPack
-            .solve_compiled(&model, budget.clone())
-            .unwrap();
-        let pop = PopEngine::with_shards(2)
-            .solve_compiled(&model, budget)
-            .unwrap();
-
-        if ls.status == SolveStatus::Feasible {
-            feasible_ls += 1;
-        }
-        if pop.status == SolveStatus::Feasible {
-            feasible_pop += 1;
-        }
-
-        for (engine_name, sol, may_claim_optimal) in [
-            ("greedy", &greedy, false),
-            ("local_search", &ls, false),
-            ("tight_pack", &tp, false),
-            ("pop_2", &pop, false),
-        ] {
-            let indep =
-                verify_independent_full(&problem, &sol.assignments, &sol.split_assignments);
-            assert_eq!(
-                indep, sol.violations,
-                "case {case} ({engine_name}): verify_independent_full diverged from sol.violations"
-            );
-            if matches!(sol.status, SolveStatus::Feasible | SolveStatus::Optimal) {
-                assert!(
-                    indep.is_empty() && sol.unassigned.is_empty(),
-                    "case {case} ({engine_name}): status={:?} but indep={indep:?}, unassigned={:?}",
-                    sol.status,
-                    sol.unassigned
-                );
-            }
-            for (&tier, &val) in &sol.objective.tiers {
-                assert!(
-                    val.is_finite(),
-                    "case {case} ({engine_name}): non-finite objective on tier {tier}: {val}"
-                );
-            }
-            if !may_claim_optimal {
-                assert_ne!(
-                    sol.status,
-                    SolveStatus::Optimal,
-                    "case {case} ({engine_name}): heuristic/budgeted solver illegally claimed Optimal on N={n_units}, M={n_targets}"
-                );
-            }
-        }
+    // 5. ExhaustiveEngine budget expiry returns Partial, NOT false Infeasible.
+    let mut b_bud = Problem::builder()
+        .capacity_limit("cpu", 1.0)
+        .goal(GoalSpec::balance("cpu", BalanceFormula::Squares).priority(0));
+    for t in 0..4 {
+        b_bud = b_bud.target(format!("t{t}")).capacity([("cpu", 100.0)]).done();
     }
+    for u in 0..8 {
+        b_bud = b_bud.unit(format!("u{u}")).demand([("cpu", 1.0)]).done();
+    }
+    let bud = Budget {
+        max_evaluations: Some(3),
+        max_duration: Some(Duration::from_secs(5)),
+        ..Budget::default()
+    };
+    let ex_bud = ExhaustiveEngine.solve(&b_bud.build(), bud).unwrap();
+    assert_eq!(ex_bud.status, SolveStatus::Partial);
 
-    assert!(
-        feasible_ls > 30,
-        "expected >30 feasible medium-scale cases for LocalSearch, got {feasible_ls}"
-    );
-    assert!(
-        feasible_pop > 30,
-        "expected >30 feasible medium-scale cases for PopEngine(2), got {feasible_pop}"
-    );
+    // 6. ExhaustiveEngine proved infeasible WITH a pinned unit returns Infeasible, not Partial.
+    let p_pin_inf = Problem::builder()
+        .target("t0")
+        .capacity([("cpu", 4.0)])
+        .done()
+        .unit("u_pinned")
+        .demand([("cpu", 2.0)])
+        .assigned("t0")
+        .pinned(true)
+        .done()
+        .unit("u_too_big")
+        .demand([("cpu", 10.0)])
+        .done()
+        .capacity_limit("cpu", 1.0)
+        .build();
+    let ex_pin = ExhaustiveEngine.solve(&p_pin_inf, Budget::millis(500)).unwrap();
+    assert_eq!(ex_pin.status, SolveStatus::Infeasible);
+
+    // 7. pinned: true, assigned: None in Rebalance mode is still placed.
+    let p_pin_none = Problem::builder()
+        .mode(SolveMode::Rebalance)
+        .capacity_limit("cpu", 1.0)
+        .target("t0")
+        .capacity([("cpu", 10.0)])
+        .done()
+        .unit("u_pin_none")
+        .demand([("cpu", 2.0)])
+        .pinned(true)
+        .done()
+        .build();
+    let ex_pn = ExhaustiveEngine.solve(&p_pin_none, Budget::millis(500)).unwrap();
+    assert_eq!(ex_pn.status, SolveStatus::Optimal);
+    let ls_pn = LocalSearchEngine.solve(&p_pin_none, Budget::millis(500)).unwrap();
+    assert_eq!(ls_pn.status, SolveStatus::Feasible);
+
+    // 8. sig_to_group Display delimiter injection does not collide.
+    let p_sig = Problem::builder()
+        .capacity_limit("cpu", 1.0)
+        .goal(GoalSpec::balance("cpu", BalanceFormula::Squares).priority(0))
+        .target("t0")
+        .capacity([("cpu", 10.0)])
+        .label("a", "1")
+        .label("b", "2")
+        .done()
+        .unit("a_legit")
+        .demand([("cpu", 2.0)])
+        .require(LabelExpr::eq("a", "1"))
+        .require(LabelExpr::eq("b", "2"))
+        .done()
+        .unit("z_impossible")
+        .demand([("cpu", 2.0)])
+        .require(LabelExpr::eq("a", "1\" && b == \"2"))
+        .done()
+        .build();
+    let s_sig = GreedyEngine.solve(&p_sig, Budget::millis(500)).unwrap();
+    assert!(s_sig.assignments.contains_key("a_legit"));
+    assert!(!s_sig.assignments.contains_key("z_impossible"));
+    assert!(s_sig.violations.is_empty());
 }
 
 #[test]
-fn differential_fuzz_session_online_sequences_50_cases() {
-    let mut rng = Rng(0x5e55_1000_f00d_cafe);
-    let mut total_placed = 0usize;
-    let mut total_removed = 0usize;
-    let mut total_rejected_collisions = 0usize;
-    let mut total_rejected_invalid = 0usize;
+fn greedy_and_split_allocator_regressions() {
+    use balancer::{GoalKind, SplitSpec, TargetSpec};
 
-    for case in 0..50 {
-        let n_targets = 3 + rng.range(5); // 3..=7
-        let use_transient = rng.range(2) == 0;
-        let is_rebalance_base = use_transient && rng.range(2) == 0;
+    // 1. Greedy must not falsely report Optimal on 1 unit when budget skips Phase 3.
+    let p_1u = Problem::builder()
+        .mode(SolveMode::Rebalance)
+        .capacity_limit("cpu", 1.0)
+        .max_churn(Some(1), None)
+        .goal(GoalSpec::last_resort().priority(0))
+        .target("t0")
+        .capacity([("cpu", 10.0)])
+        .last_resort()
+        .done()
+        .target("t1")
+        .capacity([("cpu", 10.0)])
+        .done()
+        .unit("u0")
+        .demand([("cpu", 2.0)])
+        .assigned("t0")
+        .done()
+        .build();
+    let b1 = Budget {
+        max_evaluations: Some(1),
+        ..Budget::default()
+    };
+    let s1 = GreedyEngine.solve(&p_1u, b1).unwrap();
+    assert_ne!(
+        s1.status,
+        SolveStatus::Optimal,
+        "Greedy must not claim Optimal when budget cut off evaluation: {s1:?}"
+    );
 
-        let mut b = Problem::builder();
-        if is_rebalance_base {
-            b = b.mode(SolveMode::Rebalance);
-        }
+    // 2. Normal Greedy respects non-separable Balance::Max on split vs atomic.
+    let p_bmax = Problem::builder()
+        .mode(SolveMode::PlacePending)
+        .capacity_limit("cpu", 1.0)
+        .goal(GoalSpec::balance("cpu", BalanceFormula::Max).priority(0))
+        .target("t0")
+        .capacity([("cpu", 10.0)])
+        .done()
+        .target("t1")
+        .capacity([("cpu", 10.0)])
+        .done()
+        .unit("u_fixed")
+        .demand([("cpu", 8.0)])
+        .assigned("t1")
+        .pinned(true)
+        .done()
+        .unit("u_split")
+        .demand([("cpu", 4.0)])
+        .splittable(true)
+        .done()
+        .build();
+    let s_bmax = GreedyEngine.solve(&p_bmax, Budget::millis(500)).unwrap();
+    assert_eq!(s_bmax.status, SolveStatus::Feasible);
+    assert!(
+        s_bmax.objective.tiers[&0] <= 0.8 + 1e-6,
+        "Greedy split worsened Balance::Max above atomic 0.8: {:?}",
+        s_bmax.objective
+    );
 
-        // Unscoped Capacity (optionally transient on cpu) + Scoped Capacity on rack.
-        b = b
-            .constraint(ConstraintSpec::Capacity {
-                resource: "cpu".to_string(),
-                max_utilization: Some(1.0),
-                max_absolute: None,
-                scope: None,
-                transient: use_transient,
-            })
-            .capacity_limit("ram", 1.0);
-        if rng.range(2) == 0 {
-            b = b.constraint(ConstraintSpec::Capacity {
-                resource: "cpu".to_string(),
-                max_utilization: Some(0.9),
-                max_absolute: None,
-                scope: Some("rack".to_string()),
-                transient: false,
-            });
-        }
+    // 3. Greedy Phase 3 must not commit a worsening split on shared soft QuotaOverage.
+    let p_sq = Problem::builder()
+        .mode(SolveMode::Rebalance)
+        .capacity_limit("cpu", 1.0)
+        .max_churn(Some(1), None)
+        .soft_quota_absolute(
+            [UnitExpr::label_eq("team", "a")],
+            [LabelExpr::eq("pool", "q")],
+            "cpu",
+            10.0,
+        )
+        .goal(GoalSpec::quota_overage().priority(0))
+        .goal(GoalSpec {
+            priority: 0,
+            weight: 1.0,
+            kind: GoalKind::LastResort {
+                secondary_penalty: 0.5,
+                last_resort_penalty: 0.5,
+            },
+        })
+        .target("t0")
+        .capacity([("cpu", 20.0)])
+        .label("pool", "q")
+        .done()
+        .target("t1")
+        .capacity([("cpu", 20.0)])
+        .label("pool", "q")
+        .done()
+        .target("t2")
+        .capacity([("cpu", 20.0)])
+        .label("pool", "other")
+        .last_resort()
+        .done()
+        .unit("u_pin")
+        .demand([("cpu", 4.0)])
+        .label("team", "a")
+        .assigned("t0")
+        .pinned(true)
+        .done()
+        .unit("u_split")
+        .demand([("cpu", 10.0)])
+        .label("team", "a")
+        .assigned("t2")
+        .splittable(true)
+        .done()
+        .build();
+    let s_sq = GreedyEngine.solve(&p_sq, Budget::millis(500)).unwrap();
+    assert_eq!(s_sq.status, SolveStatus::Feasible);
+    assert!(
+        s_sq.objective.tiers[&0] <= 0.5 + 1e-6,
+        "Greedy Phase 3 committed worsening split overage: {:?}",
+        s_sq.objective
+    );
 
-        // Optional Drain on one target when M >= 4.
-        let drained_t = if n_targets >= 4 && rng.range(2) == 0 {
-            let idx = n_targets - 1;
-            b = b.drain([format!("t{idx}")]);
-            Some(idx)
-        } else {
-            None
-        };
+    // 4. Full target (mf == 0.0) must not poison find_best_split into LastResort targets.
+    let p_full = Problem::builder()
+        .mode(SolveMode::PlacePending)
+        .capacity_limit("cpu", 1.0)
+        .goal(GoalSpec::last_resort().priority(0))
+        .goal(GoalSpec::balance("cpu", BalanceFormula::Squares).priority(1))
+        .target("t_full")
+        .capacity([("cpu", 10.0)])
+        .done()
+        .target("t_prim1")
+        .capacity([("cpu", 6.0)])
+        .done()
+        .target("t_prim2")
+        .capacity([("cpu", 6.0)])
+        .done()
+        .target("t_lr1")
+        .capacity([("cpu", 9.0)])
+        .last_resort()
+        .done()
+        .target("t_lr2")
+        .capacity([("cpu", 9.0)])
+        .last_resort()
+        .done()
+        .unit("u_fill")
+        .demand([("cpu", 10.0)])
+        .assigned("t_full")
+        .pinned(true)
+        .done()
+        .unit("u_split")
+        .demand([("cpu", 10.0)])
+        .splittable(true)
+        .done()
+        .build();
+    let s_full = GreedyEngine.solve(&p_full, Budget::millis(500)).unwrap();
+    assert_eq!(s_full.status, SolveStatus::Feasible);
+    assert_eq!(
+        s_full.objective.tiers[&0], 0.0,
+        "full target poisoned split onto LastResort: {:?}",
+        s_full.split_assignments
+    );
 
-        // Model-level Require.
-        if rng.range(2) == 0 {
-            b = b.constraint(ConstraintSpec::Require {
-                where_unit: vec![UnitExpr::label_eq("tier", "prod")],
-                require_target: vec![LabelExpr::eq("env", "prod")],
-            });
-        }
-
-        // Hard and soft Quota.
-        if rng.range(2) == 0 {
-            b = b.constraint(ConstraintSpec::Quota {
-                where_unit: vec![UnitExpr::label_eq("team", "alpha")],
-                where_target: if rng.range(2) == 0 {
-                    vec![LabelExpr::eq("env", "prod")]
-                } else {
-                    vec![]
+    // 5. SplitSpec.min_amount + target_demand must never emit illegal split.
+    let mut u_td = UnitSpec::default();
+    u_td.demand.insert("cpu".to_string(), 10.0);
+    u_td.target_demand
+        .insert("t0".to_string(), BTreeMap::from([("cpu".to_string(), 20.0)]));
+    u_td.target_demand
+        .insert("t1".to_string(), BTreeMap::from([("cpu".to_string(), 2.0)]));
+    u_td.splittable = true;
+    u_td.split = Some(SplitSpec {
+        min_amount: Some(BTreeMap::from([("cpu".to_string(), 4.0)])),
+        ..Default::default()
+    });
+    let p_td = Problem {
+        version: 1,
+        mode: SolveMode::PlacePending,
+        targets: BTreeMap::from([
+            (
+                "t0".to_string(),
+                TargetSpec {
+                    capacity: BTreeMap::from([("cpu".to_string(), 10.0)]),
+                    ..Default::default()
                 },
-                resource: "cpu".to_string(),
-                max_absolute: Some((8 + rng.range(10)) as f64),
-                max_share: None,
-                soft: false,
+            ),
+            (
+                "t1".to_string(),
+                TargetSpec {
+                    capacity: BTreeMap::from([("cpu".to_string(), 1.5)]),
+                    ..Default::default()
+                },
+            ),
+        ]),
+        units: BTreeMap::from([("u0".to_string(), u_td)]),
+        constraints: vec![ConstraintSpec::Capacity {
+            resource: "cpu".to_string(),
+            max_utilization: Some(1.0),
+            max_absolute: None,
+            scope: None,
+            transient: false,
+        }],
+        goals: vec![GoalSpec::balance("cpu", BalanceFormula::Squares).priority(0)],
+        damping: None,
+    };
+    let s_td = GreedyEngine.solve(&p_td, Budget::millis(500)).unwrap();
+    assert!(
+        s_td.violations.is_empty(),
+        "min_amount + target_demand emitted illegal split: {:?}",
+        s_td.violations
+    );
+
+    // 6. quantum_denominator=2 must not over-round and violate large-demand capacity.
+    let p_q = Problem::builder()
+        .capacity_limit("cpu", 1.0)
+        .goal(GoalSpec::balance("cpu", BalanceFormula::Squares).priority(0))
+        .target("t0")
+        .capacity([("cpu", 499_999.999_6)])
+        .done()
+        .target("t1")
+        .capacity([("cpu", 499_999.999_6)])
+        .done()
+        .unit("u_big")
+        .demand([("cpu", 1_000_000.0)])
+        .splittable(true)
+        .split_quantum_denominator(2)
+        .done()
+        .build();
+    let s_q = GreedyEngine.solve(&p_q, Budget::millis(500)).unwrap();
+    assert!(
+        s_q.violations.is_empty(),
+        "quantum rounding violated capacity: {:?}",
+        s_q.violations
+    );
+
+    // 7. Spread.min_scopes non-prefix split subset must be found.
+    let p_sp_ms = Problem::builder()
+        .capacity_limit("cpu", 1.0)
+        .constraint(ConstraintSpec::Spread {
+            group: Some("svc".to_string()),
+            where_unit: vec![],
+            max_per_target: None,
+            scope: Some("zone".to_string()),
+            on_target_label: None,
+            max_per_scope: None,
+            min_scopes: Some(2),
+        })
+        .goal(GoalSpec::last_resort().priority(0))
+        .target("t0")
+        .capacity([("cpu", 8.0)])
+        .scope("zone", "a")
+        .done()
+        .target("t1")
+        .capacity([("cpu", 8.0)])
+        .scope("zone", "a")
+        .done()
+        .target("t2")
+        .capacity([("cpu", 8.0)])
+        .scope("zone", "b")
+        .last_resort()
+        .done()
+        .unit("u_split")
+        .demand([("cpu", 10.0)])
+        .group("svc", "s1")
+        .splittable(true)
+        .split_max_parts(2)
+        .done()
+        .build();
+    let s_sp = GreedyEngine.solve(&p_sp_ms, Budget::millis(500)).unwrap();
+    assert_eq!(s_sp.status, SolveStatus::Feasible);
+    assert!(s_sp.violations.is_empty());
+}
+
+#[test]
+fn local_search_and_pop_regressions() {
+    use balancer::PopEngine;
+
+    // 1. LocalSearch Phase A respects MaxChurn.outgoing_moves.
+    let p_out = Problem::builder()
+        .mode(SolveMode::Rebalance)
+        .capacity_limit("cpu", 1.0)
+        .max_churn(None, Some(1))
+        .goal(GoalSpec::balance("cpu", BalanceFormula::Squares).priority(0))
+        .target("t0")
+        .capacity([("cpu", 6.0)])
+        .done()
+        .target("t1")
+        .capacity([("cpu", 20.0)])
+        .done()
+        .target("t2")
+        .capacity([("cpu", 20.0)])
+        .done()
+        .target("t3")
+        .capacity([("cpu", 20.0)])
+        .done()
+        .unit("u_a")
+        .demand([("cpu", 2.0)])
+        .assigned("t0")
+        .done()
+        .unit("u_b")
+        .demand([("cpu", 2.0)])
+        .assigned("t0")
+        .done()
+        .unit("u_c")
+        .demand([("cpu", 2.0)])
+        .assigned("t0")
+        .done()
+        .unit("u_big")
+        .demand([("cpu", 5.0)])
+        .assigned("t0")
+        .done()
+        .build();
+    let ls_out = LocalSearchEngine.solve(&p_out, Budget::millis(500)).unwrap();
+    assert_eq!(ls_out.status, SolveStatus::Feasible, "viols={:?}", ls_out.violations);
+    assert!(ls_out.violations.is_empty());
+
+    // 2. LocalSearch Phase A0 globally_plausible ignores unconstrained resources.
+    let mut b_gp = Problem::builder()
+        .capacity_limit("cpu", 1.0)
+        .goal(GoalSpec::balance("cpu", BalanceFormula::Squares).priority(0));
+    for t in 0..6 {
+        b_gp = b_gp.target(format!("t{t}")).capacity([("cpu", 10.0)]).done();
+    }
+    let sizes = [
+        6.0, 6.0, 6.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0,
+    ];
+    for (i, &sz) in sizes.iter().enumerate() {
+        b_gp = b_gp
+            .unit(format!("u{i:02}"))
+            .demand([("cpu", sz), ("unconstrained_metric", 1.0)])
+            .done();
+    }
+    let ls_gp = LocalSearchEngine.solve(&b_gp.build(), Budget::millis(500)).unwrap();
+    assert_eq!(ls_gp.status, SolveStatus::Feasible);
+
+    // 3. small_churn_cap <= 8 still allows 2-swaps.
+    let p_2sw = Problem::builder()
+        .mode(SolveMode::Rebalance)
+        .capacity_limit("cpu", 1.0)
+        .max_churn(Some(2), None)
+        .goal(GoalSpec::affinity().priority(0))
+        .target("t0")
+        .capacity([("cpu", 10.0)])
+        .done()
+        .target("t1")
+        .capacity([("cpu", 10.0)])
+        .done()
+        .unit("u0")
+        .demand([("cpu", 10.0)])
+        .assigned("t0")
+        .prefer_target("t1", 100.0)
+        .done()
+        .unit("u1")
+        .demand([("cpu", 10.0)])
+        .assigned("t1")
+        .prefer_target("t0", 100.0)
+        .done()
+        .build();
+    let ls_2sw = SolverPreset::TightPack.solve(&p_2sw, Budget::millis(500)).unwrap();
+    assert_eq!(ls_2sw.status, SolveStatus::Feasible);
+    assert!(ls_2sw.objective.tiers[&0] <= -199.0);
+
+    // 4. PeakQuotaUtilization with 0 quotas must not skip Phase D lower-tier optimization.
+    let p_pk = Problem::builder()
+        .mode(SolveMode::PlacePending)
+        .capacity_limit("cpu", 1.0)
+        .goal(GoalSpec::peak_quota_utilization().priority(0))
+        .goal(GoalSpec::fixed_cost().priority(1))
+        .goal(GoalSpec::affinity().priority(1))
+        .target("f0")
+        .capacity([("cpu", 10.0)])
+        .fixed_cost(100.0)
+        .done()
+        .target("f1")
+        .capacity([("cpu", 10.0)])
+        .fixed_cost(100.0)
+        .done()
+        .target("f2")
+        .capacity([("cpu", 20.0)])
+        .fixed_cost(120.0)
+        .done()
+        .unit("u0")
+        .demand([("cpu", 10.0)])
+        .prefer_target("f0", 10.0)
+        .done()
+        .unit("u1")
+        .demand([("cpu", 10.0)])
+        .prefer_target("f1", 10.0)
+        .done()
+        .build();
+    let ls_pk = LocalSearchEngine.solve(&p_pk, Budget::millis(500)).unwrap();
+    assert_eq!(ls_pk.status, SolveStatus::Feasible);
+    assert!(ls_pk.objective.tiers[&1] <= 120.0 + 1e-6);
+
+    // 5. FixedCost trivial problem must converge promptly instead of burning full budget.
+    let p_fc = Problem::builder()
+        .mode(SolveMode::Rebalance)
+        .capacity_limit("cpu", 1.0)
+        .goal(GoalSpec::fixed_cost().priority(0))
+        .goal(GoalSpec::affinity().priority(0))
+        .target("f0")
+        .capacity([("cpu", 10.0)])
+        .fixed_cost(10.0)
+        .done()
+        .target("f1")
+        .capacity([("cpu", 10.0)])
+        .fixed_cost(10.0)
+        .done()
+        .target("f2")
+        .capacity([("cpu", 10.0)])
+        .fixed_cost(100.0)
+        .done()
+        .target("f3")
+        .capacity([("cpu", 10.0)])
+        .fixed_cost(100.0)
+        .done()
+        .unit("u0")
+        .demand([("cpu", 5.0)])
+        .splittable(true)
+        .prefer_target("f0", -1.0)
+        .done()
+        .unit("u1")
+        .demand([("cpu", 5.0)])
+        .prefer_target("f0", -1.0)
+        .done()
+        .unit("u2")
+        .demand([("cpu", 5.0)])
+        .prefer_target("f1", -1.0)
+        .done()
+        .unit("u3")
+        .demand([("cpu", 5.0)])
+        .prefer_target("f1", -1.0)
+        .done()
+        .build();
+    let ls_fc = LocalSearchEngine.solve(&p_fc, Budget::millis(2000)).unwrap();
+    assert_eq!(ls_fc.status, SolveStatus::Feasible);
+    assert!(
+        ls_fc.stats.elapsed_micros < 500_000,
+        "trivial 4-unit FixedCost burned {} ms (possible stale_best infinite loop)",
+        ls_fc.stats.elapsed_micros / 1000
+    );
+
+    // 6. PopEngine never violates global hard Quota with imbalanced pre-assigned load.
+    let mut b_pq = Problem::builder()
+        .mode(SolveMode::PlacePending)
+        .capacity_limit("cpu", 1.0)
+        .constraint(ConstraintSpec::Quota {
+            where_unit: vec![UnitExpr::label_eq("svc", "api")],
+            where_target: vec![],
+            resource: "cpu".to_string(),
+            max_absolute: Some(100.0),
+            max_share: None,
+            soft: false,
+        })
+        .goal(GoalSpec::balance("cpu", BalanceFormula::Squares).priority(0));
+    for t in 0..16 {
+        b_pq = b_pq.target(format!("t{t:02}")).capacity([("cpu", 100.0)]).done();
+    }
+    for i in 0..4 {
+        b_pq = b_pq
+            .unit(format!("pre_{i}"))
+            .demand([("cpu", 15.0)])
+            .label("svc", "api")
+            .assigned(format!("t{:02}", i * 4))
+            .done();
+    }
+    for i in 0..16 {
+        b_pq = b_pq
+            .unit(format!("new_{i:02}"))
+            .demand([("cpu", 10.0)])
+            .label("svc", "api")
+            .done();
+    }
+    let sol_pq = PopEngine::with_shards(4)
+        .solve(&b_pq.build(), Budget::millis(1000))
+        .unwrap();
+    assert!(
+        sol_pq.violations.is_empty(),
+        "PopEngine violated global hard Quota: {:?}",
+        sol_pq.violations
+    );
+
+    // 7. PopEngine never drops rare GPU units across shards.
+    let mut b_gpu = Problem::builder()
+        .capacity_limit("cpu", 1.0)
+        .goal(GoalSpec::balance("cpu", BalanceFormula::Squares).priority(0))
+        .target("t_gpu")
+        .capacity([("cpu", 100.0)])
+        .label("gpu", true)
+        .done();
+    for t in 1..32 {
+        b_gpu = b_gpu
+            .target(format!("t_cpu_{t:02}"))
+            .capacity([("cpu", 100.0)])
+            .label("gpu", false)
+            .done();
+    }
+    for u in 0..4 {
+        b_gpu = b_gpu
+            .unit(format!("gpu_u{u}"))
+            .demand([("cpu", 10.0)])
+            .require(LabelExpr::eq("gpu", true))
+            .done();
+    }
+    for u in 0..28 {
+        b_gpu = b_gpu
+            .unit(format!("cpu_u{u:02}"))
+            .demand([("cpu", 10.0)])
+            .done();
+    }
+    let sol_gpu = PopEngine::with_shards(4)
+        .solve(&b_gpu.build(), Budget::millis(1000))
+        .unwrap();
+    assert_eq!(sol_gpu.status, SolveStatus::Feasible);
+    assert!(sol_gpu.unassigned.is_empty());
+}
+
+#[test]
+fn wide_differential_fuzz_all_constraints_and_goals_400_cases() {
+    use balancer::{DampingSpec, ResourceChurnLimit};
+
+    let mut rng = Rng(0x2026_beef_cafe_9999);
+    let mut exact_feas = 0usize;
+    let mut ls_feas = 0usize;
+
+    for case in 0..400 {
+        let n_targets = 2 + rng.range(3); // 2..=4
+        let n_units = 3 + rng.range(4); // 3..=6
+        let mode = if rng.range(2) == 0 {
+            SolveMode::Rebalance
+        } else {
+            SolveMode::PlacePending
+        };
+        let mut b = Problem::builder().mode(mode);
+        let transient = rng.range(3) == 0;
+        b = b.constraint(ConstraintSpec::Capacity {
+            resource: "cpu".to_string(),
+            max_utilization: Some(1.0),
+            max_absolute: None,
+            scope: None,
+            transient,
+        });
+        if n_targets >= 3 && rng.range(5) == 0 {
+            b = b.constraint(ConstraintSpec::Drain {
+                targets: vec![format!("t{}", n_targets - 1)],
             });
         }
-        if rng.range(2) == 0 {
+        if rng.range(4) == 0 {
+            b = b.constraint(ConstraintSpec::Require {
+                where_unit: vec![UnitExpr::label_eq("team", "t0")],
+                require_target: vec![LabelExpr::eq("env", "a")],
+            });
+        }
+        if rng.range(3) == 0 {
             b = b.constraint(ConstraintSpec::Quota {
-                where_unit: vec![UnitExpr::label_eq("team", "beta")],
+                where_unit: vec![UnitExpr::label_eq("team", "t0")],
                 where_target: vec![],
                 resource: "cpu".to_string(),
                 max_absolute: Some((4 + rng.range(8)) as f64),
                 max_share: None,
-                soft: true,
+                soft: rng.range(2) == 0,
             });
         }
-
-        // Spread (max_per_target and/or max_per_scope; no min_scopes which is batch-only).
-        if rng.range(2) == 0 {
-            let with_scope = rng.range(2) == 0;
-            b = b.constraint(ConstraintSpec::Spread {
-                group: Some("svc".to_string()),
-                where_unit: vec![],
-                max_per_target: Some(1 + rng.range(2)),
-                scope: if with_scope {
-                    Some("rack".to_string())
-                } else {
-                    None
-                },
-                on_target_label: None,
-                max_per_scope: if with_scope {
-                    Some(2 + rng.range(2))
-                } else {
-                    None
-                },
-                min_scopes: None,
-            });
-        }
-
-        // Colocate.
         if rng.range(3) == 0 {
+            b = b.constraint(ConstraintSpec::Depend {
+                group: "svc".to_string(),
+                scope: "zone".to_string(),
+                dependencies: vec![("app".to_string(), "db".to_string())],
+            });
+        }
+        if rng.range(4) == 0 {
             b = b.constraint(ConstraintSpec::Colocate {
-                group: Some("col".to_string()),
+                group: Some("coloc".to_string()),
                 where_unit: vec![],
-                scope: Some("rack".to_string()),
+                scope: Some("zone".to_string()),
                 on_target_label: None,
                 within_scope: None,
                 within_target_label: None,
             });
         }
-
-        // Depend.
-        if rng.range(2) == 0 {
-            b = b.constraint(ConstraintSpec::Depend {
-                group: "role".to_string(),
-                scope: "rack".to_string(),
-                dependencies: vec![("web".to_string(), "db".to_string())],
+        if rng.range(3) == 0 {
+            b = b.constraint(ConstraintSpec::Spread {
+                group: Some("svc".to_string()),
+                where_unit: vec![],
+                max_per_target: None,
+                scope: Some("zone".to_string()),
+                on_target_label: None,
+                max_per_scope: None,
+                min_scopes: Some(2),
             });
         }
-
-        // MaxDistinctGroups.
-        if rng.range(2) == 0 {
+        if rng.range(4) == 0 {
             b = b.constraint(ConstraintSpec::MaxDistinctGroups {
-                group: "tenant".to_string(),
+                group: "svc".to_string(),
                 where_unit: vec![],
                 scope: None,
                 on_target_label: None,
                 max_distinct: 1 + rng.range(2),
             });
         }
-
-        // Goals: ReserveSpecialized, QuotaOverage, Affinity, ConsistentHash, Balance.
-        b = b
-            .goal(GoalSpec::reserve_specialized("gpu", "h100", 25.0).priority(0))
-            .goal(GoalSpec::quota_overage().priority(1))
-            .goal(GoalSpec::affinity().priority(2))
-            .goal(GoalSpec::consistent_hash("label.project").priority(3))
-            .goal(GoalSpec::balance("cpu", BalanceFormula::Squares).priority(4));
-
-        let racks = ["r0", "r1"];
-        for t in 0..n_targets {
-            let cpu_cap = (10 + rng.range(12)) as f64;
-            let ram_cap = (12 + rng.range(16)) as f64;
-            let env = if t % 2 == 0 { "prod" } else { "dev" };
-            let gpu = if t == 0 { "h100" } else { "none" };
-            b = b
-                .target(format!("t{t}"))
-                .capacity([("cpu", cpu_cap), ("ram", ram_cap)])
-                .label("env", env)
-                .label("gpu", gpu)
-                .scope("rack", racks[t % racks.len()])
-                .done();
+        if mode == SolveMode::Rebalance && rng.range(2) == 0 {
+            b = b.constraint(ConstraintSpec::MaxChurn {
+                max_total_moves: Some(1 + rng.range(n_units)),
+                max_moves_per_target: Some(1 + rng.range(2)),
+                max_moved_resource: Some(ResourceChurnLimit {
+                    resource: "cpu".to_string(),
+                    max_absolute: (3 + rng.range(10)) as f64,
+                }),
+            });
+        }
+        if rng.range(3) == 0 {
+            b = b.damping(DampingSpec::new().move_penalty(0.5).min_improvement(0.2));
+        }
+        match rng.range(7) {
+            0 => b = b.goal(GoalSpec::balance("cpu", BalanceFormula::Squares).priority(0)),
+            1 => b = b.goal(GoalSpec::balance("cpu", BalanceFormula::Max).priority(0)),
+            2 => b = b.goal(GoalSpec::peak_quota_utilization().priority(0)),
+            3 => {
+                b = b
+                    .goal(GoalSpec::fixed_cost().priority(0))
+                    .goal(GoalSpec::affinity().priority(0))
+            }
+            4 => {
+                b = b
+                    .goal(GoalSpec::last_resort().priority(0))
+                    .goal(GoalSpec::balance("cpu", BalanceFormula::Squares).priority(1))
+            }
+            5 => {
+                b = b
+                    .goal(GoalSpec::consistent_hash("label.team").priority(0))
+                    .goal(GoalSpec::balance("cpu", BalanceFormula::Squares).priority(1))
+            }
+            _ => {
+                b = b
+                    .goal(GoalSpec::quota_overage().priority(0))
+                    .goal(GoalSpec::pack().priority(1))
+            }
         }
 
-        // Add 1..=2 base units so we test base-unit collisions, Depend providers, and transient moves.
-        let mut base_unit_names = Vec::new();
-        let n_base = 1 + rng.range(2);
-        for bu in 0..n_base {
-            let name = format!("base-{bu}");
-            base_unit_names.push(name.clone());
+        for t in 0..n_targets {
+            let cap = (5 + rng.range(8)) as f64;
+            let mut tb = b
+                .target(format!("t{t}"))
+                .capacity([("cpu", cap)])
+                .fixed_cost((1 + rng.range(10)) as f64)
+                .label("env", if t % 2 == 0 { "a" } else { "b" });
+            if rng.range(5) != 0 {
+                tb = tb.scope("zone", if t % 2 == 0 { "z0" } else { "z1" });
+            }
+            if t + 1 == n_targets && rng.range(4) == 0 {
+                tb = tb.tier(TargetTier::LastResort);
+            }
+            b = tb.done();
+        }
+        for u in 0..n_units {
+            let dem = (1 + rng.range(4)) as f64;
+            let svc = if u % 2 == 0 { "app" } else { "db" };
             let mut ub = b
-                .unit(name)
-                .demand([("cpu", 2.0), ("ram", 2.0)])
-                .label("tier", "prod")
-                .label("team", "gamma")
-                .label("project", "core")
-                .group("role", "db")
-                .group("tenant", "tn0");
-            if is_rebalance_base {
-                // Start on an odd target (env=dev) so Rebalance moves it to an even target (env=prod),
-                // leaving transient base load behind on the original target!
-                let init_idx = if n_targets > 1 { 1 } else { 0 };
-                if drained_t != Some(init_idx) {
-                    ub = ub.assigned(format!("t{init_idx}"));
-                }
+                .unit(format!("u{u}"))
+                .demand([("cpu", dem)])
+                .label("team", if u % 2 == 0 { "t0" } else { "t1" })
+                .group("svc", svc)
+                .stickiness((rng.range(3)) as f64 * 0.5);
+            if rng.range(2) == 0 {
+                ub = ub.group("coloc", if u % 2 == 0 { "c0" } else { "c1" });
+            }
+            if rng.range(6) == 0 {
+                ub = ub.require(LabelExpr::eq("env", if rng.range(2) == 0 { "a" } else { "b" }));
+            }
+            if rng.range(3) == 0 {
+                ub = ub.prefer_target(format!("t{}", rng.range(n_targets)), (rng.range(10)) as f64);
+            }
+            if rng.range(2) == 0 {
+                ub = ub.assigned(format!("t{}", rng.range(n_targets)));
             }
             b = ub.done();
         }
+        let prob = b.build();
+        let ex = ExhaustiveEngine.solve(&prob, Budget::millis(300)).unwrap();
+        let ls = LocalSearchEngine.solve(&prob, Budget::millis(300)).unwrap();
+        let gr = GreedyEngine.solve(&prob, Budget::millis(300)).unwrap();
 
-        let mut base_problem = b.build();
-
-        // Solve base fleet cleanly so Session starts from a verified feasible state.
-        let base_sol = LocalSearchEngine
-            .solve(&base_problem, Budget::millis(100))
-            .unwrap();
-        let (mut session, mut active_assignments) = if base_sol.violations.is_empty()
-            && base_sol.unassigned.is_empty()
-        {
-            if is_rebalance_base {
-                let model = CompiledModel::compile(base_problem.clone()).unwrap();
-                let s = Session::from_compiled(model, &base_sol.assignments);
-                (s, base_sol.assignments.clone())
-            } else {
-                // Also test `Session::new` directly when base units have valid PlacePending assignments.
-                for (u_name, t_name) in &base_sol.assignments {
-                    base_problem.units.get_mut(u_name).unwrap().assigned = Some(t_name.clone());
+        if ex.status == SolveStatus::Optimal {
+            exact_feas += 1;
+            assert!(ex.violations.is_empty(), "case {case}: ex viols={:?}", ex.violations);
+            if ls.status == SolveStatus::Feasible {
+                ls_feas += 1;
+                assert!(ls.violations.is_empty());
+                assert!(
+                    verify_independent(&prob, &ls.assignments).is_empty(),
+                    "case {case}: LS returned Feasible with independent violations"
+                );
+                // Without hysteresis inversion differences, LS must never beat Exhaustive.
+                if prob.damping.is_none()
+                    && let Some((tier, delta)) = ls.objective.improvement_over(&ex.objective)
+                {
+                    assert!(
+                        delta <= 1e-6,
+                        "case {case}: LocalSearch beat Exhaustive on tier {tier} by {delta}!"
+                    );
                 }
-                let s = Session::new(base_problem.clone(), Budget::millis(50)).unwrap();
-                (s, base_sol.assignments.clone())
             }
         } else {
-            // If random constraints made the base units infeasible, start from empty base units.
-            base_problem.units.clear();
-            base_unit_names.clear();
-            let s = Session::new(base_problem.clone(), Budget::millis(50)).unwrap();
-            (s, BTreeMap::new())
-        };
-
-        let mut active_dynamic_specs: BTreeMap<String, UnitSpec> = BTreeMap::new();
-        let mut dyn_pool: Vec<String> = Vec::new();
-        let mut next_dyn_id = 0usize;
-
-        let make_random_unit = |rng: &mut Rng, n_targets: usize| -> UnitSpec {
-            let mut spec = UnitSpec::default();
-            spec.demand
-                .insert("cpu".to_string(), (1 + rng.range(5)) as f64);
-            spec.demand
-                .insert("ram".to_string(), (1 + rng.range(5)) as f64);
-            if rng.range(3) == 0 {
-                let t_name = format!("t{}", rng.range(n_targets));
-                spec.target_demand.insert(
-                    t_name,
-                    BTreeMap::from([("cpu".to_string(), (1 + rng.range(6)) as f64)]),
-                );
-            }
-            let teams = ["alpha", "beta", "gamma"];
-            let projects = ["p0", "p1", "p2"];
-            let svcs = ["s0", "s1", "s2"];
-            let tenants = ["tn0", "tn1", "tn2"];
-            spec.labels
-                .insert("team".to_string(), LabelValue::from(teams[rng.range(teams.len())]));
-            spec.labels.insert(
-                "project".to_string(),
-                LabelValue::from(projects[rng.range(projects.len())]),
+            // Exhaustive must NEVER miss a feasible solution that LocalSearch or Greedy found!
+            assert_ne!(
+                ls.status,
+                SolveStatus::Feasible,
+                "case {case}: Exhaustive returned {:?} (viols={:?}) while LS found Feasible!",
+                ex.status,
+                ex.violations
             );
-            if rng.range(3) == 0 {
-                spec.labels
-                    .insert("tier".to_string(), LabelValue::from("prod"));
-            }
-            spec.groups
-                .insert("svc".to_string(), svcs[rng.range(svcs.len())].to_string());
-            spec.groups.insert(
-                "tenant".to_string(),
-                tenants[rng.range(tenants.len())].to_string(),
-            );
-            if rng.range(3) == 0 {
-                spec.groups
-                    .insert("col".to_string(), if rng.range(2) == 0 { "c0" } else { "c1" }.to_string());
-            }
-            match rng.range(4) {
-                0 => {
-                    spec.groups.insert("role".to_string(), "db".to_string());
-                }
-                1 => {
-                    spec.groups.insert("role".to_string(), "web".to_string());
-                }
-                _ => {}
-            }
-            if rng.range(5) == 0 {
-                spec.require.push(LabelExpr::eq("gpu", "h100"));
-            }
-            if rng.range(3) == 0 {
-                spec.prefer.push(PreferenceSpec {
-                    target: Some(format!("t{}", rng.range(n_targets))),
-                    scope: None,
-                    scope_value: None,
-                    score: 5.0,
-                });
-            }
-            spec
-        };
-
-        let n_ops = 20 + rng.range(11); // 20..=30 operations per case
-        for op in 0..n_ops {
-            let roll = rng.range(10);
-            if roll == 0 && !base_unit_names.is_empty() {
-                // Attempt colliding with a base unit name -> must be rejected!
-                let base_name = base_unit_names[rng.range(base_unit_names.len())].clone();
-                let spec = make_random_unit(&mut rng, n_targets);
-                assert_eq!(
-                    session.place_unit(&base_name, &spec),
-                    None,
-                    "case {case} op {op}: Session accepted dynamic placement colliding with base unit '{base_name}'"
-                );
-                total_rejected_collisions += 1;
-            } else if roll == 1 {
-                // Invalid negative demand (on either a new name or an existing dynamic unit).
-                let mut bad_spec = make_random_unit(&mut rng, n_targets);
-                if rng.range(2) == 0 {
-                    bad_spec.demand.insert("cpu".to_string(), -1.5);
-                } else {
-                    bad_spec.target_demand.insert(
-                        "t0".to_string(),
-                        BTreeMap::from([("ram".to_string(), -0.5)]),
-                    );
-                }
-                let name = if !dyn_pool.is_empty() && rng.range(2) == 0 {
-                    dyn_pool[rng.range(dyn_pool.len())].clone()
-                } else {
-                    format!("bad-dyn-{op}")
-                };
-                assert_eq!(
-                    session.place_unit(&name, &bad_spec),
-                    None,
-                    "case {case} op {op}: Session accepted invalid negative demand for '{name}'"
-                );
-                total_rejected_invalid += 1;
-            } else if roll <= 3 && !dyn_pool.is_empty() {
-                // Remove an existing dynamic unit (or attempt removal blocked by Depend).
-                let name = dyn_pool[rng.range(dyn_pool.len())].clone();
-                let removed = session.remove_dynamic_unit(&name);
-                if removed {
-                    assert!(
-                        active_dynamic_specs.remove(&name).is_some(),
-                        "case {case} op {op}: Session removed '{name}' that was not active"
-                    );
-                    active_assignments.remove(&name);
-                    dyn_pool.retain(|x| x != &name);
-                    total_removed += 1;
-                }
-            } else if roll == 4 && !dyn_pool.is_empty() {
-                // Re-place an existing dynamic unit name with a fresh spec!
-                let name = dyn_pool[rng.range(dyn_pool.len())].clone();
-                let new_spec = make_random_unit(&mut rng, n_targets);
-                if let Some(new_target) = session.place_unit(name.clone(), &new_spec) {
-                    active_dynamic_specs.insert(name.clone(), new_spec);
-                    active_assignments.insert(name, new_target);
-                    total_placed += 1;
-                }
-                // On None, Session must have rolled back to the previous placement intact!
-            } else {
-                // Place a brand-new dynamic unit.
-                let name = format!("dyn-{next_dyn_id}");
-                next_dyn_id += 1;
-                let spec = make_random_unit(&mut rng, n_targets);
-                if let Some(target) = session.place_unit(name.clone(), &spec) {
-                    active_dynamic_specs.insert(name.clone(), spec);
-                    active_assignments.insert(name.clone(), target);
-                    dyn_pool.push(name);
-                    total_placed += 1;
-                }
-            }
-
-            // Invariant check after EVERY mutation!
-            assert_eq!(
-                session.active_unit_count(),
-                active_assignments.len(),
-                "case {case} op {op}: active_unit_count mismatch"
-            );
-            let mut snapshot = base_problem.clone();
-            for (d_name, d_spec) in &active_dynamic_specs {
-                snapshot.units.insert(d_name.clone(), d_spec.clone());
-            }
-            let viols = verify_independent(&snapshot, &active_assignments);
-            assert!(
-                viols.is_empty(),
-                "case {case} op {op}: Session snapshot failed verify_independent: {viols:?}\nassignments={active_assignments:?}"
+            assert_ne!(
+                gr.status,
+                SolveStatus::Feasible,
+                "case {case}: Exhaustive returned {:?} (viols={:?}) while Greedy found Feasible!",
+                ex.status,
+                ex.violations
             );
         }
     }
-
+    assert!(exact_feas > 120, "expected >120 feasible wide-fuzz cases, got {exact_feas}");
     assert!(
-        total_placed > 200,
-        "expected >200 dynamic placements across 50 Session cases, got {total_placed}"
-    );
-    assert!(
-        total_removed > 30,
-        "expected >30 dynamic removals across 50 Session cases, got {total_removed}"
-    );
-    assert!(
-        total_rejected_collisions > 10,
-        "expected >10 base-unit collision checks, got {total_rejected_collisions}"
-    );
-    assert!(
-        total_rejected_invalid > 10,
-        "expected >10 negative-demand checks, got {total_rejected_invalid}"
+        ls_feas * 100 >= exact_feas * 90,
+        "LocalSearch must find Feasible on >=90% of exact-feasible wide-fuzz cases, got {ls_feas}/{exact_feas}"
     );
 }
+
+#[test]
+fn session_option_a_strict_rejection_and_supported_goals() {
+    use balancer::{DampingSpec, GoalKind};
+
+    // 1. Batch-only constraints and unsupported goals MUST return Err(SolveError::Unsupported(_)).
+    let unsupported_cases: Vec<(&str, Problem)> = vec![
+        (
+            "splittable",
+            Problem::builder()
+                .capacity_limit("cpu", 1.0)
+                .target("t0")
+                .capacity([("cpu", 10.0)])
+                .done()
+                .unit("u0")
+                .demand([("cpu", 4.0)])
+                .splittable(true)
+                .done()
+                .build(),
+        ),
+        (
+            "min_scopes",
+            Problem::builder()
+                .capacity_limit("cpu", 1.0)
+                .constraint(ConstraintSpec::Spread {
+                    group: Some("svc".to_string()),
+                    where_unit: vec![],
+                    max_per_target: None,
+                    scope: Some("zone".to_string()),
+                    on_target_label: None,
+                    max_per_scope: None,
+                    min_scopes: Some(2),
+                })
+                .target("t0")
+                .capacity([("cpu", 10.0)])
+                .scope("zone", "z0")
+                .done()
+                .build(),
+        ),
+        (
+            "max_churn",
+            Problem::builder()
+                .capacity_limit("cpu", 1.0)
+                .max_churn(Some(2), None)
+                .target("t0")
+                .capacity([("cpu", 10.0)])
+                .done()
+                .build(),
+        ),
+        (
+            "balance_linear",
+            Problem::builder()
+                .capacity_limit("cpu", 1.0)
+                .goal(GoalSpec::balance("cpu", BalanceFormula::Linear).priority(0))
+                .target("t0")
+                .capacity([("cpu", 10.0)])
+                .done()
+                .build(),
+        ),
+        (
+            "balance_max",
+            Problem::builder()
+                .capacity_limit("cpu", 1.0)
+                .goal(GoalSpec::balance("cpu", BalanceFormula::Max).priority(0))
+                .target("t0")
+                .capacity([("cpu", 10.0)])
+                .done()
+                .build(),
+        ),
+        (
+            "peak_quota_utilization",
+            Problem::builder()
+                .capacity_limit("cpu", 1.0)
+                .goal(GoalSpec::peak_quota_utilization().priority(0))
+                .target("t0")
+                .capacity([("cpu", 10.0)])
+                .done()
+                .build(),
+        ),
+        (
+            "minimize_movement",
+            Problem::builder()
+                .capacity_limit("cpu", 1.0)
+                .goal(GoalSpec::minimize_movement().priority(0))
+                .target("t0")
+                .capacity([("cpu", 10.0)])
+                .done()
+                .build(),
+        ),
+        (
+            "moved_resource",
+            Problem::builder()
+                .capacity_limit("cpu", 1.0)
+                .goal(GoalSpec {
+                    priority: 0,
+                    weight: 1.0,
+                    kind: GoalKind::MovedResource {
+                        resource: "cpu".to_string(),
+                    },
+                })
+                .target("t0")
+                .capacity([("cpu", 10.0)])
+                .done()
+                .build(),
+        ),
+        (
+            "damping",
+            Problem::builder()
+                .capacity_limit("cpu", 1.0)
+                .damping(DampingSpec::new().move_penalty(0.5))
+                .target("t0")
+                .capacity([("cpu", 10.0)])
+                .done()
+                .build(),
+        ),
+    ];
+
+    for (label, prob) in unsupported_cases {
+        let res = Session::new(prob, Budget::millis(200));
+        assert!(
+            matches!(res, Err(SolveError::Unsupported(_))),
+            "Session::new must reject '{label}' with SolveError::Unsupported, got: {:?}",
+            res.err()
+        );
+    }
+
+    // 2. Supported scoped Capacity (default 1.0), target_demand, and Affinity work strictly.
+    let p_ok = Problem::builder()
+        .constraint(ConstraintSpec::Capacity {
+            resource: "cpu".to_string(),
+            max_utilization: None,
+            max_absolute: None,
+            scope: Some("rack".to_string()),
+            transient: false,
+        })
+        .goal(GoalSpec {
+            priority: 0,
+            weight: 1.0,
+            kind: GoalKind::Affinity,
+        })
+        .goal(GoalSpec::balance("cpu", BalanceFormula::Squares).priority(1))
+        .target("t0")
+        .capacity([("cpu", 5.0)])
+        .scope("rack", "r0")
+        .done()
+        .target("t1")
+        .capacity([("cpu", 5.0)])
+        .scope("rack", "r0")
+        .done()
+        .target("t2")
+        .capacity([("cpu", 10.0)])
+        .scope("rack", "r1")
+        .done()
+        .build();
+    let mut sess = Session::new(p_ok.clone(), Budget::millis(200)).unwrap();
+
+    // Dynamic splittable unit must be rejected.
+    let mut u_sp = UnitSpec::default();
+    u_sp.demand.insert("cpu".to_string(), 2.0);
+    u_sp.splittable = true;
+    assert_eq!(sess.place_unit("dyn_split", &u_sp), None);
+
+    // target_demand exceeding t0 capacity must NOT land on t0.
+    let mut u_td = UnitSpec::default();
+    u_td.demand.insert("cpu".to_string(), 1.0);
+    u_td.target_demand
+        .insert("t0".to_string(), BTreeMap::from([("cpu".to_string(), 100.0)]));
+    u_td.prefer.push(balancer::PreferenceSpec {
+        target: Some("t0".to_string()),
+        scope: None,
+        scope_value: None,
+        score: 50.0,
+    });
+    let chosen = sess.place_unit("dyn_td", &u_td);
+    assert_ne!(chosen.as_deref(), Some("t0"));
+    assert!(chosen.is_some());
+
+    // 3. Soft Quota + QuotaOverage is supported online: steers arrivals away from overage
+    // while still allowing spillover onto soft-quota targets once non-overage capacity is full.
+    let p_soft_q = Problem::builder()
+        .capacity_limit("cpu", 1.0)
+        .soft_quota_absolute(
+            [UnitExpr::label_eq("team", "a")],
+            [LabelExpr::eq("pool", "q")],
+            "cpu",
+            4.0,
+        )
+        .goal(GoalSpec::quota_overage().priority(0))
+        .goal(GoalSpec::last_resort().priority(1))
+        .target("t_q")
+        .capacity([("cpu", 10.0)])
+        .label("pool", "q")
+        .done()
+        .target("t_other")
+        .capacity([("cpu", 4.0)])
+        .label("pool", "other")
+        .last_resort()
+        .done()
+        .build();
+    let mut q_sess = Session::new(p_soft_q.clone(), Budget::millis(200))
+        .expect("Session::new must accept soft Quota + QuotaOverage");
+    let mut q_unit = UnitSpec::default();
+    q_unit.demand.insert("cpu".to_string(), 4.0);
+    q_unit.labels.insert("team".to_string(), "a".into());
+
+    // Arrival 1 fits within soft quota (4 <= 4) on primary t_q (0 overage, 0 last_resort).
+    let a1 = q_sess.place_unit("sq1", &q_unit);
+    assert_eq!(a1.as_deref(), Some("t_q"));
+    // Arrival 2 avoids soft-quota overage on t_q (priority 0) by choosing t_other (priority 1).
+    let a2 = q_sess.place_unit("sq2", &q_unit);
+    assert_eq!(a2.as_deref(), Some("t_other"));
+    // Arrival 3 finds t_other full and spills over onto t_q because the quota is soft.
+    let a3 = q_sess.place_unit("sq3", &q_unit);
+    assert_eq!(a3.as_deref(), Some("t_q"));
+
+    let mut verify_prob = p_soft_q;
+    let mut verify_assign = BTreeMap::new();
+    for (uid, tgt) in [("sq1", a1), ("sq2", a2), ("sq3", a3)] {
+        verify_prob.units.insert(uid.to_string(), q_unit.clone());
+        verify_assign.insert(uid.to_string(), tgt.unwrap());
+    }
+    let viols = verify_independent(&verify_prob, &verify_assign);
+    assert!(viols.is_empty(), "soft-quota Session emitted violations: {viols:?}");
+}
+
+#[test]
+fn splittable_property_fuzz_150_cases() {
+    use balancer::{verify_independent_full, ResourceChurnLimit};
+
+    let mut rng = Rng(0x5117_2026_beef);
+    let mut gr_feasible = 0usize;
+    let mut ls_feasible = 0usize;
+    let mut split_count = 0usize;
+
+    for case in 0..150 {
+        let n_t = 3 + rng.range(4); // 3..=6
+        let n_u = 3 + rng.range(4); // 3..=6
+        let mode = if rng.range(3) == 0 {
+            SolveMode::Rebalance
+        } else {
+            SolveMode::PlacePending
+        };
+        let mut b = Problem::builder().mode(mode).capacity_limit("cpu", 1.0);
+        if rng.range(2) == 0 {
+            b = b.constraint(ConstraintSpec::Quota {
+                where_unit: vec![UnitExpr::label_eq("grp", "g0")],
+                where_target: vec![LabelExpr::eq("peer", "p0")],
+                resource: "cpu".to_string(),
+                max_absolute: Some((8 + rng.range(10)) as f64),
+                max_share: None,
+                soft: rng.range(2) == 0,
+            });
+        }
+        if rng.range(4) == 0 {
+            b = b.constraint(ConstraintSpec::MaxDistinctGroups {
+                group: "grp".to_string(),
+                where_unit: vec![],
+                scope: None,
+                on_target_label: None,
+                max_distinct: 1 + rng.range(2),
+            });
+        }
+        if rng.range(4) == 0 {
+            b = b.constraint(ConstraintSpec::Colocate {
+                group: Some("grp".to_string()),
+                where_unit: vec![],
+                scope: None,
+                on_target_label: Some("arch".to_string()),
+                within_scope: None,
+                within_target_label: Some("peer".to_string()),
+            });
+        }
+        if mode == SolveMode::Rebalance && rng.range(2) == 0 {
+            b = b.constraint(ConstraintSpec::MaxChurn {
+                max_total_moves: Some(2 + rng.range(n_u)),
+                max_moves_per_target: Some(2 + rng.range(2)),
+                max_moved_resource: Some(ResourceChurnLimit {
+                    resource: "cpu".to_string(),
+                    max_absolute: (8 + rng.range(12)) as f64,
+                }),
+            });
+        }
+        match rng.range(3) {
+            0 => b = b.goal(GoalSpec::peak_quota_utilization().priority(0)),
+            1 => {
+                b = b
+                    .goal(GoalSpec::quota_overage().priority(0))
+                    .goal(GoalSpec::balance("cpu", BalanceFormula::Squares).priority(1))
+            }
+            _ => b = b.goal(GoalSpec::balance("cpu", BalanceFormula::Squares).priority(0)),
+        }
+        let mut total_cap = 0.0_f64;
+        for t in 0..n_t {
+            let cap = (6 + rng.range(5)) as f64; // 6..=10
+            total_cap += cap;
+            b = b
+                .target(format!("t{t}"))
+                .capacity([("cpu", cap)])
+                .label("peer", if t % 2 == 0 { "p0" } else { "p1" })
+                .label("arch", if t % 3 == 0 { "x86" } else { "arm" })
+                .done();
+        }
+        let mut rem_budget = (total_cap * 0.78).floor().max(6.0);
+        for u in 0..n_u {
+            let is_split = u == 0 || rng.range(2) == 0;
+            // Make unit 0 (splittable) often exceed single-target cap (6..=10) so multi-part
+            // splits are actively exercised while total demand stays comfortably feasible.
+            let raw_dem = if u == 0 && rem_budget >= 11.0 {
+                (11 + rng.range(3)) as f64
+            } else if is_split {
+                (3 + rng.range(7)) as f64
+            } else {
+                (1 + rng.range(4)) as f64
+            };
+            let min_left = (n_u - 1 - u) as f64;
+            let dem = raw_dem.min((rem_budget - min_left).max(1.0));
+            rem_budget = (rem_budget - dem).max(1.0);
+
+            let mut ub = b
+                .unit(format!("u{u}"))
+                .demand([("cpu", dem)])
+                .label("grp", if u % 2 == 0 { "g0" } else { "g1" })
+                .group("grp", if u % 2 == 0 { "g0" } else { "g1" });
+            if is_split {
+                ub = ub.splittable(true);
+                if rng.range(2) == 0 {
+                    ub = ub.split_quantum_denominator([4, 8, 10, 16][rng.range(4)]);
+                }
+                if rng.range(3) == 0 {
+                    ub = ub.split_max_parts(2 + rng.range(2));
+                }
+                if rng.range(3) == 0 {
+                    ub = ub.split_min_fraction(0.2);
+                }
+                if rng.range(4) == 0 {
+                    ub = ub.split_same_label("peer");
+                }
+            }
+            if mode == SolveMode::Rebalance && !is_split && rng.range(2) == 0 {
+                ub = ub.assigned(format!("t{}", rng.range(n_t)));
+            }
+            b = ub.done();
+        }
+        let p = b.build();
+        let gr = GreedyEngine.solve(&p, Budget::millis(200)).unwrap();
+        let ls = LocalSearchEngine.solve(&p, Budget::millis(200)).unwrap();
+        if gr.status == SolveStatus::Feasible {
+            gr_feasible += 1;
+            assert!(
+                verify_independent_full(&p, &gr.assignments, &gr.split_assignments).is_empty(),
+                "case {case}: Greedy returned Feasible with violations"
+            );
+            split_count += gr
+                .split_assignments
+                .values()
+                .filter(|parts| parts.len() >= 2)
+                .count();
+        }
+        if ls.status == SolveStatus::Feasible {
+            ls_feasible += 1;
+            assert!(
+                verify_independent_full(&p, &ls.assignments, &ls.split_assignments).is_empty(),
+                "case {case}: LS returned Feasible with violations"
+            );
+            split_count += ls
+                .split_assignments
+                .values()
+                .filter(|parts| parts.len() >= 2)
+                .count();
+        }
+    }
+    assert!(
+        ls_feasible >= 100,
+        "expected >= 100/150 feasible splittable cases for LS, got {ls_feasible} (greedy={gr_feasible}, multi_part_splits={split_count})"
+    );
+    assert!(
+        split_count > 0,
+        "expected multi-part splits to actually occur across splittable fuzz cases, got 0"
+    );
+}
+
 

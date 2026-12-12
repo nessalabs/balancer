@@ -1,35 +1,32 @@
 use balancer_cvrp::{solve_cvrp, solve_vrptw, CvrpInstance, HgsConfig, VrptwConfig, VrptwInstance};
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::time::Duration;
 
-fn run_vrptw_cli(args: &[String], seed_flag: Option<u64>) {
+fn run_vrptw_cli(args: &[String]) -> ExitCode {
+    if args.is_empty() {
+        eprintln!(
+            "Usage: balancer-cvrp --vrptw <file-or-dir> [timeout_ms=2000] [limit=10] [threads=1] [sol_out]"
+        );
+        return ExitCode::FAILURE;
+    }
     let path = PathBuf::from(&args[0]);
     let timeout_ms: u64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(2000);
     let limit: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(10);
     let threads: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1);
-    let (sol_out, pos_seed) = match (args.get(4), args.get(5)) {
-        (Some(a4), Some(a5)) => (
-            if a4 == "-" { None } else { Some(PathBuf::from(a4)) },
-            a5.parse::<u64>().ok(),
-        ),
-        (Some(a4), None) => {
-            if let Ok(s) = a4.parse::<u64>() {
-                (None, Some(s))
-            } else if a4 == "-" {
-                (None, None)
-            } else {
-                (Some(PathBuf::from(a4)), None)
-            }
-        }
-        _ => (None, None),
-    };
-    let seed: u64 = seed_flag.or(pos_seed).unwrap_or(1);
+    let sol_out: Option<PathBuf> = args.get(4).map(PathBuf::from);
 
     let mut files: Vec<PathBuf> = if path.is_file() {
         vec![path]
     } else {
-        let mut v: Vec<PathBuf> = std::fs::read_dir(&path)
-            .expect("read dir")
+        let dir = match std::fs::read_dir(&path) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("failed to read {}: {e}", path.display());
+                return ExitCode::FAILURE;
+            }
+        };
+        let mut v: Vec<PathBuf> = dir
             .filter_map(|e| e.ok().map(|x| x.path()))
             .filter(|p| {
                 p.extension().and_then(|s| s.to_str()) == Some("txt")
@@ -48,25 +45,26 @@ fn run_vrptw_cli(args: &[String], seed_flag: Option<u64>) {
         "Instance", "Cust", "Rts", "Cost", "Iters", "Time", "Status"
     );
     let mut valid = 0usize;
+    let mut failed = false;
     let total = files.len();
     for f in files.drain(..) {
         let inst = match VrptwInstance::from_ortec_file(&f, 25) {
             Ok(i) => i,
             Err(e) => {
                 eprintln!("parse error on {}: {e}", f.display());
+                failed = true;
                 continue;
             }
         };
         let cfg = VrptwConfig {
             time_limit: Duration::from_millis(timeout_ms),
-            seed,
+            seed: 1,
             threads,
             ..VrptwConfig::default()
         };
         let sol = solve_vrptw(&inst, &cfg);
         match inst.verify_routes(&sol.routes) {
-            Ok(vc) => {
-                assert_eq!(vc, sol.cost, "VRPTW cost mismatch on {}", inst.name);
+            Ok(vc) if vc == sol.cost => {
                 valid += 1;
                 if let Some(ref out_p) = sol_out {
                     let mut buf = String::new();
@@ -91,7 +89,25 @@ fn run_vrptw_cli(args: &[String], seed_flag: Option<u64>) {
                     "VALID"
                 );
             }
+            Ok(vc) => {
+                failed = true;
+                println!(
+                    "{:<42} {:>4} {:>4} {:>10} {:>6} {:>6.0}ms {:>7}",
+                    inst.name,
+                    inst.num_customers(),
+                    sol.routes.len(),
+                    sol.cost,
+                    sol.iterations,
+                    sol.elapsed_ms,
+                    "INVALID"
+                );
+                eprintln!(
+                    "  VRPTW cost mismatch on {}: solver={} vs verifier={}",
+                    inst.name, sol.cost, vc
+                );
+            }
             Err(e) => {
+                failed = true;
                 println!(
                     "{:<42} {:>4} {:>4} {:>10} {:>6} {:>6.0}ms {:>7}",
                     inst.name,
@@ -107,62 +123,39 @@ fn run_vrptw_cli(args: &[String], seed_flag: Option<u64>) {
         }
     }
     println!("\nSUMMARY: {valid}/{total} VALID");
+    if failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
-fn main() {
-    let raw_args: Vec<String> = std::env::args().collect();
-    let mut args: Vec<String> = Vec::with_capacity(raw_args.len());
-    let mut seed_flag: Option<u64> = None;
-    let mut i = 0usize;
-    while i < raw_args.len() {
-        if raw_args[i] == "--seed"
-            && let Some(val) = raw_args.get(i + 1)
-            && let Ok(parsed) = val.parse::<u64>()
-        {
-            seed_flag = Some(parsed);
-            i += 2;
-            continue;
-        }
-        args.push(raw_args[i].clone());
-        i += 1;
-    }
-
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
-        eprintln!(
-            "Usage: balancer-cvrp [--vrptw] <file-or-dir> [timeout_ms=1000] [limit=25] [prefix=X-] [threads=1] [seed=1] [--seed <N>]"
-        );
-        std::process::exit(1);
+        eprintln!("Usage: balancer-cvrp [--vrptw] <file-or-dir> [timeout_ms=1000] [limit=25] [prefix=X-] [threads=1]");
+        return ExitCode::FAILURE;
     }
     if args[1] == "--vrptw" {
-        if args.len() < 3 {
-            eprintln!(
-                "Usage: balancer-cvrp --vrptw <file-or-dir> [timeout_ms=2000] [limit=10] [threads=1] [sol_out] [seed=1] [--seed <N>]"
-            );
-            std::process::exit(1);
-        }
-        run_vrptw_cli(&args[2..], seed_flag);
-        return;
+        return run_vrptw_cli(&args[2..]);
     }
     let path = PathBuf::from(&args[1]);
     let timeout_ms: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(1000);
     let limit: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(25);
-    let single_file_seed = if path.is_file() && args.len() == 5 {
-        args.get(4).and_then(|s| s.parse::<u64>().ok())
-    } else {
-        None
-    };
     let prefix = args.get(4).map(String::as_str).unwrap_or("X-");
     let threads: usize = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(1);
-    let seed: u64 = seed_flag
-        .or_else(|| args.get(6).and_then(|s| s.parse().ok()))
-        .or(single_file_seed)
-        .unwrap_or(1);
 
     let mut files: Vec<PathBuf> = if path.is_file() {
         vec![path]
     } else {
-        let mut v: Vec<PathBuf> = std::fs::read_dir(&path)
-            .expect("read dir")
+        let dir = match std::fs::read_dir(&path) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("failed to read {}: {e}", path.display());
+                return ExitCode::FAILURE;
+            }
+        };
+        let mut v: Vec<PathBuf> = dir
             .filter_map(|e| e.ok().map(|x| x.path()))
             .filter(|p| {
                 p.extension().and_then(|s| s.to_str()) == Some("vrp")
@@ -191,29 +184,26 @@ fn main() {
     );
 
     let mut valid = 0usize;
+    let mut failed = false;
     let total = files.len();
     for f in files.drain(..) {
         let inst = match CvrpInstance::from_vrp_file(&f, 40) {
             Ok(i) => i,
             Err(e) => {
                 eprintln!("parse error on {}: {e}", f.display());
+                failed = true;
                 continue;
             }
         };
         let cfg = HgsConfig {
             time_limit: Duration::from_millis(timeout_ms),
-            seed,
+            seed: 1,
             threads,
             ..HgsConfig::default()
         };
         let sol = solve_cvrp(&inst, &cfg);
         match inst.verify_routes(&sol.routes) {
-            Ok(verified_cost) => {
-                assert_eq!(
-                    verified_cost, sol.cost,
-                    "cost mismatch on {}: solver={} vs verifier={}",
-                    inst.name, sol.cost, verified_cost
-                );
+            Ok(verified_cost) if verified_cost == sol.cost => {
                 valid += 1;
                 println!(
                     "{:<16} {:>5} {:>6} {:>10} {:>6} {:>6.0}ms {:>8} {:>7}",
@@ -227,7 +217,26 @@ fn main() {
                     cfg.seed
                 );
             }
+            Ok(verified_cost) => {
+                failed = true;
+                println!(
+                    "{:<16} {:>5} {:>6} {:>10} {:>6} {:>6.0}ms {:>8} {:>7}",
+                    inst.name,
+                    inst.num_customers(),
+                    sol.routes.len(),
+                    sol.cost,
+                    sol.iterations,
+                    sol.elapsed_ms,
+                    "INVALID",
+                    cfg.seed
+                );
+                eprintln!(
+                    "  cost mismatch on {}: solver={} vs verifier={}",
+                    inst.name, sol.cost, verified_cost
+                );
+            }
             Err(e) => {
+                failed = true;
                 println!(
                     "{:<16} {:>5} {:>6} {:>10} {:>6} {:>6.0}ms {:>8} {:>7}",
                     inst.name,
@@ -244,4 +253,9 @@ fn main() {
         }
     }
     println!("\nSUMMARY: {valid}/{total} VALID");
+    if failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
 }

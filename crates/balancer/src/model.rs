@@ -756,8 +756,8 @@ pub enum GoalKind {
     /// positive limits (`max_{q: 0 < limit < inf} quota_usage[q] / q.limit`).
     ///
     /// Unlike `BalanceFormula::Max` (which has a flat gradient), `LocalSearchEngine` optimizes
-    /// `PeakQuotaUtilization` via a scale-invariant Shifted Log-Sum-Exp (Entropic Potential)
-    /// homotopy with exact `O(|Q(u, t)|)` incremental deltas and pairwise split-fraction transfers.
+    /// `PeakQuotaUtilization` via a shifted log-sum-exp smoothing schedule with `O(|Q(u, t)|)`
+    /// incremental deltas and pairwise split-fraction transfers.
     PeakQuotaUtilization,
     /// Penalizes stranded residual resource imbalance across targets:
     /// `sum_t max(0, target_ratio * avail(t, resource_a) - avail(t, resource_b))`

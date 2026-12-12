@@ -1,24 +1,22 @@
-# How `balancer` Solves Placement Problems So Fast
+# How `balancer` Works Under the Hood
 
-A high-level guide for CS majors and engineers on how `balancer` places 500,000 units across 5,000 targets in ~2.56 s of solver time (~5.05 s wall including independent verification, plus ~1.98 s compilation on a 2-core VM) — and places live streaming arrivals in ~8 µs median latency.
+A practical guide to how `balancer` represents placement problems, scores moves incrementally, scales across large fleets, and enforces hard constraints independently.
 
 ---
 
 ## The Short Answer
 
-Yes — **problem representation is the single biggest reason**, followed by **$O(1)$ incremental scoring** and **divide-and-conquer sharding**. Rust helps (no garbage collector, tight memory layout, zero-cost abstractions), but the real 100×–10,000× speedups come from data structures and algorithms, not just the language.
+Most of `balancer`'s speed comes from **problem representation**, **$O(R)$ incremental delta scoring**, **bounded candidate sampling on huge fleets**, and **parallel sharding (`PopEngine`)** — plus zero-GC flat memory layout in Rust.
 
 ---
 
 ## 1. Compile Once, Solve on Flat Arrays (Representation)
 
-When a user writes a placement problem in JSON/YAML ([`model.rs`](../crates/balancer/src/model.rs)), it is full of human-friendly structures: strings (`"us-east-1"`), `HashMap`s of resource demands, and label rules (`os == macos`).
+When a user writes a placement problem in JSON/YAML ([`model.rs`](../crates/balancer/src/model.rs)), it uses human-friendly maps and strings (`"us-east-1"`, `BTreeMap` demands, label predicates like `os == macos`).
 
-Running a search loop directly on strings and hash maps would be brutally slow: every candidate move would do hash lookups, string comparisons, and pointer chasing across the heap.
+Running search directly on strings and maps would spend most of its time on hash lookups and pointer chasing. Instead, [`CompiledModel`](../crates/balancer/src/compiled.rs) compiles the problem **once** upfront into a **Structure of Arrays (SoA)** layout indexed by dense integers (`0..N` units, `0..M` targets, `0..R` resources):
 
-Instead, [`CompiledModel`](../crates/balancer/src/compiled.rs) compiles the problem **once** upfront into a **Structure of Arrays (SoA)** layout indexed by plain integers (`0..N` units, `0..M` targets, `0..R` resources):
-
-```
+```text
 Human spec (JSON/YAML)              CompiledModel (flat contiguous Vecs)
 ──────────────────────              ────────────────────────────────────
 "unit-42": { cpu: 4, ram: 8 }   ──► unit_demands[42 * R + 0] = 4.0
@@ -26,96 +24,66 @@ Human spec (JSON/YAML)              CompiledModel (flat contiguous Vecs)
 require: os == "linux"              eligible_targets[42] = [0, 3, 7, 12]
 ```
 
-This buys three huge wins immediately:
+This buys three concrete wins:
 
-1. **Cache locality:** Target capacities and loads sit side-by-side in contiguous `Vec<f64>` arrays (`target * R + r`), so checking a target reads a single CPU cache line instead of chasing pointers.
-2. **Pre-filtered eligibility:** Static constraints (label predicates, drained targets, target tiers) are evaluated *once* at compile time. During search, unit `u` only loops over `eligible_targets[u]` — impossible targets are never even touched.
-3. **Zero heap allocations in the inner loop:** Scratch score buffers are allocated once before the loop and reused millions of times.
-
----
-
-## 2. $O(1)$ Incremental Delta Evaluation (Not Full Re-Scoring)
-
-Suppose you have 100,000 units across 2,000 machines, and the solver wants to test moving **one** unit $u$ from machine $A$ to machine $B$.
-
-* **Naive approach:** Move $u$, then loop over all 2,000 machines and all constraints to recompute the total objective score. Cost per candidate move: **$O(N + M)$**.
-* **`balancer`'s approach:** Most real-world goals are **separable** — the total score is just a sum of per-target terms (e.g., load variance $\sum_t \text{util}(t)^2$, `soft_capacity` overage, `last_resort` load, affinity cost, `quota_overage`, churn).
-
-Moving unit $u$ from $A$ to $B$ **only changes machine $A$ and machine $B$**. Every other machine's contribution to the sum is unchanged.
-
-[`AssignmentState`](../crates/balancer/src/compiled.rs) keeps running totals (`separable_scores`, per-target loads, group counts, quota usage) so `delta_place_separable` and `delta_move_separable` compute the exact change in score in **$O(R)$ time** (where $R$ is the number of resources, typically 1–4):
-
-$$\Delta \text{score} = \big(f(A - u) - f(A)\big) + \big(f(B + u) - f(B)\big)$$
-
-* **No mutation needed to test a move:** We read the delta without modifying state, and only commit the winning move.
-* **Cost drops from ~100,000 ops to ~10 floating-point ops per candidate.**
+1. **Cache locality:** Target capacities and loads sit contiguously (`target * R + r`), so checking a target touches adjacent floats rather than heap-allocated maps.
+2. **Pre-filtered eligibility & sparse indices:** Static label predicates and drained targets are resolved once at compile time (`eligible_targets` deduplicated by structured predicate key). Hard/soft quotas use an adaptive $O(\min(|Q_u|, |Q_t|))$ inverted index, scoped capacities use dense per-scope arrays, and colocation uses a zero-allocation `ColocateSlot` tracker in feasible states.
+3. **Reusable scratch buffers:** Per-move score deltas are evaluated into preallocated scratch buffers without allocating in the hot loop.
 
 ---
 
-## 3. Smarter Ordering & Staged Search (Not Brute Force)
+## 2. $O(R)$ Incremental Delta Evaluation (Not Full Re-Scoring)
 
-Even with $O(1)$ move evaluation, searching blindly wastes time. Each engine is designed for a different point on the speed-vs-quality curve:
+Suppose you have 100,000 units across 2,000 machines and want to evaluate moving **one** unit $u$ from machine $A$ to machine $B$.
+
+* **Naive approach:** Move $u$, then loop over all 2,000 machines to recompute the total objective: **$O(N + M)$** per candidate move.
+* **`balancer`'s approach:** Most practical goals are **separable** — the total score is a sum of per-target or per-unit terms (`Balance::Squares`, `Balance::Concentrate`, `SoftCapacity`, `LastResort`, `ReserveSpecialized`, `Affinity`, `ConsistentHash`, `ResourceRatio`, `Pack`, `FixedCost`, `MinimizeMovement`, `MovedResource`, `QuotaOverage`).
+
+Moving unit $u$ from $A$ to $B$ only changes terms involving $A$ and $B$ (and any quotas matched by $u$). [`AssignmentState`](../crates/balancer/src/compiled.rs) keeps running totals so `delta_place_separable` and `delta_place_part_separable` evaluate the exact score change without mutating state, in **$O(R + |Q(u, t)|)$** time.
+
+---
+
+## 3. Pluggable Solver Engines
+
+Every engine implements `balancer::Solver` and passes its output through [`verify_independent_full`](../crates/balancer/src/verifier.rs) against the raw `Problem`:
 
 ### `GreedyEngine` ([`greedy.rs`](../crates/balancer/src/solver/greedy.rs))
-Places each unit once, but **order matters**. Units are sorted by:
+Places units in a single constructive pass ordered by:
 1. **Priority (descending)** — high-priority workloads claim scarce capacity first.
-2. **Minimum Remaining Values (MRV, ascending)** — units with the fewest eligible targets go first, before flexible units fragment the cluster.
-3. **Demand (descending)** — big items ("rocks") go in before small items ("pebbles"), classic First-Fit Decreasing intuition.
+2. **Minimum Remaining Values (MRV, ascending)** — constrained units go first before flexible units fragment capacity.
+3. **Demand (descending)** — larger demands first (First-Fit Decreasing intuition).
+
+Under `Rebalance` with `MaxChurn`, it switches to a 3-phase pipeline: anchor valid homes, repair drained/infeasible placements first, then execute voluntary moves ranked in a lazy max-heap so limited churn buys maximum objective improvement. On large fleets (`eligible_targets > 512`), it samples a bounded target window (with linear fallback scan so tight fleets do not drop units).
 
 ### `LocalSearchEngine` ([`local_search.rs`](../crates/balancer/src/solver/local_search.rs))
-Starts from a seed (either the current assignment in `Rebalance` mode or `GreedyEngine`) and runs staged passes:
-* **Phase A (Feasibility repair):** Only runs if the starting state violates hard constraints. Repairs violations first (including splitting `splittable` units when needed) before optimizing soft goals.
-* **Phase B (Local improvement):** Runs 1-unit moves and 2-unit swaps using incremental deltas.
-* **Escaping local optima:** Uses **Late Acceptance Hill Climbing (LAHC)** (comparing a candidate against the score from $L$ steps ago rather than strictly the current step) and **Adaptive Large Neighborhood Search (ALNS)** (temporarily removing a small cluster of units and re-packing them) to jump out of dead ends.
+Starts from `initial_assignment` (in full `Rebalance` mode when feasible or coupled via `MaxChurn`/movement/damping/transient capacity) or a `GreedyEngine` seed (including uncoupled infeasible `Rebalance` starts) and runs staged neighborhoods:
+* **Phase A / A1 (Feasibility & Ejection Repair):** Repairs overloaded/violating starts using incremental `delta_violation_place` across `Capacity`, `Quota`, `Drain`, `Spread`, `MaxChurn`, and `MaxDistinctGroups` (with budget-checked fallback that never overwrites state with a timed-out prefix), plus indexed 1-hop, 2-hop, 2-unit eviction, and `Depend` provider-pull chains for unplaced units.
+* **Phase B / C (Local Improvement):** Incremental 1-moves, 2-swaps, un-split/re-split optimization, and (when `PeakQuotaUtilization` is present) shifted log-sum-exp smoothing + conditional-expectation MGF rounding + bottleneck ejection chains.
+* **Phase D (Escaping Local Optima):** Late Acceptance Hill Climbing (LAHC), adaptive multi-operator LNS (roulette-wheel destroy weights updated by improvement), 3-way/2-for-1 swaps (`TightPack`), and smoothed facility-simplex dual warm-starting ([`dual_field.rs`](../crates/balancer/src/solver/dual_field.rs)) for `FixedCost` / capacity-constrained `Affinity` problems.
+
+### `PopEngine` ([`pop.rs`](../crates/balancer/src/solver/pop.rs))
+Implements capability-stratified **POP (Partitioned Optimization Problems)**:
+1. Partitions targets in snake-order by capacity within each `(drained, tier, labels)` stratum across $K$ shards, and routes units only to shards that contain eligible targets.
+2. Allocates remaining global hard-quota headroom (`shard_pre_used + (limit - global_pre_used) / K`) so merging shards respects global quota bounds.
+3. Solves shards in parallel with `rayon` and merges results.
+
+When constraints or goals cannot be safely decomposed across shards (`Spread`, `Colocate`, `Depend`, scoped `Capacity`, scoped `MaxDistinctGroups`, `ConsistentHash`, `PeakQuotaUtilization`, or tight global churn limits), `PopEngine` automatically delegates to `LocalSearchEngine`.
 
 ### `ExhaustiveEngine` ([`exhaustive.rs`](../crates/balancer/src/solver/exhaustive.rs))
-A branch-and-bound exact solver for tiny problems ($\le 12$ units). Not used in production — it exists as a **mathematical oracle** in tests to verify how close `Greedy` and `LocalSearch` get to the true global optimum.
+A depth-first exact enumeration solver for small atomic problems (rejects splittable units with `SolveError::Unsupported`). Not meant for production fleets — it acts as an exact oracle in tests and differential fuzzing.
 
 ---
 
-## 4. Divide-and-Conquer Sharding at Scale (`POP` — [`pop.rs`](../crates/balancer/src/solver/pop.rs))
+## 4. Persistent Hot State for Live Traffic (`Session` — [`session.rs`](../crates/balancer/src/session.rs))
 
-At 500,000 units $\times$ 5,000 targets, even a single-threaded sampled greedy pass exceeds a 5-second budget before placing all units.
+For live arrival streams where tasks arrive one at a time, recompiling the cluster on every request costs milliseconds.
 
-`PopEngine` implements **POP (Partitioned Optimization Problems)**:
-1. Capability-stratify and partition the $N$ units and $M$ targets into $K$ shards (e.g., $K = 4$ or $8$), routing units only to shards that contain eligible targets (and falling back to `LocalSearchEngine` when cross-shard constraints such as `Spread`, `Colocate`, `Depend`, scoped `Capacity`, or pre-placed hard `Quota` are active).
-2. Each shard now has roughly $N/K$ units and $M/K$ targets.
-3. Solve each shard in parallel (`rayon`), merge the assignments, and run `verify_independent_full` on the global solution.
-
-Why this works so well:
-* **Smaller per-shard working sets & parallelism:** Target load arrays fit cleanly in L1/L2 cache per shard, and shards execute concurrently across cores.
-* **Statistical balance:** Because targets and units are stratified across shards, each shard resembles a miniature version of the full fleet, so solution quality stays close to single-pass greedy on unconstrained fleets.
-
-In our `--release` benchmark on `500,000 × 5,000` (2-core VM, 5 s budget), single-threaded `Greedy` hits the 5 s cap at ~302k/500k placed, while 4-shard `POP` places all 500,000 units in **~2.56 s** solver time (**~5.05 s** wall including independent verification, plus ~1.98 s upfront compilation).
+[`Session`](../crates/balancer/src/session.rs) keeps the compiled `AssignmentState` resident in memory and places/removes individual dynamic units incrementally in **microseconds** (with a bounded-window scan and full-scan fallback on `M > 256` targets). It supports hard & soft `Quota` (`QuotaOverage`), `Affinity`, `ConsistentHash`, unscoped & scoped `Capacity` (including `transient`), `Drain`, `Require`, `Spread.max_per_scope`, `MaxDistinctGroups`, `Colocate`, and `Depend`. To keep this contract honest, `Session::new` explicitly returns `Err(SolveError::Unsupported)` if given batch-only rules (`Splittable`, `Spread.min_scopes`, `MaxChurn`, `Damping`, or batch goals `Balance::{Linear, Max}`, `PeakQuotaUtilization`, `MinimizeMovement`, `MovedResource`) rather than silently ignoring them.
 
 ---
 
-## 5. Persistent Hot State for Live Traffic ([`session.rs`](../crates/balancer/src/session.rs))
+## Honest Trade-Offs
 
-In real systems (scheduling jobs, routing connections), requests arrive one by one. Re-compiling the entire fleet state on every arrival would cost milliseconds.
-
-`Session` keeps the compiled `AssignmentState` **resident in memory**. When a new unit arrives or leaves:
-* It runs a single incremental placement or removal against the live arrays — no re-compilation, no full re-solve.
-* Result: **~8.2 µs median latency** (~104,000 placements/sec across 500 targets on an unconstrained ~50% utilized fleet).
-
----
-
-## Summary: Where the Speed Comes From
-
-| Bottleneck in a Naive Solver | How `balancer` Eliminates It | Typical Impact |
-| :--- | :--- | :--- |
-| String keys & `HashMap` lookups | Flat integer-indexed SoA arrays (`CompiledModel`) | ~10×–50× |
-| Full re-scoring on every move | $O(R)$ incremental deltas on separable goals | ~100×–10,000× |
-| Scanning invalid targets | Compile-time `eligible_targets[u]` pre-filtering | ~2×–20× |
-| $O(N \times M)$ blowup at huge scale | `POP` random sharding into $K$ subproblems | ~$K\times$–$K^2\times$ |
-| Re-compiling per live event | Persistent `BalancingSession` in-memory state | ~1,000× |
-
----
-
-## Honest Trade-Offs (What It Does *Not* Do)
-
-Understanding why something is fast also means knowing its limits:
-
-1. **No optimality proof:** Unlike an exact MIP/LP solver (e.g., Gurobi, HiGHS), `Greedy`, `LocalSearch`, and `POP` are heuristic/metaheuristic engines. They trade mathematical optimality certificates for millisecond speed.
-2. **Non-separable goals are slower:** Goals that depend on a global aggregate across all targets (such as `min_max` peak utilization or global Gini balance) cannot be updated in $O(1)$ from just two targets and fall back to full evaluation (`evaluate_dense`).
-3. **Sharding can miss cross-shard global constraints:** `POP` excels when constraints are mostly per-target capacity, affinity, and load balance; tight global constraints across all units are better handled by `LocalSearch` or `Greedy` directly.
+1. **No optimality proof on heuristics:** `Greedy`, `LocalSearch`, and `POP` are heuristic/metaheuristic engines — only `ExhaustiveEngine` (and exact 1-unit exhaustive scans) prove optimality.
+2. **Non-separable goals are slower:** Goals depending on a global aggregate (`Balance::Max`, `Balance::Linear`, `PeakQuotaUtilization`) require full evaluation (`evaluate_dense`) rather than $O(R)$ two-target deltas.
+3. **Sharding trades global optimality for throughput:** `PopEngine` gives near-linear parallel speedup on large separable fleets (see verified timings in [`README.md`](../README.md)), while automatically delegating cross-shard topology constraints to `LocalSearchEngine`.

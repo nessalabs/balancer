@@ -1,14 +1,5 @@
 use std::path::Path;
 
-/// Single Euclidean EUC_2D rounding formula shared by `CvrpInstance::d()`,
-/// dense matrix construction, and `CvrpInstance::verify_routes()` to guarantee zero 1-ULP drift.
-#[inline]
-fn euc_2d(a: (f64, f64), b: (f64, f64)) -> i32 {
-    let dx = a.0 - b.0;
-    let dy = a.1 - b.1;
-    (dx * dx + dy * dy).sqrt().round() as i32
-}
-
 /// A Capacitated Vehicle Routing Problem (CVRP) instance in CVRPLIB / TSPLIB format.
 /// Node `0` is the depot; nodes `1..num_nodes` are customers.
 #[derive(Clone, Debug)]
@@ -18,10 +9,10 @@ pub struct CvrpInstance {
     pub capacity: i32,
     pub coords: Vec<(f64, f64)>,
     pub demands: Vec<i32>,
-    /// Flat `num_nodes * num_nodes` integer Euclidean distance matrix (`round(sqrt(dx^2 + dy^2))`).
+    /// Flat `num_nodes * num_nodes` integer Euclidean distance matrix (`round(hypot(dx, dy))`).
     pub dist: Vec<i32>,
     /// Granular neighbor lists: for each customer `u in 1..num_nodes`, up to `granularity`
-    /// nearest customers blending top Euclidean neighbors with Held-Karp 1-tree alpha-nearness.
+    /// nearest customers sorted by increasing distance.
     pub correlated: Vec<Vec<usize>>,
     /// Polar angle of each customer around the depot (for sector-overlap pruning in SWAP*).
     pub polar_angle: Vec<f64>,
@@ -31,19 +22,69 @@ pub struct CvrpInstance {
 impl CvrpInstance {
     #[inline]
     pub fn num_customers(&self) -> usize {
-        self.num_nodes - 1
+        self.num_nodes.saturating_sub(1)
     }
 
+    /// Exact rounded EUC_2D distance in `i64` using `hypot` (overflow-safe and consistent across
+    /// solver and verifier).
+    #[inline]
+    pub fn euc_dist_i64(a: (f64, f64), b: (f64, f64)) -> i64 {
+        (a.0 - b.0).hypot(a.1 - b.1).round() as i64
+    }
+
+    /// Distance between nodes `u` and `v` as `i64`.
+    /// Uses the cached dense matrix when present and unsaturated; otherwise computes exact
+    /// `hypot`-based Euclidean distance directly from coordinates.
+    #[inline]
+    pub fn d_i64(&self, u: usize, v: usize) -> i64 {
+        if !self.dist.is_empty() {
+            let val = self.dist[u * self.num_nodes + v];
+            if val != i32::MAX {
+                return val as i64;
+            }
+        }
+        Self::euc_dist_i64(self.coords[u], self.coords[v])
+    }
+
+    /// Distance between nodes `u` and `v` as `i32` (saturates to `i32::MAX` only if coordinate
+    /// distance exceeds `i32::MAX`). Prefer [`Self::d_i64`] for overflow-safe accumulation.
     #[inline]
     pub fn d(&self, u: usize, v: usize) -> i32 {
         if !self.dist.is_empty() {
             self.dist[u * self.num_nodes + v]
         } else {
-            euc_2d(self.coords[u], self.coords[v])
+            Self::euc_dist_i64(self.coords[u], self.coords[v]).clamp(0, i32::MAX as i64) as i32
         }
     }
 
-    /// Parses a CVRPLIB `.vrp` file (`EUC_2D` with depot at node 1 -> index 0).
+    /// Returns `true` if pairwise coordinate distances can exceed `i32::MAX / 8`, in which case
+    /// `i32` move-delta sums in `local_search` could overflow and `i64`-safe ILS should be used.
+    pub fn has_large_distances(&self) -> bool {
+        if self.coords.len() < 2 {
+            return false;
+        }
+        let (mut min_x, mut max_x) = (self.coords[0].0, self.coords[0].0);
+        let (mut min_y, mut max_y) = (self.coords[0].1, self.coords[0].1);
+        for &(x, y) in &self.coords[1..] {
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+        }
+        let span = (max_x - min_x).hypot(max_y - min_y).round();
+        if !span.is_finite() || span > (i32::MAX / 8) as f64 {
+            return true;
+        }
+        if !self.dist.is_empty() {
+            let limit = i32::MAX / 8;
+            if self.dist.iter().any(|&v| v > limit) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Parses a CVRPLIB `.vrp` file (`EUC_2D` with single depot swapped into index `0`).
     /// Uses lossy UTF-8 decoding so legacy Latin-1 comment headers (e.g. `Sörensen`) parse cleanly.
     pub fn from_vrp_file(path: &Path, granularity: usize) -> Result<Self, String> {
         let bytes = std::fs::read(path)
@@ -56,7 +97,10 @@ impl CvrpInstance {
         Self::from_vrp_str(default_name, &raw, granularity)
     }
 
-    /// Parses a CVRPLIB `.vrp` string (`EUC_2D`).
+    /// Parses CVRPLIB `.vrp` text (`EUC_2D`, single depot, capacity-only CVRP).
+    /// Explicitly rejects unsupported constraints (`DISTANCE`, `SERVICE_TIME`, time-window
+    /// sections) and validates dimension, capacity, node IDs, depot ID, finite coordinates,
+    /// and non-negative demands.
     pub fn from_vrp_str(default_name: &str, raw: &str, granularity: usize) -> Result<Self, String> {
         let mut name = default_name.to_string();
         let mut dimension: usize = 0;
@@ -68,12 +112,13 @@ impl CvrpInstance {
             Coords,
             Demands,
             Depot,
-            None,
         }
         let mut sec = Section::Header;
         let mut coords: Vec<(f64, f64)> = Vec::new();
         let mut demands: Vec<i32> = Vec::new();
         let mut depot_id: usize = 1;
+        let mut depot_seen = false;
+        let mut depot_closed = false;
 
         for line in raw.lines() {
             let trimmed = line.trim();
@@ -84,41 +129,32 @@ impl CvrpInstance {
                 break;
             }
             if trimmed.starts_with("NODE_COORD_SECTION") {
-                if dimension < 2 {
+                if dimension == 0 {
                     return Err("DIMENSION missing before NODE_COORD_SECTION".to_string());
-                }
-                if coords.len() != dimension {
-                    coords = vec![(0.0, 0.0); dimension];
-                }
-                if demands.len() != dimension {
-                    demands = vec![0; dimension];
                 }
                 sec = Section::Coords;
                 continue;
             }
             if trimmed.starts_with("DEMAND_SECTION") {
-                if dimension < 2 {
+                if dimension == 0 {
                     return Err("DIMENSION missing before DEMAND_SECTION".to_string());
-                }
-                if coords.len() != dimension {
-                    coords = vec![(0.0, 0.0); dimension];
-                }
-                if demands.len() != dimension {
-                    demands = vec![0; dimension];
                 }
                 sec = Section::Demands;
                 continue;
             }
             if trimmed.starts_with("DEPOT_SECTION") {
-                if dimension < 2 {
+                if dimension == 0 {
                     return Err("DIMENSION missing before DEPOT_SECTION".to_string());
                 }
                 sec = Section::Depot;
+                depot_closed = false;
                 continue;
             }
-            if trimmed.ends_with("_SECTION") {
-                sec = Section::None;
-                continue;
+            if trimmed.starts_with("SERVICE_TIME_SECTION")
+                || trimmed.starts_with("TIME_WINDOW_SECTION")
+                || trimmed.starts_with("EDGE_WEIGHT_SECTION")
+            {
+                return Err(format!("unsupported CVRP section: {trimmed}"));
             }
 
             match sec {
@@ -132,8 +168,10 @@ impl CvrpInstance {
                                 dimension = val
                                     .parse()
                                     .map_err(|e| format!("bad DIMENSION '{val}': {e}"))?;
-                                if dimension < 2 {
-                                    return Err(format!("invalid DIMENSION: {dimension}"));
+                                if dimension < 1 {
+                                    return Err(format!(
+                                        "invalid DIMENSION {dimension}: must be >= 1"
+                                    ));
                                 }
                                 coords = vec![(0.0, 0.0); dimension];
                                 demands = vec![0; dimension];
@@ -143,18 +181,18 @@ impl CvrpInstance {
                                     .parse()
                                     .map_err(|e| format!("bad CAPACITY '{val}': {e}"))?;
                             }
-                            "EDGE_WEIGHT_TYPE" if val != "EUC_2D" => {
-                                return Err(format!("unsupported EDGE_WEIGHT_TYPE: {val}"));
-                            }
                             "DISTANCE" => {
                                 return Err(format!(
-                                    "unsupported route duration constraint header DISTANCE: {val}"
+                                    "unsupported CVRP constraint DISTANCE: {val}"
                                 ));
                             }
                             "SERVICE_TIME" => {
                                 return Err(format!(
-                                    "unsupported service time header SERVICE_TIME: {val}"
+                                    "unsupported CVRP constraint SERVICE_TIME: {val}"
                                 ));
+                            }
+                            "EDGE_WEIGHT_TYPE" if val != "EUC_2D" => {
+                                return Err(format!("unsupported EDGE_WEIGHT_TYPE: {val}"));
                             }
                             _ => {}
                         }
@@ -180,6 +218,9 @@ impl CvrpInstance {
                     if id == 0 || id > dimension {
                         return Err(format!("node id {id} out of 1..={dimension}"));
                     }
+                    if !x.is_finite() || !y.is_finite() {
+                        return Err(format!("non-finite coordinate for node {id}: ({x}, {y})"));
+                    }
                     coords[id - 1] = (x, y);
                 }
                 Section::Demands => {
@@ -197,35 +238,36 @@ impl CvrpInstance {
                     if id == 0 || id > dimension {
                         return Err(format!("demand node id {id} out of 1..={dimension}"));
                     }
+                    if dem < 0 {
+                        return Err(format!("negative demand {dem} for node {id}"));
+                    }
                     demands[id - 1] = dem;
                 }
                 Section::Depot => {
-                    for tok in trimmed.split_whitespace() {
-                        let id: i64 = tok
-                            .parse()
-                            .map_err(|e| format!("bad depot id '{tok}': {e}"))?;
-                        if id == -1 {
-                            sec = Section::None;
-                            break;
-                        }
-                        if id <= 0 || (id as usize) > dimension {
-                            return Err(format!("depot id {id} out of 1..={dimension}"));
-                        }
+                    if depot_closed {
+                        continue;
+                    }
+                    let tok = trimmed.split_whitespace().next().ok_or("missing depot id")?;
+                    let id: i64 = tok
+                        .parse()
+                        .map_err(|e| format!("bad depot id '{tok}': {e}"))?;
+                    if id == -1 {
+                        depot_closed = true;
+                    } else if id < 1 || (id as usize) > dimension {
+                        return Err(format!("depot id {id} out of 1..={dimension}"));
+                    } else if depot_seen {
+                        return Err("multiple depots in DEPOT_SECTION are not supported".to_string());
+                    } else {
                         depot_id = id as usize;
+                        depot_seen = true;
                     }
                 }
-                Section::None => {}
             }
         }
 
-        if dimension < 2 || capacity <= 0 {
+        if dimension < 1 || capacity <= 0 {
             return Err(format!(
                 "invalid instance header: dimension={dimension}, capacity={capacity}"
-            ));
-        }
-        if coords.len() != dimension || demands.len() != dimension {
-            return Err(format!(
-                "missing coordinate/demand sections for dimension={dimension}"
             ));
         }
         if depot_id == 0 || depot_id > dimension {
@@ -237,14 +279,29 @@ impl CvrpInstance {
         }
 
         let n = dimension;
-        // Keep flat O(N^2) distance table only for small/medium instances (<= 16 MB);
-        // larger instances use O(1) on-the-fly Euclidean sqrt to stay O(N) in memory.
+        let (mut min_x, mut max_x) = (coords[0].0, coords[0].0);
+        let (mut min_y, mut max_y) = (coords[0].1, coords[0].1);
+        for &(x, y) in &coords[1..] {
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+        }
+        let max_span = (max_x - min_x).hypot(max_y - min_y).round();
+        let max_allowed_span = ((i64::MAX / 64) as f64) / (n.max(1) as f64);
+        if !max_span.is_finite() || max_span > max_allowed_span {
+            return Err(format!("coordinate span exceeds supported range: {max_span}"));
+        }
+        let fits_i32 = max_span <= (i32::MAX / 8) as f64;
+
+        // Keep flat O(N^2) i32 distance table only for small/medium instances (<= 16 MB) whose
+        // distances fit comfortably in i32 without saturation or addition overflow.
         const DENSE_MATRIX_LIMIT: usize = 2048;
-        let dist = if n <= DENSE_MATRIX_LIMIT {
+        let dist = if n <= DENSE_MATRIX_LIMIT && fits_i32 {
             let mut m = vec![0i32; n * n];
             for i in 0..n {
                 for j in (i + 1)..n {
-                    let dij = euc_2d(coords[i], coords[j]);
+                    let dij = Self::euc_dist_i64(coords[i], coords[j]) as i32;
                     m[i * n + j] = dij;
                     m[j * n + i] = dij;
                 }
@@ -279,10 +336,20 @@ impl CvrpInstance {
     }
 
     /// Independent strict CVRP verifier: checks every customer `1..num_nodes` is visited
-    /// exactly once, every route's load is `<= capacity`, and recomputes exact integer
-    /// EUC_2D tour length directly from raw `(x, y)` coordinates using `euc_2d`.
+    /// exactly once, every route's `i64` load is `<= capacity`, and recomputes exact integer
+    /// EUC_2D tour length directly from raw `(x, y)` coordinates using `hypot`.
     pub fn verify_routes(&self, routes: &[Vec<usize>]) -> Result<i64, String> {
         let n = self.num_nodes;
+        if n <= 1 {
+            if routes.iter().any(|r| !r.is_empty()) {
+                return Err("non-empty route on instance with no customers".to_string());
+            }
+            return Ok(0);
+        }
+        if self.capacity <= 0 {
+            return Err(format!("invalid capacity: {}", self.capacity));
+        }
+        let cap = self.capacity as i64;
         let mut seen = vec![false; n];
         let mut total_cost: i64 = 0;
 
@@ -290,7 +357,7 @@ impl CvrpInstance {
             if route.is_empty() {
                 continue;
             }
-            let mut load: i32 = 0;
+            let mut load: i64 = 0;
             let mut prev = 0usize;
             for &u in route {
                 if u == 0 || u >= n {
@@ -299,18 +366,30 @@ impl CvrpInstance {
                 if seen[u] {
                     return Err(format!("customer {u} visited more than once"));
                 }
+                let dem = self.demands[u];
+                if dem < 0 {
+                    return Err(format!("customer {u} has negative demand {dem}"));
+                }
                 seen[u] = true;
-                load += self.demands[u];
-                total_cost += euc_2d(self.coords[prev], self.coords[u]) as i64;
+                load = load
+                    .checked_add(dem as i64)
+                    .ok_or_else(|| format!("route #{r_idx} load overflow"))?;
+                let leg = Self::euc_dist_i64(self.coords[prev], self.coords[u]);
+                total_cost = total_cost
+                    .checked_add(leg)
+                    .ok_or_else(|| format!("route #{r_idx} cost overflow"))?;
                 prev = u;
             }
-            if load > self.capacity {
+            if load > cap {
                 return Err(format!(
                     "route #{r_idx} exceeds capacity: load {load} > {}",
                     self.capacity
                 ));
             }
-            total_cost += euc_2d(self.coords[prev], self.coords[0]) as i64;
+            let back = Self::euc_dist_i64(self.coords[prev], self.coords[0]);
+            total_cost = total_cost
+                .checked_add(back)
+                .ok_or_else(|| format!("route #{r_idx} return cost overflow"))?;
         }
 
         for (u, &was_seen) in seen.iter().enumerate().skip(1) {
@@ -444,12 +523,14 @@ fn build_knn_kdtree(coords: &[(f64, f64)], k: usize) -> Vec<Vec<usize>> {
 }
 
 #[inline]
-fn euc_dist(coords: &[(f64, f64)], dist: &[i32], n: usize, u: usize, v: usize) -> i32 {
+fn euc_dist(coords: &[(f64, f64)], dist: &[i32], n: usize, u: usize, v: usize) -> i64 {
     if !dist.is_empty() {
-        dist[u * n + v]
-    } else {
-        euc_2d(coords[u], coords[v])
+        let val = dist[u * n + v];
+        if val != i32::MAX {
+            return val as i64;
+        }
     }
+    CvrpInstance::euc_dist_i64(coords[u], coords[v])
 }
 
 #[derive(Copy, Clone, PartialEq)]
@@ -468,21 +549,18 @@ impl Ord for OrdF64 {
     }
 }
 
-/// Exact MST on `2..n` using dense `dist` matrix (for `n <= 512`, ensures 1-tree base graph on `2..n` is connected).
-fn build_emst_dense(dist: &[i32], n: usize) -> Vec<(usize, usize)> {
-    if n <= 3 {
-        return Vec::new();
-    }
+/// Exact MST on `1..n` using `euc_dist` (for `n <= 512`, works with or without dense `dist`).
+fn build_emst_dense(coords: &[(f64, f64)], dist: &[i32], n: usize) -> Vec<(usize, usize)> {
     let mut in_tree = vec![false; n];
-    let mut min_d = vec![i32::MAX; n];
+    let mut min_d = vec![i64::MAX; n];
     let mut parent = vec![0usize; n];
-    let mut edges = Vec::with_capacity(n.saturating_sub(3));
-    min_d[2] = 0;
+    let mut edges = Vec::with_capacity(n.saturating_sub(2));
+    min_d[1] = 0;
 
-    for _ in 2..n {
+    for _ in 1..n {
         let mut u = 0usize;
-        let mut best = i32::MAX;
-        for i in 2..n {
+        let mut best = i64::MAX;
+        for i in 1..n {
             if !in_tree[i] && min_d[i] < best {
                 best = min_d[i];
                 u = i;
@@ -495,11 +573,13 @@ fn build_emst_dense(dist: &[i32], n: usize) -> Vec<(usize, usize)> {
         if parent[u] != 0 {
             edges.push((parent[u], u));
         }
-        let row = &dist[u * n..(u + 1) * n];
-        for v in 2..n {
-            if !in_tree[v] && row[v] < min_d[v] {
-                min_d[v] = row[v];
-                parent[v] = u;
+        for v in 1..n {
+            if !in_tree[v] {
+                let d = euc_dist(coords, dist, n, u, v);
+                if d < min_d[v] {
+                    min_d[v] = d;
+                    parent[v] = u;
+                }
             }
         }
     }
@@ -659,31 +739,23 @@ fn connect_components_kdtree(
     edges
 }
 
-/// Builds Held-Karp Customer-Graph 1-tree $\alpha$-nearness candidate lists in O((N + M) log N) time:
-/// 1. Connected base graph $G_{\text{base}} = \text{kNN}(k_{\text{base}}) \cup \text{bridges}$ on $V_{\text{cust}}$.
-/// 2. 18-iteration Held-Karp subgradient ascent on a genuine 1-tree (special node `1` attached
-///    via its 2 shortest reduced-cost edges to an MST on `2..n`), so `all_two` is reachable.
-/// 3. Exact $\alpha(u, v)$ via Binary-Lifting LCA on `2..n` and 2nd-shortest edge at node `1`.
-/// 4. Top-8 Euclidean neighbors in slots `0..8`, blended with the lowest-$\alpha$ Held-Karp
-///    bridge candidates in slots `8..g` so `idx < 12` operators see Held-Karp edges.
+/// Builds Held-Karp 1-tree alpha-nearness candidate lists (Helsgaun 2000):
+/// 1. Connected base graph `G_base = kNN(k_base) U bridges` on customers `1..n`.
+/// 2. 18-iteration Held-Karp subgradient ascent on a real 1-tree (customer MST on `1..n` plus
+///    the two shortest reduced-cost edges incident to depot `0`) to optimize customer duals `pi`.
+/// 3. Exact `alpha(u, v) = max(0, rc(u, v) - beta_T(u, v))` via binary-lifting LCA on `T_cust(pi*)`.
+/// 4. Blends top-6 Euclidean neighbors (local spatial locality) with top alpha-nearness candidates
+///    in slots `6..g` (deduplicated), so narrow move operators (`k <= 8..12`) also see alpha edges.
 fn build_alpha_nearness(coords: &[(f64, f64)], dist: &[i32], g: usize) -> Vec<Vec<usize>> {
-    build_alpha_nearness_impl(coords, dist, g).0
-}
-
-fn build_alpha_nearness_impl(
-    coords: &[(f64, f64)],
-    dist: &[i32],
-    g: usize,
-) -> (Vec<Vec<usize>>, bool) {
     let n = coords.len();
     if n <= 2 || g == 0 {
-        return (vec![Vec::new(); n], false);
+        return vec![Vec::new(); n];
     }
     let m_cust = n - 1;
     if m_cust <= 3 {
         let mut corr = vec![Vec::new(); n];
         for (u, slot) in corr.iter_mut().enumerate().take(n).skip(1) {
-            let mut nbrs: Vec<(i32, usize)> = (1..n)
+            let mut nbrs: Vec<(i64, usize)> = (1..n)
                 .filter(|&v| v != u)
                 .map(|v| (euc_dist(coords, dist, n, u, v), v))
                 .collect();
@@ -691,14 +763,14 @@ fn build_alpha_nearness_impl(
             nbrs.truncate(g);
             *slot = nbrs.into_iter().map(|(_, v)| v).collect();
         }
-        return (corr, m_cust == 3);
+        return corr;
     }
 
-    // 1. Base graph: kNN(k_base) U inter-cluster bridges
+    // 1. Base graph: kNN(k_base) U inter-cluster bridges on customers 1..n.
     let k_base = g.max(36).min(m_cust - 1);
     let knn = if n <= 512 {
         let mut corr = vec![Vec::new(); n];
-        let mut buf: Vec<(i32, usize)> = Vec::with_capacity(n);
+        let mut buf: Vec<(i64, usize)> = Vec::with_capacity(n);
         for (i, slot) in corr.iter_mut().enumerate().take(n).skip(1) {
             buf.clear();
             for j in 1..n {
@@ -718,14 +790,14 @@ fn build_alpha_nearness_impl(
         build_knn_kdtree(coords, k_base)
     };
 
-    let bridges = if n <= 512 && !dist.is_empty() {
-        build_emst_dense(dist, n)
+    let bridges = if n <= 512 {
+        build_emst_dense(coords, dist, n)
     } else {
         connect_components_kdtree(coords, &knn)
     };
 
     // Symmetrize kNN U bridges into deduplicated adjacency lists.
-    let mut adj_raw: Vec<Vec<(usize, i32)>> = vec![Vec::new(); n];
+    let mut adj_raw: Vec<Vec<(usize, i64)>> = vec![Vec::new(); n];
     let mut nn1_sum = 0.0_f64;
     for u in 1..n {
         adj_raw[u].reserve(knn[u].len() + 4);
@@ -743,10 +815,9 @@ fn build_alpha_nearness_impl(
         adj_raw[u].push((v, d));
         adj_raw[v].push((u, d));
     }
-    // Deduplicate and build compact CSR.
     let mut csr_head = vec![0usize; n + 1];
     let mut csr_to: Vec<usize> = Vec::new();
-    let mut csr_w: Vec<i32> = Vec::new();
+    let mut csr_w: Vec<i64> = Vec::new();
     for u in 1..n {
         adj_raw[u].sort_unstable_by_key(|&(v, _)| v);
         adj_raw[u].dedup_by_key(|e| e.0);
@@ -758,9 +829,13 @@ fn build_alpha_nearness_impl(
     }
     csr_head[n] = csr_to.len();
 
-    // 2. Held-Karp 1-tree subgradient ascent (T = 18) on customer degree-2 duals pi[1..n].
-    //    Special vertex is node `1`; MST is built on `2..n`, then node `1` attaches via its
-    //    2 shortest reduced-cost edges `(1, e1)` and `(1, e2)`.
+    // Depot distances for the two 1-tree edges incident to depot 0.
+    let mut d0 = vec![0i64; n];
+    for (u, slot) in d0.iter_mut().enumerate().take(n).skip(1) {
+        *slot = euc_dist(coords, dist, n, 0, u);
+    }
+
+    // 2. Held-Karp 1-tree subgradient ascent (T = 18) on customer duals pi[1..n] (pi[0] = 0).
     let mut pi = vec![0.0_f64; n];
     let mut best_pi = vec![0.0_f64; n];
     let mut best_w = f64::NEG_INFINITY;
@@ -770,165 +845,101 @@ fn build_alpha_nearness_impl(
     let mut key = vec![f64::INFINITY; n];
     let mut tree_parent = vec![0usize; n];
     let mut best_parent = vec![0usize; n];
-    let mut best_e1 = 2usize;
-    let mut best_e2 = 3usize;
-    let mut best_rc2 = f64::INFINITY;
-    let mut reached_all_two = false;
     let mut heap: std::collections::BinaryHeap<std::cmp::Reverse<(OrdF64, usize)>> =
         std::collections::BinaryHeap::with_capacity(n * 2);
 
     let mut step = (nn1_sum / m_cust as f64).max(1.0);
     let mut no_imp = 0usize;
 
-    let run_1tree = |pi: &[f64],
-                     in_tree: &mut [bool],
-                     key: &mut [f64],
-                     tree_parent: &mut [usize],
-                     deg: &mut [i32],
-                     heap: &mut std::collections::BinaryHeap<
-        std::cmp::Reverse<(OrdF64, usize)>,
-    >|
-     -> (f64, usize, usize, f64) {
+    let run_one_tree = |pi: &[f64],
+                        in_tree: &mut [bool],
+                        key: &mut [f64],
+                        tree_parent: &mut [usize],
+                        deg: &mut [i32],
+                        heap: &mut std::collections::BinaryHeap<std::cmp::Reverse<(OrdF64, usize)>>|
+     -> f64 {
         in_tree.fill(false);
         key.fill(f64::INFINITY);
         tree_parent.fill(0);
         deg.fill(0);
         heap.clear();
-        // Exclude special vertex 1 from the MST on `2..n`.
-        in_tree[1] = true;
-        key[2] = 0.0;
-        heap.push(std::cmp::Reverse((OrdF64(0.0), 2)));
+        key[1] = 0.0;
+        heap.push(std::cmp::Reverse((OrdF64(0.0), 1)));
         let mut mst_rc = 0.0_f64;
-        let mut visited = 0usize;
-        let target_mst = m_cust - 1;
 
-        loop {
-            while let Some(std::cmp::Reverse((OrdF64(ku), u))) = heap.pop() {
-                if in_tree[u] {
-                    continue;
-                }
-                in_tree[u] = true;
-                visited += 1;
-                if tree_parent[u] != 0 {
-                    mst_rc += ku;
-                    deg[u] += 1;
-                    deg[tree_parent[u]] += 1;
-                }
-                let pu = pi[u];
-                for idx in csr_head[u]..csr_head[u + 1] {
-                    let v = csr_to[idx];
-                    if !in_tree[v] {
-                        let rc = csr_w[idx] as f64 + pu + pi[v];
-                        if rc < key[v] {
-                            key[v] = rc;
-                            tree_parent[v] = u;
-                            heap.push(std::cmp::Reverse((OrdF64(rc), v)));
-                        }
+        while let Some(std::cmp::Reverse((OrdF64(ku), u))) = heap.pop() {
+            if in_tree[u] {
+                continue;
+            }
+            in_tree[u] = true;
+            if tree_parent[u] != 0 {
+                mst_rc += ku;
+                deg[u] += 1;
+                deg[tree_parent[u]] += 1;
+            }
+            let pu = pi[u];
+            for idx in csr_head[u]..csr_head[u + 1] {
+                let v = csr_to[idx];
+                if !in_tree[v] {
+                    let rc = csr_w[idx] as f64 + pu + pi[v];
+                    if rc < key[v] {
+                        key[v] = rc;
+                        tree_parent[v] = u;
+                        heap.push(std::cmp::Reverse((OrdF64(rc), v)));
                     }
                 }
             }
-            if visited >= target_mst {
-                break;
-            }
-            // Rare fallback if removing node 1 disconnected sparse G_base on `2..n`:
-            // bridge the first unvisited node to root `2` so the MST spans all of `2..n`.
-            let Some(unvis) = (2..n).find(|&v| !in_tree[v]) else {
-                break;
-            };
-            let rc = euc_dist(coords, dist, n, 2, unvis) as f64 + pi[2] + pi[unvis];
-            key[unvis] = rc;
-            tree_parent[unvis] = 2;
-            heap.push(std::cmp::Reverse((OrdF64(rc), unvis)));
         }
 
-        // Attach special vertex `1` via its 2 shortest reduced-cost edges to `2..n`.
-        let p1 = pi[1];
-        let mut rc1 = f64::INFINITY;
-        let mut e1 = 2usize;
-        let mut rc2 = f64::INFINITY;
-        let mut e2 = 3usize;
-        for idx in csr_head[1]..csr_head[2] {
-            let v = csr_to[idx];
-            if v < 2 {
-                continue;
-            }
-            let rc = csr_w[idx] as f64 + p1 + pi[v];
-            if rc < rc1 {
-                rc2 = rc1;
-                e2 = e1;
-                rc1 = rc;
-                e1 = v;
-            } else if rc < rc2 {
-                rc2 = rc;
-                e2 = v;
+        // Complete the 1-tree by adding the two shortest reduced-cost edges incident to depot 0.
+        let mut best1 = (f64::INFINITY, 0usize);
+        let mut best2 = (f64::INFINITY, 0usize);
+        for u in 1..n {
+            let rc0 = d0[u] as f64 + pi[u];
+            if rc0 < best1.0 {
+                best2 = best1;
+                best1 = (rc0, u);
+            } else if rc0 < best2.0 {
+                best2 = (rc0, u);
             }
         }
-        // Fallback if node 1 somehow had < 2 CSR neighbors (cannot happen when m_cust >= 4).
-        if !rc2.is_finite() {
-            for (v, &pv) in pi.iter().enumerate().take(n).skip(2) {
-                if v == e1 {
-                    continue;
-                }
-                let rc = euc_dist(coords, dist, n, 1, v) as f64 + p1 + pv;
-                if rc < rc1 {
-                    rc2 = rc1;
-                    e2 = e1;
-                    rc1 = rc;
-                    e1 = v;
-                } else if rc < rc2 {
-                    rc2 = rc;
-                    e2 = v;
-                }
-            }
+        let mut one_tree_rc = mst_rc;
+        if best1.1 != 0 {
+            one_tree_rc += best1.0;
+            deg[best1.1] += 1;
         }
-        deg[1] += 2;
-        deg[e1] += 1;
-        deg[e2] += 1;
-
+        if best2.1 != 0 {
+            one_tree_rc += best2.0;
+            deg[best2.1] += 1;
+        }
         let sum_pi: f64 = pi[1..n].iter().sum();
-        let w = (mst_rc + rc1 + rc2) - 2.0 * sum_pi;
-        (w, e1, e2, rc2)
+        one_tree_rc - 2.0 * sum_pi
     };
 
     for _iter in 0..18 {
-        let (w, e1, e2, rc2) = run_1tree(
-            &pi,
-            &mut in_tree,
-            &mut key,
-            &mut tree_parent,
-            &mut deg,
-            &mut heap,
-        );
-        let mut all_two = true;
-        for &d in deg.iter().take(n).skip(1) {
-            if d != 2 {
-                all_two = false;
-                break;
-            }
-        }
-        if w > best_w || (all_two && !reached_all_two) {
+        let w = run_one_tree(&pi, &mut in_tree, &mut key, &mut tree_parent, &mut deg, &mut heap);
+        if w > best_w {
             best_w = w;
             best_pi.copy_from_slice(&pi);
             best_parent.copy_from_slice(&tree_parent);
-            best_e1 = e1;
-            best_e2 = e2;
-            best_rc2 = rc2;
             no_imp = 0;
         } else {
             no_imp += 1;
         }
 
-        if all_two {
-            reached_all_two = true;
-            break;
-        }
-
+        // In a 1-tree, sum_{u=1..n} deg[u] = 2*(n - 1), so deg[u] == 2 for all u is a tour.
+        let mut subgrad_sq: i64 = 0;
         let mut mean_pi = 0.0_f64;
         for u in 1..n {
-            let sg = (deg[u] - 2) as f64;
+            let sg_i = deg[u] - 2;
+            subgrad_sq += (sg_i as i64) * (sg_i as i64);
+            let sg = sg_i as f64;
             pi[u] += step * (0.7 * sg + 0.3 * prev_subgrad[u]);
             prev_subgrad[u] = sg;
             mean_pi += pi[u];
+        }
+        if subgrad_sq == 0 {
+            break;
         }
         mean_pi /= m_cust as f64;
         for p in pi.iter_mut().take(n).skip(1) {
@@ -945,26 +956,25 @@ fn build_alpha_nearness_impl(
         }
     }
 
-    // 3. Build Binary-Lifting LCA table on best MST T(pi*) over `2..n` rooted at node 2.
-    //    Initialize max_w with NEG_INFINITY because reduced costs can be negative!
+    // 3. Build Binary-Lifting LCA table on best customer MST T_cust(pi*) rooted at node 1.
+    //    Initialize max_w with NEG_INFINITY because reduced costs can be negative.
     let mut children: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
-    for u in 3..n {
+    for u in 2..n {
         let p = best_parent[u];
-        if p >= 2 {
+        if p != 0 {
             let d = euc_dist(coords, dist, n, p, u) as f64 + best_pi[p] + best_pi[u];
             children[p].push((u, d));
         }
     }
     let log_n = (usize::BITS - n.leading_zeros()) as usize;
-    let mut up = vec![vec![0usize; n]; log_n];
+    let mut up = vec![vec![1usize; n]; log_n];
     let mut max_w = vec![vec![f64::NEG_INFINITY; n]; log_n];
     let mut depth = vec![0usize; n];
 
-    // BFS from root 2 to fill depth, up[0], max_w[0].
     let mut bfs = Vec::with_capacity(n);
-    bfs.push(2usize);
-    up[0][2] = 2;
-    max_w[0][2] = f64::NEG_INFINITY;
+    bfs.push(1usize);
+    up[0][1] = 1;
+    max_w[0][1] = f64::NEG_INFINITY;
     let mut head = 0usize;
     while head < bfs.len() {
         let u = bfs[head];
@@ -977,7 +987,7 @@ fn build_alpha_nearness_impl(
         }
     }
     for k in 1..log_n {
-        for u in 2..n {
+        for u in 1..n {
             let mid = up[k - 1][u];
             up[k][u] = up[k - 1][mid];
             max_w[k][u] = max_w[k - 1][u].max(max_w[k - 1][mid]);
@@ -1012,12 +1022,11 @@ fn build_alpha_nearness_impl(
         ans.max(max_w[0][u]).max(max_w[0][v])
     };
 
-    // 4. Compute exact 1-tree alpha(u, v) for all edges in G_base.
-    //    Keep top-8 Euclidean neighbors in slots `0..8` and blend the lowest-alpha Held-Karp
-    //    bridge candidates into slots `8..g` so `idx < 12` operators see Held-Karp edges!
+    // 4. Blend top-6 Euclidean neighbors with lowest-alpha 1-tree candidates in slots 6..g
+    //    so narrow operators (ejection wg=8, Swap-2-1/2-2/SWAP*/chains k=12) also see alpha edges.
     let mut corr = vec![Vec::new(); n];
-    let mut scored: Vec<(f64, i32, usize)> = Vec::with_capacity(k_base * 2 + 8);
-    let euc_keep = 8.min(g);
+    let mut scored: Vec<(f64, i64, usize)> = Vec::with_capacity(k_base * 2 + 8);
+    let euc_keep = 6.min(g);
     let mut in_keep = vec![0u32; n];
     let mut keep_stamp = 0u32;
 
@@ -1041,21 +1050,7 @@ fn build_alpha_nearness_impl(
                     continue;
                 }
                 let d = csr_w[idx];
-                let alpha = if u == 1 {
-                    if v == best_e1 || v == best_e2 {
-                        0.0
-                    } else {
-                        let rc = d as f64 + pu + best_pi[v];
-                        (rc - best_rc2).max(0.0)
-                    }
-                } else if v == 1 {
-                    if u == best_e1 || u == best_e2 {
-                        0.0
-                    } else {
-                        let rc = d as f64 + pu + best_pi[1];
-                        (rc - best_rc2).max(0.0)
-                    }
-                } else if best_parent[u] == v || best_parent[v] == u {
+                let alpha = if best_parent[u] == v || best_parent[v] == u {
                     0.0
                 } else {
                     let rc = d as f64 + pu + best_pi[v];
@@ -1076,183 +1071,6 @@ fn build_alpha_nearness_impl(
         }
         corr[u] = out;
     }
-    (corr, reached_all_two)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parser_depot_section_not_corrupted_by_trailing_section() {
-        let vrp = "\
-NAME : trailing-display
-TYPE : CVRP
-DIMENSION : 4
-EDGE_WEIGHT_TYPE : EUC_2D
-CAPACITY : 10
-NODE_COORD_SECTION
-1 0 0
-2 10 0
-3 0 10
-4 10 10
-DEMAND_SECTION
-1 0
-2 3
-3 4
-4 5
-DEPOT_SECTION
-1
--1
-DISPLAY_DATA_SECTION
-1 0 0
-2 10 0
-3 0 10
-4 10 10
-EOF
-";
-        let inst = CvrpInstance::from_vrp_str("trailing", vrp, 10).expect("must parse");
-        assert_eq!(inst.coords[0], (0.0, 0.0));
-        assert_eq!(inst.demands, vec![0, 3, 4, 5]);
-        assert_eq!(inst.total_demand, 12);
-    }
-
-    #[test]
-    fn parser_rejects_distance_and_service_time_headers() {
-        let vrp_dist = "\
-NAME : dur-test
-DIMENSION : 3
-EDGE_WEIGHT_TYPE : EUC_2D
-CAPACITY : 10
-DISTANCE : 50
-NODE_COORD_SECTION
-1 0 0
-2 5 0
-3 0 5
-DEMAND_SECTION
-1 0
-2 2
-3 2
-DEPOT_SECTION
-1
--1
-EOF
-";
-        let err = CvrpInstance::from_vrp_str("dur", vrp_dist, 10).unwrap_err();
-        assert!(err.contains("DISTANCE"), "unexpected error: {err}");
-
-        let vrp_svc = vrp_dist.replace("DISTANCE : 50", "SERVICE_TIME : 5");
-        let err2 = CvrpInstance::from_vrp_str("svc", &vrp_svc, 10).unwrap_err();
-        assert!(err2.contains("SERVICE_TIME"), "unexpected error: {err2}");
-    }
-
-    #[test]
-    fn parser_allows_demand_section_before_node_coord_section() {
-        let vrp = "\
-NAME : demand-first
-DIMENSION : 4
-EDGE_WEIGHT_TYPE : EUC_2D
-CAPACITY : 20
-DEMAND_SECTION
-1 0
-2 7
-3 8
-4 5
-NODE_COORD_SECTION
-1 0 0
-2 1 0
-3 2 0
-4 3 0
-DEPOT_SECTION
-1
--1
-EOF
-";
-        let inst = CvrpInstance::from_vrp_str("demand-first", vrp, 10).expect("must parse");
-        assert_eq!(inst.demands, vec![0, 7, 8, 5]);
-        assert_eq!(inst.coords[3], (3.0, 0.0));
-        assert_eq!(inst.total_demand, 20);
-    }
-
-    #[test]
-    fn parser_rejects_out_of_bounds_depot_id() {
-        let vrp = "\
-NAME : bad-depot
-DIMENSION : 3
-EDGE_WEIGHT_TYPE : EUC_2D
-CAPACITY : 10
-NODE_COORD_SECTION
-1 0 0
-2 1 0
-3 2 0
-DEMAND_SECTION
-1 0
-2 1
-3 1
-DEPOT_SECTION
-99
--1
-EOF
-";
-        let err = CvrpInstance::from_vrp_str("bad-depot", vrp, 10).unwrap_err();
-        assert!(err.contains("depot id"), "unexpected error: {err}");
-    }
-
-    #[test]
-    fn held_karp_one_tree_reaches_all_two_and_blends_bridges_in_top_12() {
-        // 1. Simple regular 12-gon cycle of customers around depot (0, 0):
-        //    A genuine 1-tree immediately has deg[u] == 2 for every customer!
-        let m = 12usize;
-        let mut coords = vec![(0.0, 0.0)];
-        for i in 0..m {
-            let ang = (i as f64) * std::f64::consts::TAU / (m as f64);
-            coords.push((100.0 * ang.cos(), 100.0 * ang.sin()));
-        }
-        let n = coords.len();
-        let mut dist = vec![0i32; n * n];
-        for i in 0..n {
-            for j in 0..n {
-                dist[i * n + j] = euc_2d(coords[i], coords[j]);
-            }
-        }
-        let (_corr, reached_all_two) = build_alpha_nearness_impl(&coords, &dist, 12);
-        assert!(
-            reached_all_two,
-            "Held-Karp 1-tree must reach all_two (a real tour) on a simple geometric cycle"
-        );
-
-        // 2. Two tight clusters of 10 customers separated by a wide gap:
-        //    For any cluster-A boundary node, its 9 nearest Euclidean neighbors are ALL inside
-        //    cluster A, while the inter-cluster 1-tree bridge (alpha == 0) is further than the
-        //    9th Euclidean neighbor. With top-8 Euclidean + Held-Karp in slots 8..g, the bridge
-        //    must appear inside the first 12 neighbors (slots 8..12)!
-        let mut cl_coords = vec![(0.0, 0.0)];
-        // Cluster A: nodes 1..=10 tightly packed near (-200, 0), node 10 is rightmost at (-190, 0)
-        for i in 0..9 {
-            cl_coords.push((-200.0 - (i as f64), (i % 3) as f64));
-        }
-        cl_coords.push((-190.0, 0.0)); // node 10 (cluster A bridge endpoint)
-        // Cluster B: nodes 11..=20 tightly packed near (+200, 0), node 11 is leftmost at (+190, 0)
-        cl_coords.push((190.0, 0.0)); // node 11 (cluster B bridge endpoint)
-        for i in 0..9 {
-            cl_coords.push((200.0 + (i as f64), (i % 3) as f64));
-        }
-        let cn = cl_coords.len();
-        let mut cdist = vec![0i32; cn * cn];
-        for i in 0..cn {
-            for j in 0..cn {
-                cdist[i * cn + j] = euc_2d(cl_coords[i], cl_coords[j]);
-            }
-        }
-        let (cl_corr, _) = build_alpha_nearness_impl(&cl_coords, &cdist, 15);
-        // Node 10 has 9 closer Euclidean neighbors (1..=9), so pure kNN puts node 11 at rank >= 9.
-        // With top-8 Euclidean + alpha=0 bridge in slots 8..12, at least one cluster-B node
-        // (specifically node 11) must appear in cl_corr[10][8..12]!
-        let top12 = &cl_corr[10][..12.min(cl_corr[10].len())];
-        assert!(
-            top12.iter().any(|&v| v >= 11),
-            "Expected inter-cluster Held-Karp bridge in top-12 neighbors of node 10, got {top12:?}"
-        );
-    }
+    corr
 }
 

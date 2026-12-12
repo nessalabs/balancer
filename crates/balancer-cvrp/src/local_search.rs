@@ -3,7 +3,7 @@ use crate::instance::CvrpInstance;
 const EPS: f64 = 1e-6;
 
 #[inline]
-fn cap_pen(load: i32, cap: i32, pen_cap: f64) -> f64 {
+fn cap_pen(load: i64, cap: i64, pen_cap: f64) -> f64 {
     let over = load - cap;
     if over > 0 {
         (over as f64) * pen_cap
@@ -25,14 +25,14 @@ fn next_node(route: &[usize], pos: usize) -> usize {
 /// Top-3 cheapest insertion positions `(cost, insert_idx)` of a customer into a target route.
 #[derive(Clone, Copy, Debug)]
 struct Top3Insert {
-    cost: [i32; 3],
+    cost: [i64; 3],
     idx: [usize; 3],
 }
 
 impl Default for Top3Insert {
     fn default() -> Self {
         Self {
-            cost: [i32::MAX / 4; 3],
+            cost: [i64::MAX / 4; 3],
             idx: [0; 3],
         }
     }
@@ -40,7 +40,7 @@ impl Default for Top3Insert {
 
 impl Top3Insert {
     #[inline]
-    fn push(&mut self, c: i32, idx: usize) {
+    fn push(&mut self, c: i64, idx: usize) {
         if c < self.cost[0] {
             self.cost[2] = self.cost[1];
             self.idx[2] = self.idx[1];
@@ -80,8 +80,8 @@ impl CircularSector {
 pub struct LocalSearch {
     route_of: Vec<usize>,
     pos_of: Vec<usize>,
-    route_load: Vec<i32>,
-    route_prefix_load: Vec<Vec<i32>>,
+    route_load: Vec<i64>,
+    route_prefix_load: Vec<Vec<i64>>,
     route_mod: Vec<u64>,
     node_tested: Vec<u64>,
     order: Vec<usize>,
@@ -92,8 +92,8 @@ pub struct LocalSearch {
     ss_angles: Vec<f64>,
     ss_best_u_in_r2: Vec<Top3Insert>,
     ss_best_v_in_r1: Vec<Top3Insert>,
-    ss_rem_r1: Vec<i32>,
-    ss_rem_r2: Vec<i32>,
+    ss_rem_r1: Vec<i64>,
+    ss_rem_r2: Vec<i64>,
 }
 
 impl LocalSearch {
@@ -118,14 +118,14 @@ impl LocalSearch {
     }
 
     fn sync_route(&mut self, inst: &CvrpInstance, routes: &[Vec<usize>], r: usize) {
-        let mut load = 0i32;
+        let mut load = 0i64;
         self.route_prefix_load[r].clear();
         self.route_prefix_load[r].reserve(routes[r].len() + 1);
         self.route_prefix_load[r].push(0);
         for (pos, &u) in routes[r].iter().enumerate() {
             self.route_of[u] = r;
             self.pos_of[u] = pos;
-            load += inst.demands[u];
+            load += inst.demands[u] as i64;
             self.route_prefix_load[r].push(load);
         }
         self.route_load[r] = load;
@@ -259,10 +259,10 @@ impl LocalSearch {
             }
 
             if !moved && use_swap_star {
-                if self.try_swap_star(inst, routes, pen_cap, last_swap_star_clock) {
+                let prev_ss = last_swap_star_clock;
+                last_swap_star_clock = self.clock;
+                if self.try_swap_star(inst, routes, pen_cap, prev_ss) {
                     moved = true;
-                } else {
-                    last_swap_star_clock = self.clock;
                 }
             }
 
@@ -290,17 +290,18 @@ impl LocalSearch {
         if routes[ru].len() <= 1 {
             return false;
         }
-        let cap = inst.capacity;
-        let du = inst.demands[u];
+        let cap = inst.capacity as i64;
+        let du = inst.demands[u] as i64;
         let prev_u = prev_node(&routes[ru], pu);
         let next_u = next_node(&routes[ru], pu);
-        let rem_cost = inst.d(prev_u, next_u) - inst.d(prev_u, u) - inst.d(u, next_u);
+        let rem_cost =
+            inst.d(prev_u, next_u) as i64 - inst.d(prev_u, u) as i64 - inst.d(u, next_u) as i64;
 
         // Try empty route (useful when `ru` is overloaded).
         if self.route_load[ru] > cap
             && let Some(re) = (0..routes.len()).find(|&r| routes[r].is_empty())
         {
-            let add_cost = inst.d(0, u) + inst.d(u, 0);
+            let add_cost = inst.d(0, u) as i64 + inst.d(u, 0) as i64;
             let delta = (rem_cost + add_cost) as f64
                 + cap_pen(self.route_load[ru] - du, cap, pen_cap)
                 + cap_pen(du, cap, pen_cap)
@@ -336,7 +337,7 @@ impl LocalSearch {
         let rv = self.route_of[v];
         let pu = self.pos_of[u];
         let pv = self.pos_of[v];
-        let cap = inst.capacity;
+        let cap = inst.capacity as i64;
 
         if ru == rv {
             return self.try_intra_route(inst, routes, ru, pu, pv);
@@ -346,8 +347,8 @@ impl LocalSearch {
         let load_v = self.route_load[rv];
         let base_pen = cap_pen(load_u, cap, pen_cap) + cap_pen(load_v, cap, pen_cap);
 
-        let du = inst.demands[u];
-        let dv = inst.demands[v];
+        let du = inst.demands[u] as i64;
+        let dv = inst.demands[v] as i64;
         let pre_u = prev_node(&routes[ru], pu);
         let nxt_u = next_node(&routes[ru], pu);
         let pre_v = prev_node(&routes[rv], pv);
@@ -355,8 +356,10 @@ impl LocalSearch {
 
         // M1: Relocate u after v (inter-route).
         {
-            let d_dist = (inst.d(pre_u, nxt_u) - inst.d(pre_u, u) - inst.d(u, nxt_u))
-                + (inst.d(v, u) + inst.d(u, nxt_v) - inst.d(v, nxt_v));
+            let d_dist = (inst.d(pre_u, nxt_u) as i64
+                - inst.d(pre_u, u) as i64
+                - inst.d(u, nxt_u) as i64)
+                + (inst.d(v, u) as i64 + inst.d(u, nxt_v) as i64 - inst.d(v, nxt_v) as i64);
             let d_pen = cap_pen(load_u - du, cap, pen_cap)
                 + cap_pen(load_v + du, cap, pen_cap)
                 - base_pen;
@@ -371,8 +374,10 @@ impl LocalSearch {
 
         // M1b: Relocate u before v (handles depot -> u -> v when pv == 0).
         if pv == 0 {
-            let d_dist = (inst.d(pre_u, nxt_u) - inst.d(pre_u, u) - inst.d(u, nxt_u))
-                + (inst.d(0, u) + inst.d(u, v) - inst.d(0, v));
+            let d_dist = (inst.d(pre_u, nxt_u) as i64
+                - inst.d(pre_u, u) as i64
+                - inst.d(u, nxt_u) as i64)
+                + (inst.d(0, u) as i64 + inst.d(u, v) as i64 - inst.d(0, v) as i64);
             let d_pen = cap_pen(load_u - du, cap, pen_cap)
                 + cap_pen(load_v + du, cap, pen_cap)
                 - base_pen;
@@ -388,14 +393,15 @@ impl LocalSearch {
         // M2 & M3: Relocate (u, x) or (x, u) after v.
         if pu + 1 < routes[ru].len() {
             let x = routes[ru][pu + 1];
-            let dx = inst.demands[x];
+            let dx = inst.demands[x] as i64;
             let nxt_x = next_node(&routes[ru], pu + 1);
-            let rem = inst.d(pre_u, nxt_x) - inst.d(pre_u, u) - inst.d(x, nxt_x);
+            let rem =
+                inst.d(pre_u, nxt_x) as i64 - inst.d(pre_u, u) as i64 - inst.d(x, nxt_x) as i64;
             let d_pen = cap_pen(load_u - du - dx, cap, pen_cap)
                 + cap_pen(load_v + du + dx, cap, pen_cap)
                 - base_pen;
             // M2: (u, x) after v
-            let d2 = rem + inst.d(v, u) + inst.d(x, nxt_v) - inst.d(v, nxt_v);
+            let d2 = rem + inst.d(v, u) as i64 + inst.d(x, nxt_v) as i64 - inst.d(v, nxt_v) as i64;
             if (d2 as f64) + d_pen < -EPS {
                 routes[ru].drain(pu..=pu + 1);
                 routes[rv].splice((pv + 1)..(pv + 1), [u, x]);
@@ -404,7 +410,7 @@ impl LocalSearch {
                 return true;
             }
             // M3: (x, u) after v
-            let d3 = rem + inst.d(v, x) + inst.d(u, nxt_v) - inst.d(v, nxt_v);
+            let d3 = rem + inst.d(v, x) as i64 + inst.d(u, nxt_v) as i64 - inst.d(v, nxt_v) as i64;
             if (d3 as f64) + d_pen < -EPS {
                 routes[ru].drain(pu..=pu + 1);
                 routes[rv].splice((pv + 1)..(pv + 1), [x, u]);
@@ -416,8 +422,14 @@ impl LocalSearch {
 
         // M4: Swap u and v (1-1 inter-route).
         {
-            let d_dist = (inst.d(pre_u, v) + inst.d(v, nxt_u) - inst.d(pre_u, u) - inst.d(u, nxt_u))
-                + (inst.d(pre_v, u) + inst.d(u, nxt_v) - inst.d(pre_v, v) - inst.d(v, nxt_v));
+            let d_dist = (inst.d(pre_u, v) as i64
+                + inst.d(v, nxt_u) as i64
+                - inst.d(pre_u, u) as i64
+                - inst.d(u, nxt_u) as i64)
+                + (inst.d(pre_v, u) as i64
+                    + inst.d(u, nxt_v) as i64
+                    - inst.d(pre_v, v) as i64
+                    - inst.d(v, nxt_v) as i64);
             let d_pen = cap_pen(load_u - du + dv, cap, pen_cap)
                 + cap_pen(load_v - dv + du, cap, pen_cap)
                 - base_pen;
@@ -433,15 +445,18 @@ impl LocalSearch {
         // M5: Swap (u, x) and v (2-1 inter-route).
         if pu + 1 < routes[ru].len() {
             let x = routes[ru][pu + 1];
-            let dx = inst.demands[x];
+            let dx = inst.demands[x] as i64;
             let nxt_x = next_node(&routes[ru], pu + 1);
             let d_pen = cap_pen(load_u - du - dx + dv, cap, pen_cap)
                 + cap_pen(load_v - dv + du + dx, cap, pen_cap)
                 - base_pen;
-            let d_dist = (inst.d(pre_u, v) + inst.d(v, nxt_x)
-                - inst.d(pre_u, u)
-                - inst.d(x, nxt_x))
-                + (inst.d(pre_v, u) + inst.d(x, nxt_v) - inst.d(pre_v, v) - inst.d(v, nxt_v));
+            let d_dist = (inst.d(pre_u, v) as i64 + inst.d(v, nxt_x) as i64
+                - inst.d(pre_u, u) as i64
+                - inst.d(x, nxt_x) as i64)
+                + (inst.d(pre_v, u) as i64
+                    + inst.d(x, nxt_v) as i64
+                    - inst.d(pre_v, v) as i64
+                    - inst.d(v, nxt_v) as i64);
             if (d_dist as f64) + d_pen < -EPS {
                 routes[ru].splice(pu..=pu + 1, [v]);
                 routes[rv].splice(pv..=pv, [u, x]);
@@ -455,15 +470,21 @@ impl LocalSearch {
         if pu + 1 < routes[ru].len() && pv + 1 < routes[rv].len() {
             let x = routes[ru][pu + 1];
             let y = routes[rv][pv + 1];
-            let dx = inst.demands[x];
-            let dy = inst.demands[y];
+            let dx = inst.demands[x] as i64;
+            let dy = inst.demands[y] as i64;
             let nxt_x = next_node(&routes[ru], pu + 1);
             let nxt_y = next_node(&routes[rv], pv + 1);
             let d_pen = cap_pen(load_u - du - dx + dv + dy, cap, pen_cap)
                 + cap_pen(load_v - dv - dy + du + dx, cap, pen_cap)
                 - base_pen;
-            let d_dist = (inst.d(pre_u, v) + inst.d(y, nxt_x) - inst.d(pre_u, u) - inst.d(x, nxt_x))
-                + (inst.d(pre_v, u) + inst.d(x, nxt_y) - inst.d(pre_v, v) - inst.d(y, nxt_y));
+            let d_dist = (inst.d(pre_u, v) as i64
+                + inst.d(y, nxt_x) as i64
+                - inst.d(pre_u, u) as i64
+                - inst.d(x, nxt_x) as i64)
+                + (inst.d(pre_v, u) as i64
+                    + inst.d(x, nxt_y) as i64
+                    - inst.d(pre_v, v) as i64
+                    - inst.d(y, nxt_y) as i64);
             if (d_dist as f64) + d_pen < -EPS {
                 routes[ru][pu] = v;
                 routes[ru][pu + 1] = y;
@@ -481,7 +502,9 @@ impl LocalSearch {
             let pref_v = self.route_prefix_load[rv][pv + 1];
             let tail_u = load_u - pref_u;
             let tail_v = load_v - pref_v;
-            let d_dist = inst.d(u, nxt_v) + inst.d(v, nxt_u) - inst.d(u, nxt_u) - inst.d(v, nxt_v);
+            let d_dist = inst.d(u, nxt_v) as i64 + inst.d(v, nxt_u) as i64
+                - inst.d(u, nxt_u) as i64
+                - inst.d(v, nxt_v) as i64;
             let d_pen = cap_pen(pref_u + tail_v, cap, pen_cap)
                 + cap_pen(pref_v + tail_u, cap, pen_cap)
                 - base_pen;
@@ -502,7 +525,9 @@ impl LocalSearch {
             let pref_v = self.route_prefix_load[rv][pv + 1];
             let tail_u = load_u - pref_u;
             let tail_v = load_v - pref_v;
-            let d_dist = inst.d(u, v) + inst.d(nxt_u, nxt_v) - inst.d(u, nxt_u) - inst.d(v, nxt_v);
+            let d_dist = inst.d(u, v) as i64 + inst.d(nxt_u, nxt_v) as i64
+                - inst.d(u, nxt_u) as i64
+                - inst.d(v, nxt_v) as i64;
             let d_pen = cap_pen(pref_u + pref_v, cap, pen_cap)
                 + cap_pen(tail_u + tail_v, cap, pen_cap)
                 - base_pen;
@@ -544,7 +569,9 @@ impl LocalSearch {
         if pu < pv {
             let nxt_u = routes[r][pu + 1];
             let nxt_v = next_node(&routes[r], pv);
-            let delta = inst.d(u, v) + inst.d(nxt_u, nxt_v) - inst.d(u, nxt_u) - inst.d(v, nxt_v);
+            let delta = inst.d(u, v) as i64 + inst.d(nxt_u, nxt_v) as i64
+                - inst.d(u, nxt_u) as i64
+                - inst.d(v, nxt_v) as i64;
             if delta < 0 {
                 routes[r][(pu + 1)..=pv].reverse();
                 self.sync_route(inst, routes, r);
@@ -557,8 +584,10 @@ impl LocalSearch {
             let pre_u = prev_node(&routes[r], pu);
             let nxt_u = next_node(&routes[r], pu);
             let nxt_v = next_node(&routes[r], pv);
-            let delta = (inst.d(pre_u, nxt_u) - inst.d(pre_u, u) - inst.d(u, nxt_u))
-                + (inst.d(v, u) + inst.d(u, nxt_v) - inst.d(v, nxt_v));
+            let delta = (inst.d(pre_u, nxt_u) as i64
+                - inst.d(pre_u, u) as i64
+                - inst.d(u, nxt_u) as i64)
+                + (inst.d(v, u) as i64 + inst.d(u, nxt_v) as i64 - inst.d(v, nxt_v) as i64);
             if delta < 0 {
                 routes[r].remove(pu);
                 let ins = if pu < pv { pv } else { pv + 1 };
@@ -574,8 +603,14 @@ impl LocalSearch {
             let nxt_u = next_node(&routes[r], pu);
             let pre_v = prev_node(&routes[r], pv);
             let nxt_v = next_node(&routes[r], pv);
-            let delta = (inst.d(pre_u, v) + inst.d(v, nxt_u) - inst.d(pre_u, u) - inst.d(u, nxt_u))
-                + (inst.d(pre_v, u) + inst.d(u, nxt_v) - inst.d(pre_v, v) - inst.d(v, nxt_v));
+            let delta = (inst.d(pre_u, v) as i64
+                + inst.d(v, nxt_u) as i64
+                - inst.d(pre_u, u) as i64
+                - inst.d(u, nxt_u) as i64)
+                + (inst.d(pre_v, u) as i64
+                    + inst.d(u, nxt_v) as i64
+                    - inst.d(pre_v, v) as i64
+                    - inst.d(v, nxt_v) as i64);
             if delta < 0 {
                 routes[r].swap(pu, pv);
                 self.sync_route(inst, routes, r);
@@ -589,8 +624,9 @@ impl LocalSearch {
             let pre_u = prev_node(&routes[r], pu);
             let nxt_x = next_node(&routes[r], pu + 1);
             let nxt_v = next_node(&routes[r], pv);
-            let rem = inst.d(pre_u, nxt_x) - inst.d(pre_u, u) - inst.d(x, nxt_x);
-            let d2 = rem + inst.d(v, u) + inst.d(x, nxt_v) - inst.d(v, nxt_v);
+            let rem =
+                inst.d(pre_u, nxt_x) as i64 - inst.d(pre_u, u) as i64 - inst.d(x, nxt_x) as i64;
+            let d2 = rem + inst.d(v, u) as i64 + inst.d(x, nxt_v) as i64 - inst.d(v, nxt_v) as i64;
             if d2 < 0 {
                 routes[r].drain(pu..=pu + 1);
                 let ins = if pu < pv { pv - 1 } else { pv + 1 };
@@ -598,7 +634,7 @@ impl LocalSearch {
                 self.sync_route(inst, routes, r);
                 return true;
             }
-            let d3 = rem + inst.d(v, x) + inst.d(u, nxt_v) - inst.d(v, nxt_v);
+            let d3 = rem + inst.d(v, x) as i64 + inst.d(u, nxt_v) as i64 - inst.d(v, nxt_v) as i64;
             if d3 < 0 {
                 routes[r].drain(pu..=pu + 1);
                 let ins = if pu < pv { pv - 1 } else { pv + 1 };
@@ -622,7 +658,7 @@ impl LocalSearch {
         prev_ss_clock: u64,
     ) -> bool {
         let nr = routes.len();
-        let cap = inst.capacity;
+        let cap = inst.capacity as i64;
         let tau = std::f64::consts::TAU;
 
         self.ss_active.clear();
@@ -695,16 +731,18 @@ impl LocalSearch {
                     let u = routes[r1][p];
                     let pre = prev_node(&routes[r1], p);
                     let nxt = next_node(&routes[r1], p);
-                    self.ss_rem_r1
-                        .push(inst.d(pre, nxt) - inst.d(pre, u) - inst.d(u, nxt));
+                    self.ss_rem_r1.push(
+                        inst.d(pre, nxt) as i64 - inst.d(pre, u) as i64 - inst.d(u, nxt) as i64,
+                    );
                 }
                 self.ss_rem_r2.clear();
                 for p in 0..len2 {
                     let v = routes[r2][p];
                     let pre = prev_node(&routes[r2], p);
                     let nxt = next_node(&routes[r2], p);
-                    self.ss_rem_r2
-                        .push(inst.d(pre, nxt) - inst.d(pre, v) - inst.d(v, nxt));
+                    self.ss_rem_r2.push(
+                        inst.d(pre, nxt) as i64 - inst.d(pre, v) as i64 - inst.d(v, nxt) as i64,
+                    );
                 }
 
                 // Top-3 insertion positions of each u in r1 into r2.
@@ -714,7 +752,7 @@ impl LocalSearch {
                     for k in 0..=len2 {
                         let a = if k == 0 { 0 } else { routes[r2][k - 1] };
                         let b = if k == len2 { 0 } else { routes[r2][k] };
-                        let c = inst.d(a, u) + inst.d(u, b) - inst.d(a, b);
+                        let c = inst.d(a, u) as i64 + inst.d(u, b) as i64 - inst.d(a, b) as i64;
                         self.ss_best_u_in_r2[pu].push(c, k);
                     }
                 }
@@ -725,7 +763,7 @@ impl LocalSearch {
                     for k in 0..=len1 {
                         let a = if k == 0 { 0 } else { routes[r1][k - 1] };
                         let b = if k == len1 { 0 } else { routes[r1][k] };
-                        let c = inst.d(a, v) + inst.d(v, b) - inst.d(a, b);
+                        let c = inst.d(a, v) as i64 + inst.d(v, b) as i64 - inst.d(a, b) as i64;
                         self.ss_best_v_in_r1[pv].push(c, k);
                     }
                 }
@@ -736,7 +774,7 @@ impl LocalSearch {
 
                 for pu in 0..len1 {
                     let u = routes[r1][pu];
-                    let du = inst.demands[u];
+                    let du = inst.demands[u] as i64;
                     let pre_u = prev_node(&routes[r1], pu);
                     let nxt_u = next_node(&routes[r1], pu);
                     let t3_u = self.ss_best_u_in_r2[pu];
@@ -744,7 +782,7 @@ impl LocalSearch {
 
                     for pv in 0..len2 {
                         let v = routes[r2][pv];
-                        let dv = inst.demands[v];
+                        let dv = inst.demands[v] as i64;
                         let d_pen = cap_pen(load1 - du + dv, cap, pen_cap)
                             + cap_pen(load2 - dv + du, cap, pen_cap)
                             - base_pen;
@@ -752,8 +790,9 @@ impl LocalSearch {
                         // Best insertion of u into r2 \ {v}.
                         let pre_v = prev_node(&routes[r2], pv);
                         let nxt_v = next_node(&routes[r2], pv);
-                        let mut ins_u_cost =
-                            inst.d(pre_v, u) + inst.d(u, nxt_v) - inst.d(pre_v, nxt_v);
+                        let mut ins_u_cost = inst.d(pre_v, u) as i64
+                            + inst.d(u, nxt_v) as i64
+                            - inst.d(pre_v, nxt_v) as i64;
                         let mut ins_u_pos = pv;
                         for s in 0..3 {
                             let k = t3_u.idx[s];
@@ -768,8 +807,9 @@ impl LocalSearch {
 
                         // Best insertion of v into r1 \ {u}.
                         let t3_v = self.ss_best_v_in_r1[pv];
-                        let mut ins_v_cost =
-                            inst.d(pre_u, v) + inst.d(v, nxt_u) - inst.d(pre_u, nxt_u);
+                        let mut ins_v_cost = inst.d(pre_u, v) as i64
+                            + inst.d(v, nxt_u) as i64
+                            - inst.d(pre_u, nxt_u) as i64;
                         let mut ins_v_pos = pu;
                         for s in 0..3 {
                             let k = t3_v.idx[s];

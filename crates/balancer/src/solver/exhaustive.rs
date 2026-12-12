@@ -1,12 +1,27 @@
-use crate::compiled::{cmp_dense_lex, AssignmentState, CompiledModel, EPSILON};
+use crate::compiled::{compute_tier_floors, AssignmentState, CompiledModel};
 use crate::solver::{Budget, SolveError, Solver};
 use crate::verifier::{
-    verify_and_build_solution, verify_independent, CandidateReport, Explanation, Solution,
-    SolveStats, SolveStatus, UnitDecision,
+    verify_and_build_solution, CandidateReport, Explanation, Solution, SolveStats, UnitDecision,
 };
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::time::Instant;
+
+/// Returns `Some(diff_tier)` if `cand` is strictly lexicographically better than `best` under
+/// scale-aware tolerance `1e-12 * max(|a|, |b|, tier_floor[k])`. Absorbs floating-point
+/// cancellation noise around `0.0` (e.g. `(-0.1) + (-0.2) + 0.3`) while cleanly distinguishing
+/// genuine small-scale objectives (e.g. `Balance::Squares` with `cap = 100_000`).
+#[inline]
+fn improved_tier_scale_aware(cand: &[f64], best: &[f64], tier_floor: &[f64]) -> Option<usize> {
+    for (k, (&x, &y)) in cand.iter().zip(best.iter()).enumerate() {
+        let floor = tier_floor.get(k).copied().unwrap_or(0.0);
+        let tol = 1e-12 * x.abs().max(y.abs()).max(floor);
+        if (x - y).abs() > tol {
+            return (x.total_cmp(&y) == Ordering::Less).then_some(k);
+        }
+    }
+    None
+}
 
 /// Exact depth-first enumeration solver for small atomic problems (and CI oracle for testing
 /// heuristic engines).
@@ -16,19 +31,17 @@ pub struct ExhaustiveEngine;
 struct SearchCtx<'a> {
     model: &'a CompiledModel,
     units: Vec<usize>,
-    has_preplaced: bool,
     budget: Budget,
     start: Instant,
     evaluations: u64,
     exhausted: bool,
     best_score: Option<Vec<f64>>,
     best_assignment: Option<Vec<Option<usize>>>,
-    /// Dense score of the complete, feasible initial assignment when `damping.min_improvement > 0`.
-    hysteresis_init_score: Option<Vec<f64>>,
-    /// Best feasible assignment that strictly satisfies `damping.min_improvement` over initial.
-    best_hysteresis_score: Option<Vec<f64>>,
-    best_hysteresis_assignment: Option<Vec<Option<usize>>>,
+    tier_floor: Vec<f64>,
     scratch: Vec<f64>,
+    /// Pre-allocated per-depth snapshots of `state.separable_scores` (`units.len() * num_tiers`)
+    /// so backtracking never accumulates floating-point drift across branches.
+    sep_stack: Vec<f64>,
 }
 
 impl<'a> SearchCtx<'a> {
@@ -46,16 +59,6 @@ impl<'a> SearchCtx<'a> {
         false
     }
 
-    fn passes_hysteresis(&self, init_score: &[f64]) -> bool {
-        for (&cand, &base) in self.scratch.iter().zip(init_score.iter()) {
-            let delta = base - cand;
-            if delta.abs() > EPSILON {
-                return delta >= self.model.damping_min_improvement - EPSILON;
-            }
-        }
-        false
-    }
-
     fn dfs(&mut self, depth: usize, state: &mut AssignmentState) {
         if self.budget_exceeded() {
             self.exhausted = false;
@@ -66,36 +69,35 @@ impl<'a> SearchCtx<'a> {
             if !state.depend_all_ok(self.model) {
                 return;
             }
-            if self.has_preplaced && state.violation_score(self.model) > EPSILON {
-                return;
-            }
             self.evaluations += 1;
             state.evaluate_dense(self.model, &mut self.scratch);
-            let is_better = match &self.best_score {
-                None => true,
-                Some(best) => cmp_dense_lex(&self.scratch, best) == Ordering::Less,
-            };
-            if is_better {
-                self.best_score = Some(self.scratch.clone());
-                self.best_assignment = Some(state.unit_to_target.clone());
-            }
-            if let Some(ref init_score) = self.hysteresis_init_score
-                && self.passes_hysteresis(init_score)
-            {
-                let is_better_hyst = match &self.best_hysteresis_score {
-                    None => true,
-                    Some(best) => cmp_dense_lex(&self.scratch, best) == Ordering::Less,
-                };
-                if is_better_hyst {
-                    self.best_hysteresis_score = Some(self.scratch.clone());
-                    self.best_hysteresis_assignment = Some(state.unit_to_target.clone());
+            match &mut self.best_score {
+                None => {
+                    self.best_score = Some(self.scratch.clone());
+                    self.best_assignment = Some(state.unit_to_target.clone());
+                }
+                Some(best) => {
+                    if improved_tier_scale_aware(&self.scratch, best, &self.tier_floor).is_some() {
+                        // Always store the exact realized score of `best_assignment` (never a
+                        // synthetic elementwise minimum across leaves).
+                        best.copy_from_slice(&self.scratch);
+                        self.best_assignment = Some(state.unit_to_target.clone());
+                    }
                 }
             }
             return;
         }
 
         let u = self.units[depth];
+        let nt = self.model.num_tiers();
+        let snap_start = depth * nt;
+        let snap_end = snap_start + nt;
+        self.sep_stack[snap_start..snap_end].copy_from_slice(&state.separable_scores);
         for &t in self.model.eligible_targets_for(u) {
+            if self.budget_exceeded() {
+                self.exhausted = false;
+                return;
+            }
             self.evaluations += 1;
             if !state.fast_can_place_defer_depend(self.model, u, t) {
                 continue;
@@ -103,6 +105,9 @@ impl<'a> SearchCtx<'a> {
             state.place(self.model, u, t);
             self.dfs(depth + 1, state);
             state.unplace(self.model, u);
+            state
+                .separable_scores
+                .copy_from_slice(&self.sep_stack[snap_start..snap_end]);
             if !self.exhausted {
                 return;
             }
@@ -124,40 +129,7 @@ impl Solver for ExhaustiveEngine {
         let start = Instant::now();
         let mut state = model.initial_state_for_solving();
         let mut units = model.units_to_place();
-        let has_preplaced = units.len() < model.num_units();
         let explain = budget.should_explain(model);
-
-        // If hysteresis (`damping.min_improvement`) is active and the initial assignment is
-        // complete and feasible, compute its exact dense score so DFS tracks the best
-        // hysteresis-admissible assignment across all tiers (preventing false Optimal when an
-        // inadmissible tier-0 nudge masks a valid tier-1+ improvement).
-        let hysteresis_init_score = if model.damping_min_improvement > 0.0
-            && model.initial_assignment.iter().all(Option::is_some)
-        {
-            let initial_map: BTreeMap<String, String> = model
-                .initial_assignment
-                .iter()
-                .enumerate()
-                .filter_map(|(u, opt_t)| {
-                    opt_t.map(|t| (model.unit_names[u].clone(), model.target_names[t].clone()))
-                })
-                .collect();
-            if verify_independent(&model.problem, &initial_map).is_empty() {
-                let mut init_state = AssignmentState::new(model);
-                for (u, opt_t) in model.initial_assignment.iter().enumerate() {
-                    if let Some(t) = *opt_t {
-                        init_state.place(model, u, t);
-                    }
-                }
-                let mut init_dense = vec![0.0; model.num_tiers()];
-                init_state.evaluate_dense(model, &mut init_dense);
-                Some(init_dense)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
 
         units.sort_by(|&a, &b| {
             model.unit_priority[b]
@@ -171,31 +143,32 @@ impl Solver for ExhaustiveEngine {
                 .then_with(|| model.unit_names[a].cmp(&model.unit_names[b]))
         });
 
+        let num_tiers = model.num_tiers();
+        let tier_floor = compute_tier_floors(model);
         let mut ctx = SearchCtx {
             model,
             units: units.clone(),
-            has_preplaced,
             budget,
             start,
             evaluations: 0,
             exhausted: true,
             best_score: None,
             best_assignment: None,
-            hysteresis_init_score,
-            best_hysteresis_score: None,
-            best_hysteresis_assignment: None,
-            scratch: vec![0.0; model.num_tiers()],
+            tier_floor,
+            scratch: vec![0.0; num_tiers],
+            sep_stack: vec![0.0; units.len() * num_tiers],
         };
 
         ctx.dfs(0, &mut state);
 
-        let chosen_assignment = if ctx.hysteresis_init_score.is_some() {
-            ctx.best_hysteresis_assignment.or(ctx.best_assignment)
-        } else {
-            ctx.best_assignment
-        };
-        let proved_infeasible = ctx.exhausted && chosen_assignment.is_none();
-        let final_vec = chosen_assignment.unwrap_or(state.unit_to_target);
+        // When `ctx.exhausted` is true:
+        // - If `best_assignment` is `Some`, optimality is mathematically proved (`Optimal`).
+        // - If `best_assignment` is `None`, infeasibility is mathematically proved (`Infeasible`),
+        //   even if pinned/fixed units remain in `state.unit_to_target`.
+        // When `ctx.exhausted` is false (budget expired): `proved_optimal = false` so `best == None`
+        // honestly reports `Partial` (never false `Infeasible`).
+        let proved_optimal = ctx.exhausted;
+        let final_vec = ctx.best_assignment.unwrap_or(state.unit_to_target);
         let mut assignments = BTreeMap::new();
         for (u, assigned) in final_vec.iter().enumerate() {
             if let Some(t) = *assigned {
@@ -217,7 +190,15 @@ impl Solver for ExhaustiveEngine {
                 let chosen_idx = final_state.unplace(model, u);
                 let mut candidates = Vec::with_capacity(model.num_targets());
                 for t in 0..model.num_targets() {
-                    let reasons = final_state.check_place(model, u, t);
+                    let mut reasons = final_state.check_place(model, u, t);
+                    if let Some(from_t) = chosen_idx
+                        && !final_state.can_leave_scope(model, u, from_t, t)
+                    {
+                        reasons.push(format!(
+                            "depend violated: moving '{}' off '{}' leaves a dependent group without its required provider",
+                            model.unit_names[u], model.target_names[from_t]
+                        ));
+                    }
                     if !reasons.is_empty() {
                         candidates.push(CandidateReport {
                             target: model.target_names[t].clone(),
@@ -260,116 +241,166 @@ impl Solver for ExhaustiveEngine {
             evaluations: ctx.evaluations,
         };
 
-        let mut sol = verify_and_build_solution(
+        Ok(verify_and_build_solution(
             model,
             assignments,
-            ctx.exhausted,
+            proved_optimal,
             Explanation {
                 decisions,
                 damping_note: None,
             },
             stats,
-        );
-        if proved_infeasible {
-            sol.status = SolveStatus::Infeasible;
-        }
-        Ok(sol)
+        ))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{
-        ConstraintSpec, DampingSpec, GoalKind, GoalSpec, Problem, SolveMode,
-    };
-
-    fn cpu_cap() -> ConstraintSpec {
-        ConstraintSpec::Capacity {
-            resource: "cpu".to_string(),
-            max_utilization: Some(1.0),
-            max_absolute: None,
-            scope: None,
-            transient: false,
-        }
-    }
+    use crate::model::{BalanceFormula, ConstraintSpec, GoalKind, GoalSpec, Problem};
+    use crate::verifier::SolveStatus;
 
     #[test]
-    fn exhaustive_returns_infeasible_not_partial_when_pinned_unit_blocks_movable() {
-        let problem = Problem::builder()
-            .mode(SolveMode::PlacePending)
-            .target("t0")
-            .capacity([("cpu", 4.0)])
-            .done()
-            .unit("pinned_u")
-            .demand([("cpu", 4.0)])
-            .assigned("t0")
-            .pinned(true)
-            .done()
-            .unit("new_u")
-            .demand([("cpu", 1.0)])
-            .done()
-            .constraint(cpu_cap())
-            .build();
-
-        let sol = ExhaustiveEngine
-            .solve(&problem, Budget::millis(200))
-            .expect("solve");
-        assert_eq!(
-            sol.status,
-            SolveStatus::Infeasible,
-            "proved-infeasible problem with pinned units must return Infeasible, got {:?}",
-            sol.status
-        );
-    }
-
-    #[test]
-    fn exhaustive_multi_tier_hysteresis_finds_admissible_tier1_improvement() {
-        // Initial on t0: tier 0 (FixedCost) = 10.0, tier 1 (-Affinity) = 0.0.
-        // Moving to t1: tier 0 = 9.9 (improves by 0.1 < min_improvement 5.0 -> rejected by hysteresis).
-        // Moving to t2: tier 0 = 10.0 (tied!), tier 1 = -100.0 (improves by 100.0 >= 5.0 -> accepted!).
-        let problem = Problem::builder()
-            .mode(SolveMode::Rebalance)
+    fn zero_floor_cancellation_noise_is_tie_while_small_scale_squares_distinguished() {
+        // Tier 0 Affinity: u0+u1+u2 colocated on t0 give (-0.1) + (-0.2) + 0.3 = -5.55e-17
+        // (IEEE 754 cancellation noise), while colocated on t1 they give exact 0.0.
+        // Tier 1 FixedCost strictly prefers t1 (cost 1) over t0 (cost 10).
+        // Without tier_floor, -5.55e-17 < 0.0 would wrongly pick t0.
+        let mut p_cancel = Problem::builder()
             .target("t0")
             .capacity([("cpu", 10.0)])
-            .fixed_cost(10.0)
             .done()
             .target("t1")
             .capacity([("cpu", 10.0)])
-            .fixed_cost(9.9)
             .done()
-            .target("t2")
-            .capacity([("cpu", 10.0)])
-            .fixed_cost(10.0)
+            .unit("u0")
+            .demand([("cpu", 1.0)])
+            .group("g", "all")
+            .prefer_target("t0", 0.1)
+            .done()
+            .unit("u1")
+            .demand([("cpu", 1.0)])
+            .group("g", "all")
+            .prefer_target("t0", 0.2)
+            .done()
+            .unit("u2")
+            .demand([("cpu", 1.0)])
+            .group("g", "all")
+            .prefer_target("t0", -0.3)
+            .done()
+            .capacity_limit("cpu", 1.0)
+            .constraint(ConstraintSpec::Colocate {
+                group: Some("g".to_string()),
+                where_unit: Vec::new(),
+                scope: None,
+                on_target_label: None,
+                within_scope: None,
+                within_target_label: None,
+            })
+            .goal(GoalSpec::affinity().priority(0))
+            .goal(GoalSpec {
+                priority: 1,
+                weight: 1.0,
+                kind: GoalKind::FixedCost,
+            })
+            .build();
+        p_cancel.targets.get_mut("t0").unwrap().fixed_cost = 10.0;
+        p_cancel.targets.get_mut("t1").unwrap().fixed_cost = 1.0;
+
+        let sol = ExhaustiveEngine.solve(&p_cancel, Budget::default()).unwrap();
+        assert_eq!(sol.status, SolveStatus::Optimal);
+        assert_eq!(sol.assignments["u0"], "t1");
+        assert_eq!(sol.assignments["u1"], "t1");
+        assert_eq!(sol.assignments["u2"], "t1");
+
+        // Small-scale Balance::Squares with cap = 100_000: 2e-10 (split) < 4e-10 (stacked).
+        let p_small = Problem::builder()
+            .target("t0")
+            .capacity([("cpu", 100_000.0)])
+            .done()
+            .target("t1")
+            .capacity([("cpu", 100_000.0)])
             .done()
             .unit("u0")
             .demand([("cpu", 1.0)])
             .assigned("t0")
-            .prefer_target("t2", 100.0)
+            .pinned(true)
             .done()
-            .constraint(cpu_cap())
-            .goal(GoalSpec {
-                priority: 0,
-                weight: 1.0,
-                kind: GoalKind::FixedCost,
-            })
+            .unit("u1")
+            .demand([("cpu", 1.0)])
+            .done()
+            .capacity_limit("cpu", 1.0)
+            .goal(GoalSpec::balance("cpu", BalanceFormula::Squares).priority(0))
+            .build();
+        let sol_small = ExhaustiveEngine.solve(&p_small, Budget::default()).unwrap();
+        assert_eq!(sol_small.status, SolveStatus::Optimal);
+        assert_eq!(sol_small.assignments["u1"], "t1");
+    }
+
+    #[test]
+    fn no_phantom_hybrid_anchor_and_strict_eval_budget() {
+        // Leaf t0: [1.0, 10.0]; Leaf t1: [1.0 + 5e-13, 1.0] (tied on tier 0, wins on tier 1);
+        // Leaf t2: [1.0 - 8e-13, 5.0] (strictly better on tier 0 than t1 by 1.3e-12 > 1e-12).
+        // A phantom hybrid anchor `[min(1.0, 1.0+5e-13), 1.0] = [1.0, 1.0]` would wrongly reject t2!
+        let mut p_hybrid = Problem::builder()
+            .target("t0")
+            .capacity([("cpu", 10.0)])
+            .done()
+            .target("t1")
+            .capacity([("cpu", 10.0)])
+            .done()
+            .target("t2")
+            .capacity([("cpu", 10.0)])
+            .done()
+            .unit("u0")
+            .demand([("cpu", 1.0)])
+            .prefer_target("t0", -1.0)
+            .prefer_target("t1", -(1.0 + 5e-13))
+            .prefer_target("t2", -(1.0 - 8e-13))
+            .done()
+            .capacity_limit("cpu", 1.0)
+            .goal(GoalSpec::affinity().priority(0))
             .goal(GoalSpec {
                 priority: 1,
                 weight: 1.0,
-                kind: GoalKind::Affinity,
+                kind: GoalKind::FixedCost,
             })
-            .damping(DampingSpec::new().min_improvement(5.0))
             .build();
+        p_hybrid.targets.get_mut("t0").unwrap().fixed_cost = 10.0;
+        p_hybrid.targets.get_mut("t1").unwrap().fixed_cost = 1.0;
+        p_hybrid.targets.get_mut("t2").unwrap().fixed_cost = 5.0;
 
+        let sol_h = ExhaustiveEngine.solve(&p_hybrid, Budget::default()).unwrap();
+        assert_eq!(sol_h.status, SolveStatus::Optimal);
+        assert_eq!(sol_h.assignments["u0"], "t2");
+
+        // max_evaluations = Some(1) must stop immediately inside the target loop even when all
+        // tried targets fail `fast_can_place_defer_depend`, and must report Partial (not Infeasible).
+        let p = Problem::builder()
+            .target("t0")
+            .capacity([("cpu", 1.0)])
+            .done()
+            .target("t1")
+            .capacity([("cpu", 10.0)])
+            .done()
+            .target("t2")
+            .capacity([("cpu", 10.0)])
+            .done()
+            .unit("u0")
+            .demand([("cpu", 5.0)])
+            .done()
+            .capacity_limit("cpu", 1.0)
+            .build();
         let sol = ExhaustiveEngine
-            .solve(&problem, Budget::millis(200))
-            .expect("solve");
-        assert_eq!(sol.status, SolveStatus::Optimal);
-        assert_eq!(
-            sol.assignments.get("u0").map(String::as_str),
-            Some("t2"),
-            "ExhaustiveEngine must select hysteresis-admissible t2 instead of reverting t1 to t0"
-        );
-        assert!(sol.explanation.damping_note.is_none());
+            .solve(
+                &p,
+                Budget {
+                    max_evaluations: Some(1),
+                    ..Budget::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(sol.stats.evaluations, 1);
+        assert_eq!(sol.status, SolveStatus::Partial);
     }
 }

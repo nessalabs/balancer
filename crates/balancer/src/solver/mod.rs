@@ -80,16 +80,20 @@ pub trait Solver: Send + Sync {
 /// High-level solver presets combining engine selection and search depth for common workloads.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum SolverPreset {
-    /// Balanced general-purpose default: `LocalSearchEngine` with LAHC + LNS, automatically
-    /// switching to zero-copy `PopEngine` sharding on huge fleets (> 20,000 units).
+    /// General-purpose default: `LocalSearchEngine` with LAHC + LNS, switching to `PopEngine`
+    /// sharding on large fleets (`units > 20_000 && targets >= 32`; `PopEngine` automatically
+    /// delegates back to `LocalSearchEngine` when cross-shard constraints are present).
     #[default]
     BalancedStable,
-    /// Lowest latency placement: `GreedyEngine` (or zero-copy `PopEngine` on huge fleets).
+    /// Low-latency placement: `GreedyEngine` on small/medium fleets, switching to `PopEngine`
+    /// sharding on large fleets (`units > 10_000 && targets >= 32`).
     FastPlace,
-    /// Maximum packing/optimality quality: `LocalSearchEngine` deep search with 3-way cycle swaps,
-    /// 2-for-1 swaps, and extended LAHC/LNS depth to close tight packing gaps.
+    /// Deeper packing search: `LocalSearchEngine` with `deep_search = true` (3-way cycle swaps,
+    /// 2-for-1 swaps, and extended LAHC/LNS depth for tight packing instances).
     TightPack,
-    /// Safe maintenance & minimal-churn evacuation under `Drain` and `MaxChurn` constraints.
+    /// Maintenance and churn-bounded rebalancing: runs `LocalSearchEngine` directly on the full
+    /// fleet without `PopEngine` sharding, keeping global `Drain` and `MaxChurn` constraints intact
+    /// regardless of fleet size.
     DrainSafely,
 }
 

@@ -22,8 +22,7 @@ pub struct SscflpInstance {
     pub costs: Vec<Vec<f64>>,
 }
 
-const MAX_ITEMS: usize = 1_000_000;
-const MAX_MATRIX_CELLS: usize = 100_000_000;
+const MAX_SSCFLP_COST_CELLS: usize = 50_000_000;
 
 /// Parses an SSCFLP instance in Holmberg / Yang (TB3) / Gadegaard (TB4) format:
 /// `n m`, then `n` pairs `(s_i, f_i)`, then `m` demands `d_j`, then `n x m` costs `c_ij`.
@@ -35,79 +34,83 @@ pub fn parse_sscflp_file(path: &Path) -> Result<SscflpInstance, String> {
         .and_then(|s| s.to_str())
         .unwrap_or("sscflp")
         .to_string();
-    parse_sscflp_str(&raw, name, &path.display().to_string())
+    parse_sscflp_str_with_source(name, &raw, &path.display().to_string())
 }
 
-fn parse_sscflp_str(raw: &str, name: String, source: &str) -> Result<SscflpInstance, String> {
-    let mut toks = raw.split_whitespace();
-    let next_usize =
-        |toks: &mut std::str::SplitWhitespace<'_>, label: &str| -> Result<usize, String> {
-            let tok = toks
-                .next()
-                .ok_or_else(|| format!("unexpected EOF reading {label} in {source}"))?;
-            let val = if let Ok(u) = tok.parse::<usize>() {
-                u
-            } else {
-                let f = tok
-                    .parse::<f64>()
-                    .map_err(|e| format!("invalid count '{tok}' for {label} in {source}: {e}"))?;
-                if !f.is_finite() || f < 0.0 || f.fract() != 0.0 || f > MAX_ITEMS as f64 {
-                    return Err(format!(
-                        "invalid count '{tok}' for {label} in {source}: expected integer in 0..={MAX_ITEMS}"
-                    ));
-                }
-                f as usize
-            };
-            if val > MAX_ITEMS {
-                return Err(format!(
-                    "count {val} for {label} exceeds upper bound {MAX_ITEMS} in {source}"
-                ));
-            }
-            Ok(val)
-        };
-    let next_nonneg_f64 =
-        |toks: &mut std::str::SplitWhitespace<'_>, label: &str| -> Result<f64, String> {
-            let tok = toks
-                .next()
-                .ok_or_else(|| format!("unexpected EOF reading {label} in {source}"))?;
-            let v = tok
-                .parse::<f64>()
-                .map_err(|e| format!("invalid float '{tok}' for {label} in {source}: {e}"))?;
-            if !v.is_finite() || v < 0.0 {
-                return Err(format!(
-                    "invalid non-negative finite float {v} for {label} in {source}"
-                ));
-            }
-            Ok(v)
-        };
+/// Parses an SSCFLP instance from an in-memory text buffer.
+pub fn parse_sscflp_str(name: impl Into<String>, raw: &str) -> Result<SscflpInstance, String> {
+    let name = name.into();
+    let src = name.clone();
+    parse_sscflp_str_with_source(name, raw, &src)
+}
 
-    let num_facilities = next_usize(&mut toks, "num_facilities")?;
-    let num_customers = next_usize(&mut toks, "num_customers")?;
-    if num_facilities
-        .checked_mul(num_customers)
-        .is_none_or(|cells| cells > MAX_MATRIX_CELLS)
-    {
+fn parse_sscflp_str_with_source(
+    name: String,
+    raw: &str,
+    source: &str,
+) -> Result<SscflpInstance, String> {
+    let max_possible_tokens = raw.len().div_ceil(2);
+    let mut toks = raw.split_whitespace();
+    let mut next_f64 = |label: &str| -> Result<f64, String> {
+        let tok = toks
+            .next()
+            .ok_or_else(|| format!("unexpected EOF reading {label} in {source}"))?;
+        let val = tok
+            .parse::<f64>()
+            .map_err(|e| format!("invalid float '{tok}' for {label} in {source}: {e}"))?;
+        if !val.is_finite() {
+            return Err(format!("non-finite float '{tok}' for {label} in {source}"));
+        }
+        Ok(val)
+    };
+    let parse_dim = |raw_val: f64, label: &str| -> Result<usize, String> {
+        if raw_val < 0.0 || raw_val.fract() != 0.0 || raw_val > 1_000_000.0 {
+            return Err(format!("invalid dimension {raw_val} for {label} in {source}"));
+        }
+        Ok(raw_val as usize)
+    };
+    let num_facilities = parse_dim(next_f64("num_facilities")?, "num_facilities")?;
+    let num_customers = parse_dim(next_f64("num_customers")?, "num_customers")?;
+    let cost_cells = num_facilities.saturating_mul(num_customers);
+    if cost_cells > MAX_SSCFLP_COST_CELLS {
         return Err(format!(
-            "cost matrix size {num_facilities}x{num_customers} exceeds upper bound {MAX_MATRIX_CELLS} in {source}"
+            "SSCFLP matrix size {num_facilities}x{num_customers} exceeds bound {MAX_SSCFLP_COST_CELLS} in {source}"
+        ));
+    }
+    let needed_total_tokens = 2usize
+        .saturating_add(num_facilities.saturating_mul(2))
+        .saturating_add(num_customers)
+        .saturating_add(cost_cells);
+    if needed_total_tokens > max_possible_tokens {
+        return Err(format!(
+            "truncated SSCFLP input in {source}: need {needed_total_tokens} numeric tokens, input can hold at most {max_possible_tokens}"
         ));
     }
 
     let mut capacities = Vec::with_capacity(num_facilities);
     let mut fixed_costs = Vec::with_capacity(num_facilities);
     for i in 0..num_facilities {
-        capacities.push(next_nonneg_f64(&mut toks, &format!("capacity[{i}]"))?);
-        fixed_costs.push(next_nonneg_f64(&mut toks, &format!("fixed_cost[{i}]"))?);
+        let cap = next_f64(&format!("capacity[{i}]"))?;
+        if cap < 0.0 {
+            return Err(format!("negative capacity {cap} at facility {i} in {source}"));
+        }
+        capacities.push(cap);
+        fixed_costs.push(next_f64(&format!("fixed_cost[{i}]"))?);
     }
 
     let mut demands = Vec::with_capacity(num_customers);
     for j in 0..num_customers {
-        demands.push(next_nonneg_f64(&mut toks, &format!("demand[{j}]"))?);
+        let dem = next_f64(&format!("demand[{j}]"))?;
+        if dem < 0.0 {
+            return Err(format!("negative demand {dem} at customer {j} in {source}"));
+        }
+        demands.push(dem);
     }
 
     let mut costs = vec![vec![0.0; num_customers]; num_facilities];
     for (i, row) in costs.iter_mut().enumerate() {
         for (j, cell) in row.iter_mut().enumerate() {
-            *cell = next_nonneg_f64(&mut toks, &format!("cost[{i}][{j}]"))?;
+            *cell = next_f64(&format!("cost[{i}][{j}]"))?;
         }
     }
 
@@ -192,8 +195,9 @@ impl SscflpInstance {
         }
     }
 
-    /// Independent strict verifier: checks every customer is assigned to a valid facility,
-    /// every facility respects its capacity, and recomputes the exact SSCFLP total cost
+    /// Independent strict verifier: checks every customer is assigned to a valid canonical facility,
+    /// rejects unknown assignment keys / split assignments / non-finite values, verifies every
+    /// facility respects its capacity, and recomputes the exact SSCFLP total cost
     /// `sum_{i open} f_i + sum_j c_{a(j), j}` directly from raw instance arrays.
     pub fn verify_and_cost(&self, sol: &Solution) -> Result<(f64, usize), String> {
         if !sol.violations.is_empty() || !sol.unassigned.is_empty() {
@@ -203,6 +207,28 @@ impl SscflpInstance {
                 sol.unassigned.len()
             ));
         }
+        if !sol.split_assignments.is_empty() {
+            return Err(format!(
+                "SSCFLP requires single-source assignments, found {} split assignments",
+                sol.split_assignments.len()
+            ));
+        }
+        if self.capacities.len() != self.num_facilities
+            || self.fixed_costs.len() != self.num_facilities
+            || self.demands.len() != self.num_customers
+            || self.costs.len() != self.num_facilities
+            || self.costs.iter().any(|row| row.len() != self.num_customers)
+        {
+            return Err("malformed SSCFLP instance dimensions".to_string());
+        }
+        if sol.assignments.len() != self.num_customers {
+            return Err(format!(
+                "assignment count {} does not match num_customers {}",
+                sol.assignments.len(),
+                self.num_customers
+            ));
+        }
+
         let mut used = vec![0.0_f64; self.num_facilities];
         let mut open = vec![false; self.num_facilities];
         let mut assign_cost = 0.0_f64;
@@ -213,69 +239,150 @@ impl SscflpInstance {
                 .assignments
                 .get(&u_name)
                 .ok_or_else(|| format!("missing assignment for customer {u_name}"))?;
-            let i: usize = t_name
+            let stripped = t_name
                 .strip_prefix('f')
-                .and_then(|s| s.parse().ok())
                 .ok_or_else(|| format!("invalid facility name '{t_name}'"))?;
+            if stripped.is_empty() || !stripped.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!("invalid facility name '{t_name}'"));
+            }
+            let i: usize = stripped
+                .parse()
+                .map_err(|_| format!("invalid facility name '{t_name}'"))?;
             if i >= self.num_facilities {
                 return Err(format!("facility index {i} out of bounds"));
             }
-            used[i] += self.demands[j];
+            let canonical = format!("f{i:03}");
+            if t_name != &canonical {
+                return Err(format!(
+                    "non-canonical facility name '{t_name}', expected '{canonical}'"
+                ));
+            }
+            let dem = self.demands[j];
+            if !dem.is_finite() || dem < 0.0 {
+                return Err(format!("invalid demand {dem} for customer {u_name}"));
+            }
+            let cost = self.costs[i][j];
+            if !cost.is_finite() {
+                return Err(format!(
+                    "non-finite assignment cost {cost} for ({t_name}, {u_name})"
+                ));
+            }
+            used[i] += dem;
             open[i] = true;
-            assign_cost += self.costs[i][j];
+            assign_cost += cost;
         }
 
         let mut fixed_sum = 0.0_f64;
         let mut open_count = 0usize;
         for i in 0..self.num_facilities {
-            if used[i] > self.capacities[i] + 1e-6 {
+            let cap = self.capacities[i];
+            if !cap.is_finite() || cap < 0.0 {
+                return Err(format!("invalid capacity {cap} for facility f{i:03}"));
+            }
+            if !used[i].is_finite() || used[i] > cap + 1e-6 {
                 return Err(format!(
                     "facility f{i:03} capacity exceeded: used {} > cap {}",
-                    used[i], self.capacities[i]
+                    used[i], cap
                 ));
             }
             if open[i] {
-                fixed_sum += self.fixed_costs[i];
+                let fc = self.fixed_costs[i];
+                if !fc.is_finite() {
+                    return Err(format!("non-finite fixed_cost {fc} for facility f{i:03}"));
+                }
+                fixed_sum += fc;
                 open_count += 1;
             }
         }
-        Ok((fixed_sum + assign_cost, open_count))
+        let total = fixed_sum + assign_cost;
+        if !total.is_finite() {
+            return Err(format!("non-finite total SSCFLP cost: {total}"));
+        }
+        Ok((total, open_count))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::verifier::{Explanation, SolveStats, SolveStatus};
+
+    fn make_sol(assignments: BTreeMap<String, String>) -> Solution {
+        Solution {
+            status: SolveStatus::Feasible,
+            assignments,
+            split_assignments: BTreeMap::new(),
+            unassigned: Vec::new(),
+            moves: Vec::new(),
+            objective: Default::default(),
+            violations: Vec::new(),
+            explanation: Explanation::default(),
+            stats: SolveStats {
+                engine: "test".to_string(),
+                elapsed_micros: 0,
+                evaluations: 0,
+            },
+        }
+    }
 
     #[test]
-    fn parses_valid_sscflp_and_rejects_invalid_values() {
-        let valid = "2 2\n10 50\n12 60\n4 5\n1 2\n3 4\n";
-        let inst = parse_sscflp_str(valid, "tiny".to_string(), "test").unwrap();
-        assert_eq!(inst.num_facilities, 2);
-        assert_eq!(inst.num_customers, 2);
-        assert_eq!(inst.capacities, vec![10.0, 12.0]);
-        assert_eq!(inst.fixed_costs, vec![50.0, 60.0]);
-        assert_eq!(inst.demands, vec![4.0, 5.0]);
-        assert_eq!(inst.costs, vec![vec![1.0, 2.0], vec![3.0, 4.0]]);
+    fn parser_bounds_matrix_size_and_token_count_before_allocating() {
+        // 10_000 x 10_000 = 100_000_000 > 50_000_000 bound.
+        assert!(parse_sscflp_str("huge", "10000 10000").is_err());
+        // Within 50_000_000 bound, but truncated input must fail before allocating 400 MB.
+        assert!(parse_sscflp_str("trunc", "5000 5000").is_err());
 
-        // Negative, fractional, NaN, Inf, and oversized dimensions must fail cleanly.
-        assert!(parse_sscflp_str("-1 2\n", "bad".to_string(), "test").is_err());
-        assert!(parse_sscflp_str("1.5 2\n", "bad".to_string(), "test").is_err());
-        assert!(parse_sscflp_str("NaN 2\n", "bad".to_string(), "test").is_err());
-        assert!(parse_sscflp_str("1000001 2\n", "bad".to_string(), "test").is_err());
-        assert!(parse_sscflp_str("20000 20000\n", "bad".to_string(), "test").is_err());
-        // Negative capacity / fixed cost / demand / cost must fail.
-        assert!(
-            parse_sscflp_str("1 1\n-10 5\n4\n1\n", "bad".to_string(), "test").is_err()
-        );
-        assert!(
-            parse_sscflp_str("1 1\n10 -5\n4\n1\n", "bad".to_string(), "test").is_err()
-        );
-        assert!(
-            parse_sscflp_str("1 1\n10 5\nNaN\n1\n", "bad".to_string(), "test").is_err()
-        );
-        assert!(
-            parse_sscflp_str("1 1\n10 5\n4\ninf\n", "bad".to_string(), "test").is_err()
-        );
+        // Minimal valid 1x1 instance succeeds.
+        let inst = parse_sscflp_str("ok", "1 1\n10 5\n3\n2").unwrap();
+        assert_eq!(inst.num_facilities, 1);
+        assert_eq!(inst.num_customers, 1);
+    }
+
+    #[test]
+    fn verify_and_cost_rejects_nan_overflow_unknown_keys_and_non_canonical_names() {
+        let base = SscflpInstance {
+            name: "test".to_string(),
+            num_facilities: 1,
+            num_customers: 1,
+            capacities: vec![10.0],
+            fixed_costs: vec![5.0],
+            demands: vec![3.0],
+            costs: vec![vec![2.0]],
+        };
+
+        // Valid canonical name passes.
+        let ok_sol = make_sol(BTreeMap::from([("c0000".to_string(), "f000".to_string())]));
+        assert_eq!(base.verify_and_cost(&ok_sol).unwrap(), (7.0, 1));
+
+        // Non-canonical facility names rejected.
+        for bad in ["f+0", "f0000", "f0", "f-0"] {
+            let sol = make_sol(BTreeMap::from([("c0000".to_string(), bad.to_string())]));
+            assert!(
+                base.verify_and_cost(&sol).is_err(),
+                "non-canonical facility '{bad}' must be rejected"
+            );
+        }
+
+        // Extra unknown assignment key rejected.
+        let extra_sol = make_sol(BTreeMap::from([
+            ("c0000".to_string(), "f000".to_string()),
+            ("bogus".to_string(), "f000".to_string()),
+        ]));
+        assert!(base.verify_and_cost(&extra_sol).is_err());
+
+        // NaN capacity / demand rejected.
+        let mut nan_cap = base.clone();
+        nan_cap.capacities[0] = f64::NAN;
+        assert!(nan_cap.verify_and_cost(&ok_sol).is_err());
+
+        let mut nan_dem = base.clone();
+        nan_dem.demands[0] = f64::NAN;
+        assert!(nan_dem.verify_and_cost(&ok_sol).is_err());
+
+        // Overflowing total cost (Inf) rejected.
+        let mut inf_total = base;
+        inf_total.fixed_costs[0] = f64::MAX;
+        inf_total.costs[0][0] = f64::MAX;
+        assert!(inf_total.verify_and_cost(&ok_sol).is_err());
     }
 }

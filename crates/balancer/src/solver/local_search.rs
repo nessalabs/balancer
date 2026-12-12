@@ -1,5 +1,5 @@
 use crate::compiled::{
-    cmp_dense_lex, AssignmentState, CompiledConstraint, CompiledModel, EPSILON,
+    cmp_dense_lex, AssignmentState, CompiledConstraint, CompiledGoalKind, CompiledModel, EPSILON,
 };
 use crate::model::SolveMode;
 use crate::solver::dual_field::{self, DualField};
@@ -52,49 +52,12 @@ impl LocalSearchEngine {
     ) -> Result<Solution, SolveError> {
         let start = Instant::now();
         let movable = model.units_to_place();
+        let mut is_movable = vec![false; model.num_units()];
+        for &u in &movable {
+            is_movable[u] = true;
+        }
         let num_tiers = model.num_tiers();
         let mut evaluations: u64 = 0;
-
-        // Check if we can start directly from initial_assignment (in Rebalance mode when all
-        // units already have an initial target — preserves MaxChurn budget for best moves!).
-        let all_initially_assigned = model.initial_assignment.iter().all(Option::is_some);
-        let mut state = if model.mode == SolveMode::Rebalance && all_initially_assigned {
-            let mut s = AssignmentState::new(model);
-            for u in 0..model.num_units() {
-                if let Some(t) = model.initial_assignment[u] {
-                    s.place(model, u, t);
-                }
-            }
-            s
-        } else {
-            let mut s = model.initial_state_for_solving();
-            let (seed_evals, _, _) = GreedyEngine::seed_state_with_budget(
-                model,
-                &mut s,
-                movable.clone(),
-                false,
-                Some(&budget),
-                Some(start),
-            );
-            evaluations += seed_evals;
-            s
-        };
-
-        let mut rng = SplitMix64(budget.seed.wrapping_add(0x517c_c1b7_2722_0a95));
-        let mut cur_score = vec![0.0; num_tiers];
-        let mut cand_score = vec![0.0; num_tiers];
-        let mut best_score = vec![0.0; num_tiers];
-        let mut delta_buf = vec![0.0; num_tiers];
-        state.evaluate_dense(model, &mut cur_score);
-
-        // Detect small MaxChurn budget for exact best-improvement 1-move selection.
-        let small_churn_cap = model.constraints.iter().find_map(|c| match c {
-            CompiledConstraint::MaxChurn {
-                max_total_moves: Some(k),
-                ..
-            } if *k <= 8 => Some(*k),
-            _ => None,
-        });
 
         let time_exceeded = |evals: u64| -> bool {
             if let Some(max_e) = budget.max_evaluations
@@ -109,6 +72,102 @@ impl LocalSearchEngine {
             }
             false
         };
+
+        // Check whether any active constraint or goal couples movable units to
+        // `initial_assignment` (pinned/cooldown units are always preserved by
+        // `initial_state_for_solving()`).
+        let has_initial_coupling = !model.churn_constraints.is_empty()
+            || model.damping_min_improvement > 0.0
+            || model.constraints.iter().any(|c| {
+                matches!(
+                    c,
+                    CompiledConstraint::Capacity {
+                        transient: true,
+                        ..
+                    }
+                )
+            })
+            || model.goals.iter().any(|g| {
+                g.weight > 0.0
+                    && matches!(
+                        g.kind,
+                        CompiledGoalKind::MinimizeMovement
+                            | CompiledGoalKind::MovedResource { .. }
+                            | CompiledGoalKind::DampingMoveCost { .. }
+                    )
+            });
+
+        // Start directly from `initial_assignment` in Rebalance mode when all units are already
+        // assigned AND either the initial state is already feasible or the model couples movable
+        // units to `initial_assignment` (MaxChurn / movement / damping / transient capacity).
+        // When `initial_assignment` starts infeasible with no such coupling, seed a clean starting
+        // placement via Greedy instead of burning budget repairing a broken initial state.
+        let all_initially_assigned = model.initial_assignment.iter().all(Option::is_some);
+        let (mut state, mut cur_viol) = if model.mode == SolveMode::Rebalance
+            && all_initially_assigned
+        {
+            let mut s = AssignmentState::new(model);
+            for u in 0..model.num_units() {
+                if let Some(t) = model.initial_assignment[u] {
+                    s.place(model, u, t);
+                }
+            }
+            let init_viol = s.violation_score(model);
+            if !has_initial_coupling && init_viol > EPSILON && !time_exceeded(evaluations) {
+                let mut g = model.initial_state_for_solving();
+                let (seed_evals, _, budget_hit) = GreedyEngine::seed_state_with_budget(
+                    model,
+                    &mut g,
+                    movable.clone(),
+                    false,
+                    Some(&budget),
+                    Some(start),
+                );
+                evaluations += seed_evals;
+                let g_viol = g.violation_score(model);
+                let g_placed = movable.iter().filter(|&&u| g.is_unit_placed(u)).count();
+                if !budget_hit || (g_viol <= EPSILON && g_placed == movable.len()) {
+                    (g, g_viol)
+                } else {
+                    (s, init_viol)
+                }
+            } else {
+                (s, init_viol)
+            }
+        } else {
+            let mut s = model.initial_state_for_solving();
+            let (seed_evals, _, _) = GreedyEngine::seed_state_with_budget(
+                model,
+                &mut s,
+                movable.clone(),
+                false,
+                Some(&budget),
+                Some(start),
+            );
+            evaluations += seed_evals;
+            let v = s.violation_score(model);
+            (s, v)
+        };
+
+        let mut rng = SplitMix64(budget.seed.wrapping_add(0x517c_c1b7_2722_0a95));
+        let mut cur_score = vec![0.0; num_tiers];
+        let mut cand_score = vec![0.0; num_tiers];
+        let mut best_score = vec![0.0; num_tiers];
+        let mut delta_buf = vec![0.0; num_tiers];
+        state.evaluate_dense(model, &mut cur_score);
+
+        // Detect small MaxChurn budget for exact best-improvement 1-move prefix selection.
+        let small_churn_cap = model
+            .constraints
+            .iter()
+            .filter_map(|c| match c {
+                CompiledConstraint::MaxChurn {
+                    max_total_moves: Some(k),
+                    ..
+                } if *k <= 8 => Some(*k),
+                _ => None,
+            })
+            .min();
 
         // Phase A0: If greedy seeding left movable units unassigned (tight capacity packing),
         // force-place them onto lowest-violation targets and attempt Tier `-1` feasibility repair.
@@ -126,12 +185,40 @@ impl LocalSearchEngine {
         let globally_plausible = if !unplaced_movable.is_empty() && model.unit_target_demand.is_none()
         {
             let nr = model.num_resources();
+            let nt = model.num_targets();
+            let mut constrained = vec![false; nr];
+            let mut eff_lim = vec![f64::INFINITY; nt * nr];
+            for c in &model.constraints {
+                if let CompiledConstraint::Capacity {
+                    resource_idx,
+                    scope_key: None,
+                    target_limits,
+                    ..
+                } = c
+                {
+                    let r = *resource_idx;
+                    constrained[r] = true;
+                    for (t, &lim) in target_limits.iter().enumerate() {
+                        let slot = t * nr + r;
+                        eff_lim[slot] = eff_lim[slot].min(lim);
+                    }
+                }
+            }
             (0..nr).all(|r| {
-                let total_cap: f64 = (0..model.num_targets())
+                if !constrained[r] {
+                    return true;
+                }
+                let total_cap: f64 = (0..nt)
                     .filter(|&t| !model.drained[t])
-                    .map(|t| model.target_capacity[t * nr + r])
+                    .map(|t| eff_lim[t * nr + r])
                     .sum();
                 let total_dem: f64 = (0..model.num_units())
+                    .filter(|&u| {
+                        state.unit_to_target[u].is_some_and(|t| !model.drained[t])
+                            || state.unit_splits.contains_key(&u)
+                            || (state.unit_to_target[u].is_none()
+                                && !model.eligible_targets_for(u).is_empty())
+                    })
                     .map(|u| model.unit_demand[u * nr + r])
                     .sum();
                 total_dem <= total_cap + EPSILON
@@ -139,10 +226,25 @@ impl LocalSearchEngine {
         } else {
             true
         };
-        let only_cap_quota_drain = model.constraints.iter().all(|c| match c {
-            CompiledConstraint::Capacity { scope_key, .. } => scope_key.is_none(),
-            CompiledConstraint::Quota { .. } | CompiledConstraint::Drain { .. } => true,
-            _ => false,
+        let fast_delta_viol = model.constraints.iter().all(|c| {
+            matches!(
+                c,
+                CompiledConstraint::Capacity { .. }
+                    | CompiledConstraint::Quota { .. }
+                    | CompiledConstraint::Drain { .. }
+                    | CompiledConstraint::Spread { .. }
+                    | CompiledConstraint::MaxChurn { .. }
+                    | CompiledConstraint::MaxDistinctGroups { .. }
+            )
+        });
+        let has_min_scopes = model.constraints.iter().any(|c| {
+            matches!(
+                c,
+                CompiledConstraint::Spread {
+                    min_scopes: Some(_),
+                    ..
+                }
+            )
         });
         let fallback_partial: Option<AssignmentState> = if !unplaced_movable.is_empty()
             && globally_plausible
@@ -151,17 +253,17 @@ impl LocalSearchEngine {
         {
             let snapshot = state.clone();
             let mut timed_out = false;
-            for (u_idx, &u) in unplaced_movable.iter().enumerate() {
-                if (u_idx & 63) == 0 && time_exceeded(evaluations) {
+            for &u in &unplaced_movable {
+                if time_exceeded(evaluations) {
                     timed_out = true;
                     break;
                 }
                 let elig = model.eligible_targets_for(u);
                 let mut best_t = elig[0];
                 let mut best_v = f64::INFINITY;
-                if only_cap_quota_drain {
-                    for (t_i, &t) in elig.iter().enumerate() {
-                        if (t_i & 255) == 0 && time_exceeded(evaluations) {
+                if fast_delta_viol {
+                    for &t in elig {
+                        if time_exceeded(evaluations) {
                             timed_out = true;
                             break;
                         }
@@ -202,19 +304,32 @@ impl LocalSearchEngine {
         } else {
             None
         };
+        if fallback_partial.is_some() {
+            state.evaluate_dense(model, &mut cur_score);
+            cur_viol = state.violation_score(model);
+        }
 
         // Phase A: Tier `-1` violation repair (objective-aware 1-move/2-swap over both atomic and
         // split units, with stall-triggered splittable rescue).
-        let mut cur_viol = state.violation_score(model);
         if cur_viol > EPSILON && !movable.is_empty() {
             let mut best_viol = cur_viol;
             let mut best_viol_score = cur_score.clone();
-            let mut best_viol_state = state.clone();
+            let mut best_viol_state: Option<AssignmentState> = None;
+            let mut best_is_current = true;
             let v_hist_len = 64usize;
             let mut v_hist = vec![cur_viol; v_hist_len];
             let mut v_step = 0usize;
-            let allow_neutral_lahc = fallback_partial.is_some();
-            let max_repair_passes = if allow_neutral_lahc { 120 } else { 16 };
+            let allow_neutral_lahc = fallback_partial.is_some() || movable.len() <= 2_000;
+            let allow_equal_viol_obj = model.churn_constraints.is_empty();
+            let mut strict_repair_stalled = false;
+            let mut accepted_since_reconcile = 0usize;
+            let max_repair_passes = if fallback_partial.is_some() {
+                120
+            } else if movable.len() <= 2_000 {
+                48
+            } else {
+                16
+            };
             let mut best_cand_score = vec![f64::INFINITY; num_tiers];
 
             for pass in 0..max_repair_passes {
@@ -248,12 +363,21 @@ impl LocalSearchEngine {
                     }
                     let base_viol = if let Some(ft) = from_t {
                         state.unplace(model, u);
-                        if only_cap_quota_drain {
-                            (cur_viol - state.delta_violation_place(model, u, ft)).max(0.0)
+                        if fast_delta_viol {
+                            let rm_dv = state.delta_violation_place(model, u, ft);
+                            if !has_min_scopes
+                                && movable.len() > 2_000
+                                && !strict_repair_stalled
+                                && rm_dv <= EPSILON
+                            {
+                                state.place(model, u, ft);
+                                continue;
+                            }
+                            (cur_viol - rm_dv).max(0.0)
                         } else {
                             0.0
                         }
-                    } else if only_cap_quota_drain {
+                    } else if fast_delta_viol {
                         state.violation_score(model)
                     } else {
                         0.0
@@ -275,7 +399,7 @@ impl LocalSearchEngine {
                             return;
                         }
                         *evaluations += 1;
-                        if only_cap_quota_drain {
+                        if fast_delta_viol {
                             let v = base_viol + state.delta_violation_place(model, u, t);
                             if v < *best_v - EPSILON {
                                 if model.has_non_separable_goals {
@@ -342,6 +466,21 @@ impl LocalSearchEngine {
                             );
                         }
                     } else {
+                        if let Some(init_t) = model.initial_assignment[u]
+                            && Some(init_t) != from_t
+                            && model.is_statically_eligible(u, init_t)
+                        {
+                            eval_cand(
+                                init_t,
+                                &mut state,
+                                &mut best_v,
+                                &mut best_t,
+                                &mut best_cand_score,
+                                &mut cand_score,
+                                &mut delta_buf,
+                                &mut evaluations,
+                            );
+                        }
                         if let Some(ref parts) = old_parts {
                             for &(pt, _) in parts {
                                 if model.is_statically_eligible(u, pt) {
@@ -374,36 +513,56 @@ impl LocalSearchEngine {
                     }
 
                     let h_idx = v_step % v_hist_len;
-                    let allow_equal_viol_obj = model.churn_constraints.is_empty();
                     let accept = best_t.is_some()
                         && (best_v + EPSILON < cur_viol
                             || (allow_equal_viol_obj
                                 && (best_v - cur_viol).abs() <= EPSILON
                                 && cmp_dense_lex(&best_cand_score, &cur_score) == Ordering::Less)
                             || (allow_neutral_lahc
-                                && allow_equal_viol_obj
                                 && pass >= 2
                                 && best_v <= v_hist[h_idx] + EPSILON));
                     if accept && let Some(t) = best_t {
                         state.place(model, u, t);
-                        let exact_v = if only_cap_quota_drain {
-                            state.violation_score(model)
+                        accepted_since_reconcile += 1;
+                        let exact_v = if fast_delta_viol {
+                            let approx = best_v.max(0.0);
+                            if approx <= 1e-4 || accepted_since_reconcile >= 4_096 {
+                                accepted_since_reconcile = 0;
+                                state.violation_score(model)
+                            } else {
+                                approx
+                            }
                         } else {
                             best_v
                         };
                         if exact_v + EPSILON < cur_viol {
                             improved = true;
                         }
+                        let is_new_best = exact_v + EPSILON < best_viol
+                            || ((exact_v - best_viol).abs() <= EPSILON
+                                && cmp_dense_lex(&best_cand_score, &best_viol_score)
+                                    != Ordering::Greater);
+                        if is_new_best {
+                            best_viol = exact_v;
+                            best_viol_score.copy_from_slice(&best_cand_score);
+                            best_is_current = true;
+                        } else if best_is_current {
+                            // Snapshot the pre-move best state lazily before stepping uphill.
+                            state.unplace(model, u);
+                            if let Some(ft) = from_t {
+                                state.place(model, u, ft);
+                                best_viol_state = Some(state.clone());
+                                state.unplace(model, u);
+                            } else if let Some(parts) = old_parts {
+                                state.place_split(model, u, parts);
+                                best_viol_state = Some(state.clone());
+                                state.unplace_split(model, u);
+                            }
+                            state.place(model, u, t);
+                            best_is_current = false;
+                        }
                         cur_viol = exact_v;
                         cur_score.copy_from_slice(&best_cand_score);
-                        if cur_viol + EPSILON < best_viol
-                            || ((cur_viol - best_viol).abs() <= EPSILON
-                                && cmp_dense_lex(&cur_score, &best_viol_score) == Ordering::Less)
-                        {
-                            best_viol = cur_viol;
-                            best_viol_score.copy_from_slice(&cur_score);
-                            best_viol_state = state.clone();
-                        }
                     } else if let Some(ft) = from_t {
                         state.place(model, u, ft);
                     } else if let Some(parts) = old_parts {
@@ -440,7 +599,7 @@ impl LocalSearchEngine {
                         }
                         evaluations += 1;
                         let h_idx = v_step % v_hist_len;
-                        let v = if only_cap_quota_drain {
+                        let v = if fast_delta_viol {
                             state.unplace(model, u1);
                             let d1_rm = state.delta_violation_place(model, u1, t1);
                             state.unplace(model, u2);
@@ -457,25 +616,21 @@ impl LocalSearchEngine {
                             state.place(model, u2, t1);
                             state.violation_score(model)
                         };
-                        let allow_equal_viol_obj = model.churn_constraints.is_empty();
                         let better_viol = v + EPSILON < cur_viol;
                         let accept = if better_viol
-                            || (allow_neutral_lahc
-                                && allow_equal_viol_obj
-                                && pass >= 2
-                                && v <= v_hist[h_idx] + EPSILON)
+                            || (allow_neutral_lahc && pass >= 2 && v <= v_hist[h_idx] + EPSILON)
                         {
-                            if only_cap_quota_drain {
+                            if fast_delta_viol {
                                 state.place(model, u2, t1);
                             }
                             true
                         } else if allow_equal_viol_obj && (v - cur_viol).abs() <= EPSILON {
-                            if only_cap_quota_drain {
+                            if fast_delta_viol {
                                 state.place(model, u2, t1);
                             }
                             state.evaluate_dense(model, &mut cand_score);
                             let ok = cmp_dense_lex(&cand_score, &cur_score) == Ordering::Less;
-                            if !ok && only_cap_quota_drain {
+                            if !ok && fast_delta_viol {
                                 state.unplace(model, u2);
                             }
                             ok
@@ -483,27 +638,46 @@ impl LocalSearchEngine {
                             false
                         };
                         if accept {
-                            let exact_v = if only_cap_quota_drain {
-                                state.violation_score(model)
+                            accepted_since_reconcile += 1;
+                            let exact_v = if fast_delta_viol {
+                                let approx = v.max(0.0);
+                                if approx <= 1e-4 || accepted_since_reconcile >= 4_096 {
+                                    accepted_since_reconcile = 0;
+                                    state.violation_score(model)
+                                } else {
+                                    approx
+                                }
                             } else {
                                 v
                             };
                             if exact_v + EPSILON < cur_viol {
                                 improved = true;
                             }
-                            cur_viol = exact_v;
-                            state.evaluate_dense(model, &mut cur_score);
-                            if cur_viol + EPSILON < best_viol
-                                || ((cur_viol - best_viol).abs() <= EPSILON
-                                    && cmp_dense_lex(&cur_score, &best_viol_score)
-                                        == Ordering::Less)
-                            {
-                                best_viol = cur_viol;
-                                best_viol_score.copy_from_slice(&cur_score);
-                                best_viol_state = state.clone();
+                            state.evaluate_dense(model, &mut cand_score);
+                            let is_new_best = exact_v + EPSILON < best_viol
+                                || ((exact_v - best_viol).abs() <= EPSILON
+                                    && cmp_dense_lex(&cand_score, &best_viol_score)
+                                        != Ordering::Greater);
+                            if is_new_best {
+                                best_viol = exact_v;
+                                best_viol_score.copy_from_slice(&cand_score);
+                                best_is_current = true;
+                            } else if best_is_current {
+                                state.unplace(model, u2);
+                                state.unplace(model, u1);
+                                state.place(model, u1, t1);
+                                state.place(model, u2, t2);
+                                best_viol_state = Some(state.clone());
+                                state.unplace(model, u1);
+                                state.unplace(model, u2);
+                                state.place(model, u1, t2);
+                                state.place(model, u2, t1);
+                                best_is_current = false;
                             }
+                            cur_viol = exact_v;
+                            cur_score.copy_from_slice(&cand_score);
                         } else {
-                            if !only_cap_quota_drain {
+                            if !fast_delta_viol {
                                 state.unplace(model, u2);
                             }
                             state.unplace(model, u1);
@@ -514,6 +688,387 @@ impl LocalSearchEngine {
                             v_hist[h_idx] = cur_viol;
                         }
                         v_step += 1;
+                    }
+                }
+
+                // Colocate bucket macro-move repair: moving a single member of a Colocate bucket
+                // hits a +100 violation barrier; relocating all movable members of a bucket
+                // together onto another agreed location crosses that barrier cleanly.
+                if cur_viol > EPSILON
+                    && !model.colocate_table_sizes.is_empty()
+                    && !time_exceeded(evaluations)
+                {
+                    let mut placed_movable: Vec<(usize, usize)> = Vec::new();
+                    let mut cand_agreed: Vec<usize> = Vec::new();
+                    let mut bucket_placed: Vec<(usize, usize)> = Vec::new();
+                    'coloc_repair: for &ci in &model.non_quota_constraints {
+                        if let CompiledConstraint::Colocate {
+                            bucket_units,
+                            target_agreed_id,
+                            ..
+                        } = &model.constraints[ci]
+                        {
+                            for members in bucket_units.iter().take(128) {
+                                if cur_viol <= EPSILON || time_exceeded(evaluations) {
+                                    break 'coloc_repair;
+                                }
+                                placed_movable.clear();
+                                for &v in members {
+                                    if is_movable[v]
+                                        && let Some(vt) = state.unit_to_target[v]
+                                    {
+                                        placed_movable.push((v, vt));
+                                    }
+                                }
+                                if placed_movable.len() < 2 || placed_movable.len() > 16 {
+                                    continue;
+                                }
+                                placed_movable.sort_by(|a, b| {
+                                    model
+                                        .sort_demand(b.0)
+                                        .total_cmp(&model.sort_demand(a.0))
+                                        .then_with(|| a.0.cmp(&b.0))
+                                });
+                                let cur_agreed = target_agreed_id[placed_movable[0].1];
+                                let all_same_agreed = placed_movable
+                                    .iter()
+                                    .all(|&(_, vt)| target_agreed_id[vt] == cur_agreed);
+
+                                cand_agreed.clear();
+                                for &t in model.eligible_targets_for(placed_movable[0].0) {
+                                    if let Some(aid) = target_agreed_id[t]
+                                        && !(all_same_agreed && Some(aid) == cur_agreed)
+                                        && !cand_agreed.contains(&aid)
+                                    {
+                                        cand_agreed.push(aid);
+                                        if cand_agreed.len() >= 16 {
+                                            break;
+                                        }
+                                    }
+                                }
+                                if cand_agreed.is_empty() {
+                                    continue;
+                                }
+
+                                for &(v, _) in &placed_movable {
+                                    state.unplace(model, v);
+                                }
+                                let mut committed_bucket = false;
+                                let h_idx = v_step % v_hist_len;
+                                for &aid in &cand_agreed {
+                                    if time_exceeded(evaluations) {
+                                        break;
+                                    }
+                                    bucket_placed.clear();
+                                    let mut all_ok = true;
+                                    for &(v, _) in &placed_movable {
+                                        let mut best_t: Option<usize> = None;
+                                        let mut best_v = f64::INFINITY;
+                                        for &t in model.eligible_targets_for(v).iter().take(64) {
+                                            if target_agreed_id[t] != Some(aid) {
+                                                continue;
+                                            }
+                                            evaluations += 1;
+                                            state.place(model, v, t);
+                                            let vt_score = state.violation_score(model);
+                                            state.unplace(model, v);
+                                            if vt_score < best_v - EPSILON {
+                                                best_v = vt_score;
+                                                best_t = Some(t);
+                                            }
+                                        }
+                                        if let Some(bt) = best_t {
+                                            state.place(model, v, bt);
+                                            bucket_placed.push((v, bt));
+                                        } else {
+                                            all_ok = false;
+                                            break;
+                                        }
+                                    }
+                                    if all_ok {
+                                        let v_new = state.violation_score(model);
+                                        let accept = v_new + EPSILON < cur_viol
+                                            || (allow_neutral_lahc
+                                                && pass >= 1
+                                                && v_new <= v_hist[h_idx] + EPSILON);
+                                        if accept {
+                                            if v_new + EPSILON < cur_viol {
+                                                improved = true;
+                                            }
+                                            state.evaluate_dense(model, &mut cand_score);
+                                            let is_new_best = v_new + EPSILON < best_viol
+                                                || ((v_new - best_viol).abs() <= EPSILON
+                                                    && cmp_dense_lex(&cand_score, &best_viol_score)
+                                                        != Ordering::Greater);
+                                            if is_new_best {
+                                                best_viol = v_new;
+                                                best_viol_score.copy_from_slice(&cand_score);
+                                                best_is_current = true;
+                                            } else if best_is_current {
+                                                for &(v, _) in bucket_placed.iter().rev() {
+                                                    state.unplace(model, v);
+                                                }
+                                                for &(v, old_t) in &placed_movable {
+                                                    state.place(model, v, old_t);
+                                                }
+                                                best_viol_state = Some(state.clone());
+                                                for &(v, _) in &placed_movable {
+                                                    state.unplace(model, v);
+                                                }
+                                                for &(v, new_t) in &bucket_placed {
+                                                    state.place(model, v, new_t);
+                                                }
+                                                best_is_current = false;
+                                            }
+                                            cur_viol = v_new;
+                                            cur_score.copy_from_slice(&cand_score);
+                                            committed_bucket = true;
+                                            break;
+                                        }
+                                    }
+                                    for &(v, _) in bucket_placed.iter().rev() {
+                                        state.unplace(model, v);
+                                    }
+                                }
+                                if !committed_bucket {
+                                    for &(v, old_t) in &placed_movable {
+                                        state.place(model, v, old_t);
+                                    }
+                                }
+                                if cur_viol < v_hist[h_idx] {
+                                    v_hist[h_idx] = cur_viol;
+                                }
+                                v_step += 1;
+                            }
+                        }
+                    }
+                }
+
+                // MaxDistinctGroups group-exchange macro-move repair: under tight `max_distinct`
+                // caps (e.g. tenant isolation `mdg = 1`), exchanging a multi-unit group `g1` on
+                // target `t1` with a group `g2` on `t2` (or relocating all of `g1` to `t2`) cannot
+                // be decomposed into 1-moves/2-swaps without crossing a +100..+200 violation wall.
+                if cur_viol > EPSILON
+                    && !model.distinct_group_table_sizes.is_empty()
+                    && !time_exceeded(evaluations)
+                {
+                    let nt = model.num_targets();
+                    let mut by_t: Vec<Vec<usize>> = vec![Vec::new(); nt];
+                    for &u in &movable {
+                        if let Some(t) = state.unit_to_target[u] {
+                            by_t[t].push(u);
+                        }
+                    }
+                    let non_empty_t: Vec<usize> = (0..nt)
+                        .filter(|&t| !model.drained[t] && !by_t[t].is_empty())
+                        .collect();
+                    let mut grp1: Vec<usize> = Vec::new();
+                    let mut grp2: Vec<usize> = Vec::new();
+                    let mut groups_t1: Vec<usize> = Vec::new();
+                    let mut groups_t2: Vec<Option<usize>> = Vec::new();
+                    let max_pairs = 64usize;
+                    let mut pairs_tried = 0usize;
+
+                    'mdg_repair: for &ci in &model.non_quota_constraints {
+                        if let CompiledConstraint::MaxDistinctGroups {
+                            unit_group_id, ..
+                        } = &model.constraints[ci]
+                        {
+                            for &t1 in &non_empty_t {
+                                if cur_viol <= EPSILON
+                                    || pairs_tried >= max_pairs
+                                    || time_exceeded(evaluations)
+                                {
+                                    break 'mdg_repair;
+                                }
+                                groups_t1.clear();
+                                for &v in &by_t[t1] {
+                                    if let Some(g) = unit_group_id[v]
+                                        && !groups_t1.contains(&g)
+                                    {
+                                        groups_t1.push(g);
+                                    }
+                                }
+                                if groups_t1.is_empty() {
+                                    continue;
+                                }
+                                let t2_limit = nt.min(16);
+                                for k2 in 0..t2_limit {
+                                    if cur_viol <= EPSILON
+                                        || pairs_tried >= max_pairs
+                                        || time_exceeded(evaluations)
+                                    {
+                                        break 'mdg_repair;
+                                    }
+                                    let t2 = if nt <= 16 { k2 } else { rng.range(nt) };
+                                    if t2 == t1 || model.drained[t2] {
+                                        continue;
+                                    }
+                                    pairs_tried += 1;
+                                    groups_t2.clear();
+                                    groups_t2.push(None); // relocate all of g1 onto t2 without swap
+                                    for &v in &by_t[t2] {
+                                        if let Some(g) = unit_group_id[v]
+                                            && !groups_t2.contains(&Some(g))
+                                        {
+                                            groups_t2.push(Some(g));
+                                        }
+                                    }
+
+                                    'g1_loop: for &g1 in &groups_t1 {
+                                        if cur_viol <= EPSILON || time_exceeded(evaluations) {
+                                            break 'mdg_repair;
+                                        }
+                                        grp1.clear();
+                                        let mut g1_ok = true;
+                                        for &v in &by_t[t1] {
+                                            if state.unit_to_target[v] == Some(t1)
+                                                && unit_group_id[v] == Some(g1)
+                                            {
+                                                if !model.is_statically_eligible(v, t2) {
+                                                    g1_ok = false;
+                                                    break;
+                                                }
+                                                grp1.push(v);
+                                            }
+                                        }
+                                        if !g1_ok || grp1.is_empty() || grp1.len() > 16 {
+                                            continue;
+                                        }
+
+                                        for &g2_opt in &groups_t2 {
+                                            if cur_viol <= EPSILON || time_exceeded(evaluations) {
+                                                break 'mdg_repair;
+                                            }
+                                            if g2_opt == Some(g1) {
+                                                continue;
+                                            }
+                                            grp2.clear();
+                                            let mut g2_ok = true;
+                                            if let Some(g2) = g2_opt {
+                                                for &v in &by_t[t2] {
+                                                    if state.unit_to_target[v] == Some(t2)
+                                                        && unit_group_id[v] == Some(g2)
+                                                    {
+                                                        if !model.is_statically_eligible(v, t1) {
+                                                            g2_ok = false;
+                                                            break;
+                                                        }
+                                                        grp2.push(v);
+                                                    }
+                                                }
+                                            }
+                                            if !g2_ok || grp2.len() > 16 {
+                                                continue;
+                                            }
+                                            // Skip 1-unit relocations/swaps already handled above.
+                                            if grp1.len() <= 1 && grp2.len() <= 1 {
+                                                continue;
+                                            }
+                                            evaluations += 1;
+                                            for &v in &grp1 {
+                                                state.unplace(model, v);
+                                            }
+                                            for &v in &grp2 {
+                                                state.unplace(model, v);
+                                            }
+                                            for &v in &grp1 {
+                                                state.place(model, v, t2);
+                                            }
+                                            for &v in &grp2 {
+                                                state.place(model, v, t1);
+                                            }
+                                            let v_new = state.violation_score(model);
+                                            let h_idx = v_step % v_hist_len;
+                                            let accept = v_new + EPSILON < cur_viol
+                                                || (allow_neutral_lahc
+                                                    && pass >= 1
+                                                    && v_new <= v_hist[h_idx] + EPSILON);
+                                            if accept {
+                                                if v_new + EPSILON < cur_viol {
+                                                    improved = true;
+                                                }
+                                                state.evaluate_dense(model, &mut cand_score);
+                                                let is_new_best = v_new + EPSILON < best_viol
+                                                    || ((v_new - best_viol).abs() <= EPSILON
+                                                        && cmp_dense_lex(
+                                                            &cand_score,
+                                                            &best_viol_score,
+                                                        ) != Ordering::Greater);
+                                                if is_new_best {
+                                                    best_viol = v_new;
+                                                    best_viol_score.copy_from_slice(&cand_score);
+                                                    best_is_current = true;
+                                                } else if best_is_current {
+                                                    for &v in &grp1 {
+                                                        state.unplace(model, v);
+                                                    }
+                                                    for &v in &grp2 {
+                                                        state.unplace(model, v);
+                                                    }
+                                                    for &v in &grp1 {
+                                                        state.place(model, v, t1);
+                                                    }
+                                                    for &v in &grp2 {
+                                                        state.place(model, v, t2);
+                                                    }
+                                                    best_viol_state = Some(state.clone());
+                                                    for &v in &grp1 {
+                                                        state.unplace(model, v);
+                                                    }
+                                                    for &v in &grp2 {
+                                                        state.unplace(model, v);
+                                                    }
+                                                    for &v in &grp1 {
+                                                        state.place(model, v, t2);
+                                                    }
+                                                    for &v in &grp2 {
+                                                        state.place(model, v, t1);
+                                                    }
+                                                    best_is_current = false;
+                                                }
+                                                cur_viol = v_new;
+                                                cur_score.copy_from_slice(&cand_score);
+                                                if cur_viol < v_hist[h_idx] {
+                                                    v_hist[h_idx] = cur_viol;
+                                                }
+                                                v_step += 1;
+                                                // Refresh `by_t` for the two mutated targets.
+                                                by_t[t1].retain(|v| !grp1.contains(v));
+                                                by_t[t2].retain(|v| !grp2.contains(v));
+                                                by_t[t2].extend_from_slice(&grp1);
+                                                by_t[t1].extend_from_slice(&grp2);
+                                                break 'g1_loop;
+                                            }
+                                            for &v in &grp1 {
+                                                state.unplace(model, v);
+                                            }
+                                            for &v in &grp2 {
+                                                state.unplace(model, v);
+                                            }
+                                            for &v in &grp1 {
+                                                state.place(model, v, t1);
+                                            }
+                                            for &v in &grp2 {
+                                                state.place(model, v, t2);
+                                            }
+                                            if cur_viol < v_hist[h_idx] {
+                                                v_hist[h_idx] = cur_viol;
+                                            }
+                                            v_step += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if fast_delta_viol && accepted_since_reconcile > 0 {
+                    accepted_since_reconcile = 0;
+                    cur_viol = state.violation_score(model);
+                    if best_is_current {
+                        best_viol = cur_viol;
                     }
                 }
 
@@ -533,7 +1088,7 @@ impl LocalSearchEngine {
                             continue;
                         };
                         state.unplace(model, u);
-                        let v_without = if only_cap_quota_drain {
+                        let v_without = if fast_delta_viol {
                             (cur_viol - state.delta_violation_place(model, u, from_t)).max(0.0)
                         } else {
                             state.violation_score(model)
@@ -546,34 +1101,47 @@ impl LocalSearchEngine {
                             if exact_v + EPSILON < cur_viol {
                                 improved = true;
                             }
-                            cur_viol = exact_v;
-                            state.evaluate_dense(model, &mut cur_score);
-                            if cur_viol + EPSILON < best_viol
-                                || ((cur_viol - best_viol).abs() <= EPSILON
-                                    && cmp_dense_lex(&cur_score, &best_viol_score)
-                                        == Ordering::Less)
-                            {
-                                best_viol = cur_viol;
-                                best_viol_score.copy_from_slice(&cur_score);
-                                best_viol_state = state.clone();
+                            state.evaluate_dense(model, &mut cand_score);
+                            let is_new_best = exact_v + EPSILON < best_viol
+                                || ((exact_v - best_viol).abs() <= EPSILON
+                                    && cmp_dense_lex(&cand_score, &best_viol_score)
+                                        != Ordering::Greater);
+                            if is_new_best {
+                                best_viol = exact_v;
+                                best_viol_score.copy_from_slice(&cand_score);
+                                best_is_current = true;
+                            } else if best_is_current {
+                                let saved_parts = state.unplace_split(model, u);
+                                state.place(model, u, from_t);
+                                best_viol_state = Some(state.clone());
+                                state.unplace(model, u);
+                                if let Some(sp) = saved_parts {
+                                    state.place_split(model, u, sp);
+                                }
+                                best_is_current = false;
                             }
+                            cur_viol = exact_v;
+                            cur_score.copy_from_slice(&cand_score);
                         } else {
                             state.place(model, u, from_t);
                         }
                     }
                 }
 
-                if !improved && pass >= 20 {
+                if !improved && !strict_repair_stalled && cur_viol > EPSILON {
+                    strict_repair_stalled = true;
+                } else if !improved && pass >= 20 {
                     break;
                 }
             }
 
-            if cur_viol > best_viol + EPSILON
-                || ((cur_viol - best_viol).abs() <= EPSILON
-                    && cmp_dense_lex(&cur_score, &best_viol_score) == Ordering::Greater)
+            if !best_is_current
+                && let Some(best_st) = best_viol_state
             {
-                state = best_viol_state;
-                cur_viol = best_viol;
+                state = best_st;
+                cur_viol = state.violation_score(model);
+            } else if fast_delta_viol && accepted_since_reconcile > 0 {
+                cur_viol = state.violation_score(model);
             }
 
             // If Phase A0 force-placed unassigned units and we still have violations, restore
@@ -582,21 +1150,32 @@ impl LocalSearchEngine {
                 if let Some(snapshot) = fallback_partial {
                     state = snapshot;
                     cur_viol = state.violation_score(model);
-                } else {
+                } else if !time_exceeded(evaluations) {
                     // Infeasible Rebalance start could not be repaired atomically (e.g. an atomic
                     // unit exceeds every target's hard cap): fall back to a clean Greedy valid
                     // partial so we never return overloaded targets or last-resort flooding.
+                    // Never overwrite `state` with an aborted timeout prefix when budget expires.
+                    let mut g_budget = budget.clone();
+                    if let Some(max_e) = g_budget.max_evaluations {
+                        g_budget.max_evaluations = Some(max_e.saturating_sub(evaluations));
+                    }
                     let mut greedy_state = model.initial_state_for_solving();
-                    let (g_evals, _, _) = GreedyEngine::seed_state_with_budget(
+                    let (g_evals, _, g_budget_hit) = GreedyEngine::seed_state_with_budget(
                         model,
                         &mut greedy_state,
                         movable.clone(),
                         false,
-                        Some(&budget),
+                        Some(&g_budget),
                         Some(start),
                     );
                     evaluations += g_evals;
-                    if greedy_state.violation_score(model) <= EPSILON {
+                    let g_placed = movable
+                        .iter()
+                        .filter(|&&u| greedy_state.is_unit_placed(u))
+                        .count();
+                    if greedy_state.violation_score(model) <= EPSILON
+                        && (!g_budget_hit || g_placed == movable.len())
+                    {
                         state = greedy_state;
                         cur_viol = 0.0;
                     }
@@ -605,9 +1184,10 @@ impl LocalSearchEngine {
             state.evaluate_dense(model, &mut cur_score);
         }
 
-        // Phase A1: 1-hop ejection repair for any still-unassigned movable units (handles tight
-        // `MaxDistinctGroups`, `Spread`, `Colocate`, and `Capacity` deadlocks where moving one
-        // placed unit frees a legal target for an unassigned unit).
+        // Phase A1: Indexed ejection repair (direct, 1-hop, 2-hop chain, 2-unit eviction, and
+        // `Depend` provider-pull) for any still-unassigned movable units across all fleet sizes.
+        // Solves tight `MaxDistinctGroups`, `Spread`, `Colocate`, `Depend`, and `Capacity`
+        // deadlocks without any scale-gated brute-force DFS fallback.
         if cur_viol <= EPSILON && !movable.is_empty() && !time_exceeded(evaluations) {
             let mut still_unplaced: Vec<usize> = movable
                 .iter()
@@ -618,21 +1198,43 @@ impl LocalSearchEngine {
                         && !model.eligible_targets_for(u).is_empty()
                 })
                 .collect();
-            if !still_unplaced.is_empty() && movable.len() <= 2_000 {
+            if !still_unplaced.is_empty() {
+                let mut target_units: Vec<Vec<usize>> = vec![Vec::new(); model.num_targets()];
+                for &u in &movable {
+                    if let Some(t) = state.unit_to_target[u] {
+                        target_units[t].push(u);
+                    }
+                }
+                let move_in_index = |tu: &mut [Vec<usize>], unit: usize, old_t: usize, new_t: usize| {
+                    if let Some(pos) = tu[old_t].iter().position(|&x| x == unit) {
+                        tu[old_t].swap_remove(pos);
+                    }
+                    tu[new_t].push(unit);
+                };
+
                 let mut changed = true;
                 while changed && !still_unplaced.is_empty() && !time_exceeded(evaluations) {
                     changed = false;
                     let mut remaining = Vec::new();
                     for u in still_unplaced {
+                        if time_exceeded(evaluations) {
+                            remaining.push(u);
+                            continue;
+                        }
                         let elig_u = model.eligible_targets_for(u);
-                        // First try direct feasible placement (a previous ejection may have opened a slot).
+
+                        // 1. Direct feasible placement (a previous ejection may have opened a slot).
                         let mut placed_u = false;
                         for &t in elig_u {
+                            if time_exceeded(evaluations) {
+                                break;
+                            }
                             evaluations += 1;
                             if state.fast_can_place(model, u, t) {
                                 state.place(model, u, t);
                                 if model.depend_table_sizes.is_empty() || state.depend_all_ok(model)
                                 {
+                                    target_units[t].push(u);
                                     placed_u = true;
                                     changed = true;
                                     break;
@@ -643,20 +1245,38 @@ impl LocalSearchEngine {
                         if placed_u {
                             continue;
                         }
-                        // Try 1-hop ejection: move one placed movable unit `v` off `t` to `t2`.
-                        'eject: for &t in elig_u {
+
+                        // 2. 1-hop ejection: move one placed movable unit `v` off `t` to `t2`.
+                        let mut commit_1hop: Option<(usize, usize, usize)> = None;
+                        'eject1: for &t in elig_u.iter().take(64) {
                             if time_exceeded(evaluations) {
                                 break;
                             }
-                            for &v in &movable {
-                                if v == u || state.unit_to_target[v] != Some(t) {
+                            for &v in target_units[t].iter().take(64) {
+                                if time_exceeded(evaluations) {
+                                    break 'eject1;
+                                }
+                                if v == u {
                                     continue;
                                 }
                                 let elig_v = model.eligible_targets_for(v);
+                                if elig_v.len() <= 1 {
+                                    continue;
+                                }
                                 state.unplace(model, v);
-                                for &t2 in elig_v {
+                                // Exact fast pruning: if `u` cannot fit on `t` even with `v`
+                                // removed, moving `v` elsewhere cannot unblock `u` (except Depend,
+                                // which `fast_can_place_defer_depend` defers).
+                                if !state.fast_can_place_defer_depend(model, u, t) {
+                                    state.place(model, v, t);
+                                    continue;
+                                }
+                                for &t2 in elig_v.iter().take(64) {
                                     if t2 == t {
                                         continue;
+                                    }
+                                    if time_exceeded(evaluations) {
+                                        break;
                                     }
                                     evaluations += 1;
                                     if !state.can_leave_scope(model, v, t, t2)
@@ -671,9 +1291,8 @@ impl LocalSearchEngine {
                                         if model.depend_table_sizes.is_empty()
                                             || state.depend_all_ok(model)
                                         {
-                                            placed_u = true;
-                                            changed = true;
-                                            break 'eject;
+                                            commit_1hop = Some((v, t, t2));
+                                            break 'eject1;
                                         }
                                         state.unplace(model, u);
                                     }
@@ -682,56 +1301,472 @@ impl LocalSearchEngine {
                                 state.place(model, v, t);
                             }
                         }
-                        if !placed_u {
-                            remaining.push(u);
+                        if let Some((v, t, t2)) = commit_1hop {
+                            move_in_index(&mut target_units, v, t, t2);
+                            target_units[t].push(u);
+                            changed = true;
+                            continue;
                         }
-                    }
-                    still_unplaced = remaining;
-                }
-                if !still_unplaced.is_empty()
-                    && !model.has_splittable_units
-                    && movable.len() <= 12
-                    && model.num_targets() <= 8
-                    && !time_exceeded(evaluations)
-                {
-                    let mut bt_state = model.initial_state_for_solving();
-                    let mut bt_units = movable.clone();
-                    bt_units.sort_by_key(|&u| model.eligible_targets_for(u).len());
-                    let mut bt_nodes = 0usize;
-                    fn bt_find(
-                        depth: usize,
-                        units: &[usize],
-                        model: &CompiledModel,
-                        st: &mut AssignmentState,
-                        nodes: &mut usize,
-                    ) -> bool {
-                        if *nodes >= 4096 {
-                            return false;
+
+                        // 3. 2-hop ejection chain: `u -> t`, `v` off `t -> t2`, `w` off `t2 -> t3`.
+                        let mut commit_2hop: Option<(usize, usize, usize, usize, usize)> = None;
+                        'eject2: for &t in elig_u.iter().take(16) {
+                            if time_exceeded(evaluations) {
+                                break;
+                            }
+                            for &v in target_units[t].iter().take(12) {
+                                if time_exceeded(evaluations) {
+                                    break 'eject2;
+                                }
+                                if v == u {
+                                    continue;
+                                }
+                                let elig_v = model.eligible_targets_for(v);
+                                if elig_v.len() <= 1 {
+                                    continue;
+                                }
+                                state.unplace(model, v);
+                                if !state.fast_can_place_defer_depend(model, u, t) {
+                                    state.place(model, v, t);
+                                    continue;
+                                }
+                                for &t2 in elig_v.iter().take(12) {
+                                    if t2 == t || time_exceeded(evaluations) {
+                                        continue;
+                                    }
+                                    if !state.can_leave_scope(model, v, t, t2) {
+                                        continue;
+                                    }
+                                    for &w in target_units[t2].iter().take(12) {
+                                        if time_exceeded(evaluations) {
+                                            break;
+                                        }
+                                        if w == u || w == v {
+                                            continue;
+                                        }
+                                        let elig_w = model.eligible_targets_for(w);
+                                        if elig_w.len() <= 1 {
+                                            continue;
+                                        }
+                                        state.unplace(model, w);
+                                        if !state.fast_can_place_defer_depend(model, v, t2) {
+                                            state.place(model, w, t2);
+                                            continue;
+                                        }
+                                        for &t3 in elig_w.iter().take(16) {
+                                            if t3 == t2 {
+                                                continue;
+                                            }
+                                            if time_exceeded(evaluations) {
+                                                break;
+                                            }
+                                            evaluations += 1;
+                                            if !state.can_leave_scope(model, w, t2, t3)
+                                                || !state.fast_can_place(model, w, t3)
+                                            {
+                                                continue;
+                                            }
+                                            state.place(model, w, t3);
+                                            evaluations += 1;
+                                            if state.fast_can_place(model, v, t2) {
+                                                state.place(model, v, t2);
+                                                evaluations += 1;
+                                                if state.fast_can_place(model, u, t) {
+                                                    state.place(model, u, t);
+                                                    if model.depend_table_sizes.is_empty()
+                                                        || state.depend_all_ok(model)
+                                                    {
+                                                        commit_2hop = Some((v, t, t2, w, t3));
+                                                        break 'eject2;
+                                                    }
+                                                    state.unplace(model, u);
+                                                }
+                                                state.unplace(model, v);
+                                            }
+                                            state.unplace(model, w);
+                                        }
+                                        state.place(model, w, t2);
+                                    }
+                                }
+                                state.place(model, v, t);
+                            }
                         }
-                        if depth == units.len() {
-                            return st.depend_all_ok(model);
+                        if let Some((v, t, t2, w, t3)) = commit_2hop {
+                            move_in_index(&mut target_units, w, t2, t3);
+                            move_in_index(&mut target_units, v, t, t2);
+                            target_units[t].push(u);
+                            changed = true;
+                            continue;
                         }
-                        let u = units[depth];
-                        for &t in model.eligible_targets_for(u) {
-                            *nodes += 1;
-                            if !st.fast_can_place_defer_depend(model, u, t) {
+
+                        // 4. 2-unit eviction from `t`: move two units `(v1, v2)` off `t` to `(t2, t3)`
+                        //    (resolves MaxDistinctGroups multi-unit groups, Colocate, and big-unit Capacity).
+                        let mut commit_evict2: Option<(usize, usize, usize, usize, usize)> = None;
+                        'evict2: for &t in elig_u.iter().take(16) {
+                            if time_exceeded(evaluations) {
+                                break;
+                            }
+                            let n_v = target_units[t].len().min(16);
+                            if n_v < 2 {
                                 continue;
                             }
-                            st.place(model, u, t);
-                            if bt_find(depth + 1, units, model, st, nodes) {
-                                return true;
-                            }
-                            st.unplace(model, u);
-                            if *nodes >= 4096 {
-                                return false;
+                            for (i1, &v1) in target_units[t].iter().take(n_v).enumerate() {
+                                if v1 == u || model.eligible_targets_for(v1).len() <= 1 {
+                                    continue;
+                                }
+                                for &v2 in target_units[t].iter().take(n_v).skip(i1 + 1) {
+                                    if time_exceeded(evaluations) {
+                                        break 'evict2;
+                                    }
+                                    if v2 == u || model.eligible_targets_for(v2).len() <= 1 {
+                                        continue;
+                                    }
+                                    state.unplace(model, v1);
+                                    state.unplace(model, v2);
+                                    if !state.fast_can_place_defer_depend(model, u, t) {
+                                        state.place(model, v2, t);
+                                        state.place(model, v1, t);
+                                        continue;
+                                    }
+                                    let mut tried_t2 = 0usize;
+                                    for &t2 in model.eligible_targets_for(v1).iter().take(16) {
+                                        if t2 == t || tried_t2 >= 4 || time_exceeded(evaluations) {
+                                            continue;
+                                        }
+                                        evaluations += 1;
+                                        if !state.can_leave_scope(model, v1, t, t2)
+                                            || !state.fast_can_place(model, v1, t2)
+                                        {
+                                            continue;
+                                        }
+                                        tried_t2 += 1;
+                                        state.place(model, v1, t2);
+                                        for &t3 in model.eligible_targets_for(v2).iter().take(16) {
+                                            if t3 == t || time_exceeded(evaluations) {
+                                                continue;
+                                            }
+                                            evaluations += 1;
+                                            if !state.can_leave_scope(model, v2, t, t3)
+                                                || !state.fast_can_place(model, v2, t3)
+                                            {
+                                                continue;
+                                            }
+                                            state.place(model, v2, t3);
+                                            evaluations += 1;
+                                            if state.fast_can_place(model, u, t) {
+                                                state.place(model, u, t);
+                                                if model.depend_table_sizes.is_empty()
+                                                    || state.depend_all_ok(model)
+                                                {
+                                                    commit_evict2 = Some((v1, t, t2, v2, t3));
+                                                    break 'evict2;
+                                                }
+                                                state.unplace(model, u);
+                                            }
+                                            state.unplace(model, v2);
+                                        }
+                                        state.unplace(model, v1);
+                                    }
+                                    state.place(model, v2, t);
+                                    state.place(model, v1, t);
+                                }
                             }
                         }
-                        false
+                        if let Some((v1, t, t2, v2, t3)) = commit_evict2 {
+                            move_in_index(&mut target_units, v1, t, t2);
+                            move_in_index(&mut target_units, v2, t, t3);
+                            target_units[t].push(u);
+                            changed = true;
+                            continue;
+                        }
+
+                        // 4b. Whole-group eviction for `MaxDistinctGroups` (group size 3..=8 on `t`):
+                        //     evicts all movable members of a single group off `t` at once to free
+                        //     a distinct-group slot when 1- or 2-unit eviction cannot empty the group.
+                        if !model.distinct_group_table_sizes.is_empty()
+                            && !time_exceeded(evaluations)
+                        {
+                            let mut committed_grp: Option<(usize, Vec<(usize, usize)>)> = None;
+                            'evict_grp: for &t in elig_u.iter().take(16) {
+                                if time_exceeded(evaluations) {
+                                    break;
+                                }
+                                if target_units[t].len() < 3 {
+                                    continue;
+                                }
+                                for &ci in &model.non_quota_constraints {
+                                    if let CompiledConstraint::MaxDistinctGroups {
+                                        unit_group_id,
+                                        target_loc_id,
+                                        ..
+                                    } = &model.constraints[ci]
+                                        && target_loc_id[t].is_some()
+                                    {
+                                        let mut seen_groups: Vec<usize> = Vec::new();
+                                        for &v in &target_units[t] {
+                                            if let Some(gid) = unit_group_id[v]
+                                                && !seen_groups.contains(&gid)
+                                            {
+                                                seen_groups.push(gid);
+                                            }
+                                        }
+                                        for gid in seen_groups {
+                                            if time_exceeded(evaluations) {
+                                                break 'evict_grp;
+                                            }
+                                            let evict_list: Vec<usize> = target_units[t]
+                                                .iter()
+                                                .copied()
+                                                .filter(|&v| {
+                                                    v != u
+                                                        && unit_group_id[v] == Some(gid)
+                                                        && model.eligible_targets_for(v).len() > 1
+                                                })
+                                                .collect();
+                                            if evict_list.len() < 3 || evict_list.len() > 8 {
+                                                continue;
+                                            }
+                                            for &v in &evict_list {
+                                                state.unplace(model, v);
+                                            }
+                                            if !state.fast_can_place_defer_depend(model, u, t) {
+                                                for &v in &evict_list {
+                                                    state.place(model, v, t);
+                                                }
+                                                continue;
+                                            }
+                                            let mut moved: Vec<(usize, usize)> =
+                                                Vec::with_capacity(evict_list.len());
+                                            for &v in &evict_list {
+                                                let mut dst = None;
+                                                for &t2 in model.eligible_targets_for(v).iter().take(16) {
+                                                    if t2 == t {
+                                                        continue;
+                                                    }
+                                                    evaluations += 1;
+                                                    if state.can_leave_scope(model, v, t, t2)
+                                                        && state.fast_can_place(model, v, t2)
+                                                    {
+                                                        dst = Some(t2);
+                                                        break;
+                                                    }
+                                                }
+                                                if let Some(t2) = dst {
+                                                    state.place(model, v, t2);
+                                                    moved.push((v, t2));
+                                                } else {
+                                                    break;
+                                                }
+                                            }
+                                            if moved.len() == evict_list.len() {
+                                                evaluations += 1;
+                                                if state.fast_can_place(model, u, t) {
+                                                    state.place(model, u, t);
+                                                    if model.depend_table_sizes.is_empty()
+                                                        || state.depend_all_ok(model)
+                                                    {
+                                                        committed_grp = Some((t, moved));
+                                                        break 'evict_grp;
+                                                    }
+                                                    state.unplace(model, u);
+                                                }
+                                            }
+                                            for &(v, _) in moved.iter().rev() {
+                                                state.unplace(model, v);
+                                            }
+                                            for &v in &evict_list {
+                                                state.place(model, v, t);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some((t, moved)) = committed_grp {
+                                for (v, t2) in moved {
+                                    move_in_index(&mut target_units, v, t, t2);
+                                }
+                                target_units[t].push(u);
+                                changed = true;
+                                continue;
+                            }
+                        }
+
+                        // 4c. Whole-bucket relocation for `Colocate`: when `u`'s Colocate peers are
+                        //     locked into an incompatible or full scope/target, relocate the entire
+                        //     movable bucket together onto a fresh feasible location.
+                        if !model.colocate_table_sizes.is_empty() && !time_exceeded(evaluations) {
+                            let mut committed_coloc = None;
+                            'reloc_coloc: for &ci in &model.non_quota_constraints {
+                                if let CompiledConstraint::Colocate {
+                                    unit_bucket_id,
+                                    bucket_units,
+                                    ..
+                                } = &model.constraints[ci]
+                                    && let Some(bid) = unit_bucket_id[u]
+                                {
+                                    let members: Vec<(usize, usize)> = bucket_units[bid]
+                                        .iter()
+                                        .copied()
+                                        .filter_map(|v| {
+                                            if v != u
+                                                && is_movable[v]
+                                                && let Some(vt) = state.unit_to_target[v]
+                                            {
+                                                Some((v, vt))
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                        .collect();
+                                    if members.is_empty() || members.len() > 12 {
+                                        continue;
+                                    }
+                                    for &(v, _) in &members {
+                                        state.unplace(model, v);
+                                    }
+                                    for &t in elig_u.iter().take(16) {
+                                        if time_exceeded(evaluations) {
+                                            break;
+                                        }
+                                        evaluations += 1;
+                                        if !state.fast_can_place_defer_depend(model, u, t) {
+                                            continue;
+                                        }
+                                        state.place(model, u, t);
+                                        let mut moved: Vec<(usize, usize, usize)> =
+                                            Vec::with_capacity(members.len());
+                                        for &(v, v_old) in &members {
+                                            let mut dst = None;
+                                            for &t2 in model.eligible_targets_for(v).iter().take(32)
+                                            {
+                                                evaluations += 1;
+                                                if state.can_leave_scope(model, v, v_old, t2)
+                                                    && state.fast_can_place(model, v, t2)
+                                                {
+                                                    dst = Some(t2);
+                                                    break;
+                                                }
+                                            }
+                                            if let Some(t2) = dst {
+                                                state.place(model, v, t2);
+                                                moved.push((v, v_old, t2));
+                                            } else {
+                                                break;
+                                            }
+                                        }
+                                        if moved.len() == members.len()
+                                            && (model.depend_table_sizes.is_empty()
+                                                || state.depend_all_ok(model))
+                                        {
+                                            committed_coloc = Some((t, moved));
+                                            break 'reloc_coloc;
+                                        }
+                                        for &(v, _, _) in moved.iter().rev() {
+                                            state.unplace(model, v);
+                                        }
+                                        state.unplace(model, u);
+                                    }
+                                    for &(v, v_old) in &members {
+                                        state.place(model, v, v_old);
+                                    }
+                                }
+                            }
+                            if let Some((t, moved)) = committed_coloc {
+                                for (v, v_old, t2) in moved {
+                                    move_in_index(&mut target_units, v, v_old, t2);
+                                }
+                                target_units[t].push(u);
+                                changed = true;
+                                continue;
+                            }
+                        }
+
+                        // 5. Depend provider-pull: if `u` fits on `t` modulo `Depend`, try moving
+                        //    a movable provider unit `v` into `t`'s scope to unlock `u -> t`.
+                        if !model.depend_table_sizes.is_empty() && !time_exceeded(evaluations) {
+                            let mut commit_dep: Option<(usize, usize, usize, usize)> = None;
+                            'dep_pull: for &t in elig_u.iter().take(16) {
+                                if time_exceeded(evaluations) {
+                                    break;
+                                }
+                                if !state.fast_can_place_defer_depend(model, u, t) {
+                                    continue;
+                                }
+                                // Find a missing dependency group for `u` on `t` and try pulling a provider.
+                                for &ci in &model.non_quota_constraints {
+                                    if let CompiledConstraint::Depend {
+                                        depend_idx,
+                                        unit_group_id,
+                                        target_scope_id,
+                                        num_scopes,
+                                        deps_of,
+                                        ..
+                                    } = &model.constraints[ci]
+                                        && let Some(g) = unit_group_id[u]
+                                        && !deps_of[g].is_empty()
+                                        && let Some(t_scope) = target_scope_id[t]
+                                    {
+                                        let missing_g = deps_of[g].iter().copied().find(|&dg| {
+                                            state.depend_counts[*depend_idx]
+                                                [dg * *num_scopes + t_scope]
+                                                == 0
+                                        });
+                                        let Some(req_g) = missing_g else {
+                                            continue;
+                                        };
+                                        for &v in movable.iter().take(512) {
+                                            if time_exceeded(evaluations) {
+                                                break 'dep_pull;
+                                            }
+                                            if v == u || unit_group_id[v] != Some(req_g) {
+                                                continue;
+                                            }
+                                            let Some(v_old) = state.unit_to_target[v] else {
+                                                continue;
+                                            };
+                                            if target_scope_id[v_old] == Some(t_scope) {
+                                                continue;
+                                            }
+                                            state.unplace(model, v);
+                                            for &t2 in model.eligible_targets_for(v).iter().take(32)
+                                            {
+                                                if target_scope_id[t2] != Some(t_scope) {
+                                                    continue;
+                                                }
+                                                evaluations += 1;
+                                                if !state.can_leave_scope(model, v, v_old, t2)
+                                                    || !state.fast_can_place(model, v, t2)
+                                                {
+                                                    continue;
+                                                }
+                                                state.place(model, v, t2);
+                                                evaluations += 1;
+                                                if state.fast_can_place(model, u, t) {
+                                                    state.place(model, u, t);
+                                                    if state.depend_all_ok(model) {
+                                                        commit_dep = Some((v, v_old, t2, t));
+                                                        break 'dep_pull;
+                                                    }
+                                                    state.unplace(model, u);
+                                                }
+                                                state.unplace(model, v);
+                                            }
+                                            state.place(model, v, v_old);
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some((v, v_old, t2, t)) = commit_dep {
+                                move_in_index(&mut target_units, v, v_old, t2);
+                                target_units[t].push(u);
+                                changed = true;
+                                continue;
+                            }
+                        }
+
+                        remaining.push(u);
                     }
-                    if bt_find(0, &bt_units, model, &mut bt_state, &mut bt_nodes) {
-                        state = bt_state;
-                    }
-                    evaluations += bt_nodes as u64;
+                    still_unplaced = remaining;
                 }
                 state.evaluate_dense(model, &mut cur_score);
             }
@@ -882,11 +1917,23 @@ impl LocalSearchEngine {
                     }
                 }
             }
-        } else if !movable.is_empty() && cur_viol <= EPSILON {
+        }
+
+        if !movable.is_empty() && cur_viol <= EPSILON {
             // Phase C: General incremental 1-Move + 2-Swap hill-climbing passes.
-            let n_mov = movable.len().max(1);
-            let max_passes = (400_000 / n_mov).clamp(4, 200);
-            let target_sample = (1_280_000 / n_mov).clamp(32, 128);
+            // Smoothly scale pass cap and target sample size with fleet size (no cliff at 20k);
+            // `time_exceeded` governs wall-clock / evaluation budgets throughout.
+            let max_passes = if movable.len() <= 5_000 {
+                200
+            } else {
+                ((200 * 5_000) / movable.len()).clamp(20, 200)
+            };
+            let target_sample = if movable.len() <= 10_000 {
+                128
+            } else {
+                ((128 * 10_000) / movable.len()).clamp(24, 128)
+            };
+            let allow_2swap = small_churn_cap.is_none_or(|k| k >= 2);
 
             for _pass in 0..max_passes {
                 if time_exceeded(evaluations) {
@@ -954,7 +2001,7 @@ impl LocalSearchEngine {
 
                 // 2-Swap sampling (breaks tight capacity deadlocks between pairs of units).
                 let swap_attempts = (movable.len() * 2).min(4_000);
-                if movable.len() >= 2 {
+                if allow_2swap && movable.len() >= 2 {
                     for _ in 0..swap_attempts {
                         if time_exceeded(evaluations) {
                             break;
@@ -1203,9 +2250,11 @@ impl LocalSearchEngine {
                 }
             }
 
-            // Phase C2: Scale-invariant Shifted Log-Sum-Exp (Entropic Potential) Homotopy for
-            // `GoalKind::PeakQuotaUtilization` (zero overhead when no PeakQuotaUtilization goal).
+            // Phase C2: Scale-invariant Shifted Log-Sum-Exp Homotopy for
+            // `GoalKind::PeakQuotaUtilization` (zero overhead when no finite quotas exist).
+            let has_finite_quotas = model.quota_inv_limit.iter().any(|&inv| inv > 0.0);
             if model.has_peak_quota_goal
+                && has_finite_quotas
                 && cur_viol <= EPSILON
                 && !movable.is_empty()
                 && model.num_targets() >= 2
@@ -1225,9 +2274,19 @@ impl LocalSearchEngine {
             }
 
             // Phase D: Alternating Scale-Invariant Late Acceptance Hill Climbing (LAHC),
-            // Targeted Hot-Target 2-Swap, and Adaptive Multi-Mode Ruin-and-Recreate (LNS).
+            // Targeted Hot-Target 2-Swap, and Adaptive Multi-Mode Ruin-and-Recreate (ALNS).
+            // Only skip Phase D when `PeakQuotaUtilization` is the SOLE active goal across all
+            // tiers, at least one finite positive quota exists, `deep_search` is false, and
+            // `movable.len() <= 5_000` (so `TightPack` and large atomic fleets still get Phase D).
             let peak_is_sole_goal = model.has_peak_quota_goal
-                && model.num_tiers() == 1
+                && has_finite_quotas
+                && model.goals.iter().any(|g| {
+                    g.weight > 0.0
+                        && matches!(
+                            g.kind,
+                            crate::compiled::CompiledGoalKind::PeakQuotaUtilization
+                        )
+                })
                 && model.goals.iter().all(|g| {
                     g.weight <= 0.0
                         || matches!(
@@ -1235,34 +2294,41 @@ impl LocalSearchEngine {
                             crate::compiled::CompiledGoalKind::PeakQuotaUtilization
                         )
                 });
+            let skip_phase_d_for_peak =
+                peak_is_sole_goal && !deep_search && movable.len() <= 5_000;
             let at_global_opt =
                 model.all_goals_non_negative && cur_score.iter().all(|&s| s <= EPSILON);
             if cur_viol <= EPSILON
                 && !at_global_opt
-                && !peak_is_sole_goal
+                && !skip_phase_d_for_peak
                 && model.num_targets() >= 2
                 && !time_exceeded(evaluations)
             {
-                let nr = model.num_resources();
-                let mut is_movable = vec![false; model.num_units()];
-                for &u in &movable {
-                    is_movable[u] = true;
-                }
                 let mut global_best_assign = state.unit_to_target.clone();
                 let mut global_best_score = cur_score.clone();
 
                 // Online Proximal-Entropic Dual Field (L_tau(pi)): activates ONLY on discrete
                 // FixedCost or pure-capacity Affinity problems (0% overhead on Balance/Spread/stream).
-                let dual_field: Option<DualField> =
-                    if dual_field::is_eligible_for_dual_field(model, &movable) {
-                        let cap = budget
-                            .max_duration
-                            .map(|d| (d / 10).min(Duration::from_millis(60)))
-                            .unwrap_or(Duration::from_millis(40));
-                        dual_field::compute_dual_field(model, &state, &movable, cap)
-                    } else {
+                // When `budget.max_duration` is `None`, run purely iteration-capped (deterministic)
+                // and charge its iterations to `evaluations`.
+                let dual_field: Option<DualField> = if !time_exceeded(evaluations)
+                    && dual_field::is_eligible_for_dual_field(model, &movable)
+                {
+                    let cap: Option<Duration> = budget.max_duration.map(|max_d| {
+                        (max_d.saturating_sub(start.elapsed()) / 10).min(Duration::from_millis(60))
+                    });
+                    if cap.is_some_and(|c| c.is_zero()) {
                         None
-                    };
+                    } else {
+                        let df = dual_field::compute_dual_field(model, &state, &movable, cap);
+                        if let Some(ref d) = df {
+                            evaluations = evaluations.saturating_add(d.iterations);
+                        }
+                        df
+                    }
+                } else {
+                    None
+                };
 
                 if let Some(ref df) = dual_field
                     && !time_exceeded(evaluations)
@@ -1307,17 +2373,32 @@ impl LocalSearchEngine {
                 let mut placed_order: Vec<usize> = Vec::with_capacity(64);
                 let mut cache_dirty = true;
                 let mut stale_best = 0usize;
-                let max_stale = if movable.len() <= 10 {
+                let base_max_stale = if movable.len() <= 10 {
                     60
                 } else if deep_search {
-                    (40_000_000 / movable.len().max(1)).clamp(80, 6000)
+                    6000
                 } else {
-                    (12_000_000 / movable.len().max(1)).clamp(40, 1200)
+                    1200
+                };
+                let max_stale = if movable.len() <= 20_000 {
+                    base_max_stale
+                } else {
+                    (base_max_stale * 20_000 / movable.len()).clamp(24, base_max_stale)
+                };
+                let max_trials = if movable.len() <= 20_000 {
+                    usize::MAX
+                } else {
+                    max_stale.saturating_mul(8)
                 };
 
+                // Zero-allocation ALNS adaptive roulette-wheel operator weights.
+                let mut ruin_weights = [1.0_f64; 3];
+                let mut recreate_weights = [1.0_f64; 3];
+
                 let mut trial = 0usize;
-                let mut tunnel_attempts = 0usize;
+                let mut escape_attempts = 0usize;
                 while stale_best < max_stale
+                    && trial < max_trials
                     && !time_exceeded(evaluations)
                     && !(model.all_goals_non_negative
                         && global_best_score.iter().all(|&s| s <= EPSILON))
@@ -1325,128 +2406,20 @@ impl LocalSearchEngine {
                     trial += 1;
 
                     if cache_dirty {
-                        for v in &mut target_units {
-                            v.clear();
-                        }
-                        for &u in &movable {
-                            if let Some(t) = state.unit_to_target[u] {
-                                target_units[t].push(u);
-                            }
-                        }
-                        target_heat.clear();
-                        let mut any_soft_excess = false;
-                        for t in 0..model.num_targets() {
-                            if model.drained[t] {
-                                continue;
-                            }
-                            let mut soft_heat = 0.0_f64;
-                            let mut util_heat = 0.0_f64;
-                            for r in 0..nr {
-                                let slot = t * nr + r;
-                                let used = state.target_used[slot];
-                                let soft = model.target_soft_capacity[slot];
-                                let cap = model.target_capacity[slot];
-                                if used > soft {
-                                    soft_heat += (used - soft) / cap.max(1.0);
-                                    any_soft_excess = true;
-                                }
-                                if cap > 0.0 {
-                                    util_heat += used / cap;
-                                }
-                            }
-                            target_heat.push((
-                                if soft_heat > 0.0 {
-                                    soft_heat
-                                } else {
-                                    util_heat * 1e-4
-                                },
-                                t,
-                            ));
-                        }
-                        if !any_soft_excess {
-                            for (h, _) in &mut target_heat {
-                                *h *= 1e4;
-                            }
-                        }
-                        target_heat
-                            .sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal));
+                        rebuild_phase_d_cache(
+                            model,
+                            &state,
+                            &movable,
+                            &mut target_units,
+                            &mut target_heat,
+                        );
                         cache_dirty = false;
                     }
 
-                    // Facility-level VND (CloseTarget / OpenTarget / SwapTarget) + Dual-Guided ILS
-                    // perturbation when `GoalKind::FixedCost` is active. Leave slots for hot-target
-                    // LAHC bursts (`trial % 8 == 0`), TightPack 3-way/2-for-1 swaps (`deep_search &&
-                    // trial % 8 == 4`), and LNS ruin-and-recreate (`trial % 8 == 6`).
-                    let run_fixed_cost_vnd = model.has_fixed_cost_goal
-                        && if dual_field.is_some() {
-                            !trial.is_multiple_of(8)
-                                && trial % 8 != 6
-                                && !(deep_search && trial % 8 == 4)
-                        } else {
-                            !trial.is_multiple_of(4)
-                        };
-                    if run_fixed_cost_vnd {
-                        if dual_field.is_some() && stale_best > 0 && stale_best.is_multiple_of(25) {
-                            restore_movable_snapshot(
-                                model,
-                                &mut state,
-                                &movable,
-                                &global_best_assign,
-                            );
-                            state.evaluate_dense(model, &mut cur_score);
-                            cache_dirty = true;
-                        }
-                        if cache_dirty {
-                            for v in &mut target_units {
-                                v.clear();
-                            }
-                            for &u in &movable {
-                                if let Some(t) = state.unit_to_target[u] {
-                                    target_units[t].push(u);
-                                }
-                            }
-                            cache_dirty = false;
-                        }
-                        let do_perturb = if dual_field.is_some() {
-                            true
-                        } else {
-                            stale_best >= 4 && trial % 4 == 3
-                        };
-                        let (fc_improved_best, fc_mutated) = fixed_cost_vnd_pass(
-                            model,
-                            &mut state,
-                            &movable,
-                            &is_movable,
-                            &target_units,
-                            dual_field.as_ref(),
-                            &mut cur_score,
-                            &mut cand_score,
-                            &mut delta_buf,
-                            &mut global_best_score,
-                            &mut global_best_assign,
-                            &mut evaluations,
-                            &mut rng,
-                            &time_exceeded,
-                            do_perturb,
-                        );
-                        if fc_mutated {
-                            cache_dirty = true;
-                        }
-                        if fc_improved_best {
-                            stale_best = 0;
-                            // Polish customer assignments via 1-move + 2-swap on the next burst.
-                            continue;
-                        } else if dual_field.is_some() {
-                            stale_best += 1;
-                            continue;
-                        }
-                    }
-
-                    // Lagrangian Feasibility Tunneling (Strategic Oscillation + Dual Shadow Prices,
-                    // Yagiura-Ibaraki-Glover 2004): on tight capacity-constrained discrete problems,
-                    // temporarily relax capacity into per-(target,resource) dual prices lambda,
-                    // tunnel through thin infeasible barriers, and repair via subgradient dual ascent.
-                    if tunnel_attempts < 8
+                    // Penalty-guided feasibility escape on tight pure-capacity discrete problems:
+                    // briefly relaxes unscoped Capacity into linear overage penalties, takes
+                    // penalized 1-move steps, then escalates penalties to repair feasibility.
+                    if escape_attempts < 8
                         && stale_best >= 12
                         && trial.is_multiple_of(32)
                         && movable.len() <= 2_000
@@ -1458,8 +2431,8 @@ impl LocalSearchEngine {
                         && model.colocate_table_sizes.is_empty()
                         && model.churn_constraints.is_empty()
                     {
-                        tunnel_attempts += 1;
-                        if run_lagrangian_tunneling_pass(
+                        escape_attempts += 1;
+                        let (escaped_mutated, escaped_beat_global) = run_penalty_feasibility_escape(
                             model,
                             &mut state,
                             &movable,
@@ -1471,20 +2444,202 @@ impl LocalSearchEngine {
                             &mut evaluations,
                             &mut rng,
                             &time_exceeded,
-                            tunnel_attempts,
-                        ) {
+                            escape_attempts,
+                        );
+                        if escaped_mutated {
                             cache_dirty = true;
-                            stale_best = 0;
+                            if escaped_beat_global {
+                                stale_best = 0;
+                            } else {
+                                stale_best += 1;
+                            }
                             continue;
                         }
                     }
 
-                    // Deep-search (`TightPack`): 3-Way Cycle Swaps (u1: t1->t2, u2: t2->t3, u3: t3->t1)
-                    // and 2-for-1 Swaps (u1: t1->t2, u2+u3: t2->t1) on trial % 8 == 4 so trial % 8 == 0
-                    // hot-target 1-move/2-swap bursts still execute!
-                    if deep_search && trial % 8 == 4 && movable.len() >= 3 {
+                    let slot = trial % 8;
+
+                    // Slot 0: targeted hot-unit 1-move + 2-swap LAHC burst.
+                    if slot == 0 {
+                        let hot_pool = target_heat.len().min(16);
+                        let burst_moves = (movable.len() / 2).clamp(32, 400);
+                        let mut burst_changed = false;
+                        let mut burst_beat_global = false;
+                        for b_i in 0..burst_moves {
+                            if time_exceeded(evaluations) {
+                                break;
+                            }
+                            // Pick u1 preferentially from a hot target.
+                            let u1 = if hot_pool > 0
+                                && target_heat[0].0 > EPSILON
+                                && !b_i.is_multiple_of(4)
+                            {
+                                let ht = target_heat[rng.range(hot_pool)].1;
+                                if target_units[ht].is_empty() {
+                                    movable[rng.range(movable.len())]
+                                } else {
+                                    target_units[ht][rng.range(target_units[ht].len())]
+                                }
+                            } else {
+                                movable[rng.range(movable.len())]
+                            };
+                            let Some(t1) = state.unit_to_target[u1] else {
+                                continue;
+                            };
+
+                            if b_i.is_multiple_of(2) || !allow_2swap {
+                                // Targeted 1-move with LAHC acceptance.
+                                let elig = model.eligible_targets_for(u1);
+                                if elig.len() <= 1 {
+                                    continue;
+                                }
+                                state.unplace(model, u1);
+                                let mut cand_t: Option<usize> = None;
+                                let check_k = elig.len().min(32);
+                                for _ in 0..check_k {
+                                    let t = elig[rng.range(elig.len())];
+                                    if t == t1 {
+                                        continue;
+                                    }
+                                    evaluations += 1;
+                                    if !state.can_leave_scope(model, u1, t1, t)
+                                        || !state.fast_can_place(model, u1, t)
+                                    {
+                                        continue;
+                                    }
+                                    if model.has_non_separable_goals {
+                                        state.place(model, u1, t);
+                                        state.evaluate_dense(model, &mut cand_score);
+                                        state.unplace(model, u1);
+                                    } else {
+                                        state.delta_place_separable(model, u1, t, &mut delta_buf);
+                                        for idx in 0..num_tiers {
+                                            cand_score[idx] =
+                                                state.separable_scores[idx] + delta_buf[idx];
+                                        }
+                                    }
+                                    if cand_t.is_none()
+                                        || cmp_dense_lex(&cand_score, &best_score) == Ordering::Less
+                                    {
+                                        best_score.copy_from_slice(&cand_score);
+                                        cand_t = Some(t);
+                                    }
+                                }
+                                let h_off = (lahc_step % lahc_len) * num_tiers;
+                                let accept = cand_t.is_some()
+                                    && (cmp_dense_lex(&best_score, &cur_score) != Ordering::Greater
+                                        || cmp_dense_lex(
+                                            &best_score,
+                                            &history[h_off..h_off + num_tiers],
+                                        ) == Ordering::Less);
+                                if accept && let Some(nt) = cand_t {
+                                    state.place(model, u1, nt);
+                                    cur_score.copy_from_slice(&best_score);
+                                    burst_changed = true;
+                                    if cmp_dense_lex(&cur_score, &global_best_score)
+                                        == Ordering::Less
+                                    {
+                                        global_best_score.copy_from_slice(&cur_score);
+                                        global_best_assign.clone_from(&state.unit_to_target);
+                                        stale_best = 0;
+                                        burst_beat_global = true;
+                                    }
+                                } else {
+                                    state.place(model, u1, t1);
+                                }
+                                if cmp_dense_lex(&cur_score, &history[h_off..h_off + num_tiers])
+                                    == Ordering::Less
+                                {
+                                    history[h_off..h_off + num_tiers].copy_from_slice(&cur_score);
+                                }
+                                lahc_step += 1;
+                            } else {
+                                // Targeted 2-swap (hot u1 <-> random u2) with LAHC acceptance.
+                                let u2 = movable[rng.range(movable.len())];
+                                if u1 == u2 {
+                                    continue;
+                                }
+                                let Some(t2) = state.unit_to_target[u2] else {
+                                    continue;
+                                };
+                                if t1 == t2
+                                    || !model.is_statically_eligible(u1, t2)
+                                    || !model.is_statically_eligible(u2, t1)
+                                {
+                                    continue;
+                                }
+                                evaluations += 1;
+                                state.unplace(model, u1);
+                                state.unplace(model, u2);
+                                let feasible = state.fast_can_place(model, u1, t2) && {
+                                    state.place(model, u1, t2);
+                                    if state.fast_can_place(model, u2, t1) {
+                                        state.place(model, u2, t1);
+                                        if state.depend_all_ok(model) {
+                                            true
+                                        } else {
+                                            state.unplace(model, u2);
+                                            state.unplace(model, u1);
+                                            false
+                                        }
+                                    } else {
+                                        state.unplace(model, u1);
+                                        false
+                                    }
+                                };
+                                let h_off = (lahc_step % lahc_len) * num_tiers;
+                                if feasible {
+                                    state.evaluate_dense(model, &mut cand_score);
+                                    let accept = cmp_dense_lex(&cand_score, &cur_score)
+                                        != Ordering::Greater
+                                        || cmp_dense_lex(
+                                            &cand_score,
+                                            &history[h_off..h_off + num_tiers],
+                                        ) == Ordering::Less;
+                                    if accept {
+                                        cur_score.copy_from_slice(&cand_score);
+                                        burst_changed = true;
+                                        if cmp_dense_lex(&cur_score, &global_best_score)
+                                            == Ordering::Less
+                                        {
+                                            global_best_score.copy_from_slice(&cur_score);
+                                            global_best_assign.clone_from(&state.unit_to_target);
+                                            stale_best = 0;
+                                            burst_beat_global = true;
+                                        }
+                                    } else {
+                                        state.unplace(model, u2);
+                                        state.unplace(model, u1);
+                                        state.place(model, u1, t1);
+                                        state.place(model, u2, t2);
+                                    }
+                                } else {
+                                    state.place(model, u1, t1);
+                                    state.place(model, u2, t2);
+                                }
+                                if cmp_dense_lex(&cur_score, &history[h_off..h_off + num_tiers])
+                                    == Ordering::Less
+                                {
+                                    history[h_off..h_off + num_tiers].copy_from_slice(&cur_score);
+                                }
+                                lahc_step += 1;
+                            }
+                        }
+                        if burst_changed {
+                            cache_dirty = true;
+                        }
+                        if !burst_beat_global {
+                            stale_best += 1;
+                        }
+                        continue;
+                    }
+
+                    // Slot 4 (deep_search / `TightPack`): 3-Way Cycle Swaps and 2-for-1 Swaps.
+                    // Dispatched ahead of `fixed_cost_vnd_pass` so FixedCost problems never shadow it.
+                    if slot == 4 && deep_search && movable.len() >= 3 {
                         let cycle_attempts = (movable.len() * 2).clamp(120, 800);
                         let mut deep_changed = false;
+                        let mut deep_beat_global = false;
                         for c_i in 0..cycle_attempts {
                             if time_exceeded(evaluations) {
                                 break;
@@ -1562,6 +2717,7 @@ impl LocalSearchEngine {
                                             global_best_score.copy_from_slice(&cur_score);
                                             global_best_assign.clone_from(&state.unit_to_target);
                                             stale_best = 0;
+                                            deep_beat_global = true;
                                         }
                                     } else {
                                         state.unplace(model, u3);
@@ -1648,6 +2804,7 @@ impl LocalSearchEngine {
                                             global_best_score.copy_from_slice(&cur_score);
                                             global_best_assign.clone_from(&state.unit_to_target);
                                             stale_best = 0;
+                                            deep_beat_global = true;
                                         }
                                     } else {
                                         state.unplace(model, u3b);
@@ -1673,208 +2830,103 @@ impl LocalSearchEngine {
                         if deep_changed {
                             cache_dirty = true;
                         }
+                        if !deep_beat_global {
+                            stale_best += 1;
+                        }
                         continue;
                     }
 
-                    // Every 8th trial, run a targeted hot-unit 1-move + 2-swap LAHC burst.
-                    if trial.is_multiple_of(8) {
-                        let hot_pool = target_heat.len().min(16);
-                        let burst_moves = (movable.len() / 2).clamp(32, 400);
-                        let mut burst_changed = false;
-                        for b_i in 0..burst_moves {
-                            if time_exceeded(evaluations) {
-                                break;
-                            }
-                            // Pick u1 preferentially from a hot target.
-                            let u1 = if hot_pool > 0
-                                && target_heat[0].0 > EPSILON
-                                && !b_i.is_multiple_of(4)
-                            {
-                                let ht = target_heat[rng.range(hot_pool)].1;
-                                if target_units[ht].is_empty() {
-                                    movable[rng.range(movable.len())]
-                                } else {
-                                    target_units[ht][rng.range(target_units[ht].len())]
-                                }
-                            } else {
-                                movable[rng.range(movable.len())]
-                            };
-                            let Some(t1) = state.unit_to_target[u1] else {
-                                continue;
-                            };
-
-                            if b_i.is_multiple_of(2) {
-                                // Targeted 1-move with LAHC acceptance.
-                                let elig = model.eligible_targets_for(u1);
-                                if elig.len() <= 1 {
-                                    continue;
-                                }
-                                state.unplace(model, u1);
-                                let mut cand_t: Option<usize> = None;
-                                let check_k = elig.len().min(32);
-                                for _ in 0..check_k {
-                                    let t = elig[rng.range(elig.len())];
-                                    if t == t1 {
-                                        continue;
-                                    }
-                                    evaluations += 1;
-                                    if !state.can_leave_scope(model, u1, t1, t)
-                                        || !state.fast_can_place(model, u1, t)
-                                    {
-                                        continue;
-                                    }
-                                    if model.has_non_separable_goals {
-                                        state.place(model, u1, t);
-                                        state.evaluate_dense(model, &mut cand_score);
-                                        state.unplace(model, u1);
-                                    } else {
-                                        state.delta_place_separable(model, u1, t, &mut delta_buf);
-                                        for idx in 0..num_tiers {
-                                            cand_score[idx] =
-                                                state.separable_scores[idx] + delta_buf[idx];
-                                        }
-                                    }
-                                    if cand_t.is_none()
-                                        || cmp_dense_lex(&cand_score, &best_score) == Ordering::Less
-                                    {
-                                        best_score.copy_from_slice(&cand_score);
-                                        cand_t = Some(t);
-                                    }
-                                }
-                                let h_off = (lahc_step % lahc_len) * num_tiers;
-                                let accept = cand_t.is_some()
-                                    && (cmp_dense_lex(&best_score, &cur_score) != Ordering::Greater
-                                        || cmp_dense_lex(
-                                            &best_score,
-                                            &history[h_off..h_off + num_tiers],
-                                        ) == Ordering::Less);
-                                if accept && let Some(nt) = cand_t {
-                                    state.place(model, u1, nt);
-                                    cur_score.copy_from_slice(&best_score);
-                                    burst_changed = true;
-                                    if cmp_dense_lex(&cur_score, &global_best_score)
-                                        == Ordering::Less
-                                    {
-                                        global_best_score.copy_from_slice(&cur_score);
-                                        global_best_assign.clone_from(&state.unit_to_target);
-                                        stale_best = 0;
-                                    }
-                                } else {
-                                    state.place(model, u1, t1);
-                                }
-                                if cmp_dense_lex(&cur_score, &history[h_off..h_off + num_tiers])
-                                    == Ordering::Less
-                                {
-                                    history[h_off..h_off + num_tiers].copy_from_slice(&cur_score);
-                                }
-                                lahc_step += 1;
-                            } else {
-                                // Targeted 2-swap (hot u1 <-> random u2) with LAHC acceptance.
-                                let u2 = movable[rng.range(movable.len())];
-                                if u1 == u2 {
-                                    continue;
-                                }
-                                let Some(t2) = state.unit_to_target[u2] else {
-                                    continue;
-                                };
-                                if t1 == t2
-                                    || !model.is_statically_eligible(u1, t2)
-                                    || !model.is_statically_eligible(u2, t1)
-                                {
-                                    continue;
-                                }
-                                evaluations += 1;
-                                state.unplace(model, u1);
-                                state.unplace(model, u2);
-                                let feasible = state.fast_can_place(model, u1, t2) && {
-                                    state.place(model, u1, t2);
-                                    if state.fast_can_place(model, u2, t1) {
-                                        state.place(model, u2, t1);
-                                        if state.depend_all_ok(model) {
-                                            true
-                                        } else {
-                                            state.unplace(model, u2);
-                                            state.unplace(model, u1);
-                                            false
-                                        }
-                                    } else {
-                                        state.unplace(model, u1);
-                                        false
-                                    }
-                                };
-                                let h_off = (lahc_step % lahc_len) * num_tiers;
-                                if feasible {
-                                    state.evaluate_dense(model, &mut cand_score);
-                                    let accept = cmp_dense_lex(&cand_score, &cur_score)
-                                        != Ordering::Greater
-                                        || cmp_dense_lex(
-                                            &cand_score,
-                                            &history[h_off..h_off + num_tiers],
-                                        ) == Ordering::Less;
-                                    if accept {
-                                        cur_score.copy_from_slice(&cand_score);
-                                        burst_changed = true;
-                                        if cmp_dense_lex(&cur_score, &global_best_score)
-                                            == Ordering::Less
-                                        {
-                                            global_best_score.copy_from_slice(&cur_score);
-                                            global_best_assign.clone_from(&state.unit_to_target);
-                                            stale_best = 0;
-                                        }
-                                    } else {
-                                        state.unplace(model, u2);
-                                        state.unplace(model, u1);
-                                        state.place(model, u1, t1);
-                                        state.place(model, u2, t2);
-                                    }
-                                } else {
-                                    state.place(model, u1, t1);
-                                    state.place(model, u2, t2);
-                                }
-                                if cmp_dense_lex(&cur_score, &history[h_off..h_off + num_tiers])
-                                    == Ordering::Less
-                                {
-                                    history[h_off..h_off + num_tiers].copy_from_slice(&cur_score);
-                                }
-                                lahc_step += 1;
-                            }
+                    // Facility-level VND (CloseTarget / OpenTarget / SwapTarget) + Dual-Guided ILS
+                    // perturbation when `GoalKind::FixedCost` is active. Leaves slot 6 free for
+                    // Adaptive LNS (and slots 0 / 4 already ran LAHC / TightPack above).
+                    if model.has_fixed_cost_goal && slot != 6 {
+                        if dual_field.is_some() && stale_best > 0 && stale_best.is_multiple_of(25) {
+                            restore_movable_snapshot(
+                                model,
+                                &mut state,
+                                &movable,
+                                &global_best_assign,
+                            );
+                            state.evaluate_dense(model, &mut cur_score);
+                            rebuild_phase_d_cache(
+                                model,
+                                &state,
+                                &movable,
+                                &mut target_units,
+                                &mut target_heat,
+                            );
+                            cache_dirty = false;
                         }
-                        if burst_changed {
+                        let do_perturb = if dual_field.is_some() {
+                            true
+                        } else {
+                            stale_best >= 4 && (slot == 3 || slot == 7)
+                        };
+                        let (fc_beat_global, fc_mutated) = fixed_cost_vnd_pass(
+                            model,
+                            &mut state,
+                            &movable,
+                            &is_movable,
+                            &target_units,
+                            dual_field.as_ref(),
+                            &mut cur_score,
+                            &mut cand_score,
+                            &mut delta_buf,
+                            &mut global_best_score,
+                            &mut global_best_assign,
+                            &mut evaluations,
+                            &mut rng,
+                            &time_exceeded,
+                            do_perturb,
+                        );
+                        if fc_mutated {
                             cache_dirty = true;
                         }
-                        continue;
+                        if fc_beat_global {
+                            stale_best = 0;
+                            continue;
+                        } else if dual_field.is_some() || fc_mutated {
+                            stale_best += 1;
+                            continue;
+                        }
                     }
 
-                    // Adaptive Multi-Mode Ruin-and-Recreate LNS:
-                    // Mode 0/1: Hot-target + random-target ruin (good for vector packing).
-                    // Mode 2: Focused unit-subset ruin across hot targets (preserves Depend providers).
+                    // Adaptive Multi-Mode Ruin-and-Recreate (ALNS):
+                    // Roulette-wheel selection over 3 ruin operators and 3 recreate orders,
+                    // updated online via exponential decay from actual incumbent/global gains.
                     ruined.clear();
                     let hot_pool = target_heat.len().min(16);
-                    if trial % 3 == 2 {
-                        let subset_k = 8 + rng.range(17);
-                        for _ in 0..subset_k {
-                            let u = if hot_pool > 0 && target_heat[0].0 > EPSILON && rng.range(3) != 0
-                            {
-                                let ht = target_heat[rng.range(hot_pool)].1;
-                                if target_units[ht].is_empty() {
-                                    movable[rng.range(movable.len())]
+                    let ruin_op = weighted_sample_index(&ruin_weights, &mut rng);
+                    let recreate_op = weighted_sample_index(&recreate_weights, &mut rng);
+                    match ruin_op {
+                        2 => {
+                            // Focused unit-subset ruin across hot targets (preserves Depend providers).
+                            let subset_k = 8 + rng.range(17);
+                            for _ in 0..subset_k {
+                                let u = if hot_pool > 0
+                                    && target_heat[0].0 > EPSILON
+                                    && rng.range(3) != 0
+                                {
+                                    let ht = target_heat[rng.range(hot_pool)].1;
+                                    if target_units[ht].is_empty() {
+                                        movable[rng.range(movable.len())]
+                                    } else {
+                                        target_units[ht][rng.range(target_units[ht].len())]
+                                    }
                                 } else {
-                                    target_units[ht][rng.range(target_units[ht].len())]
+                                    movable[rng.range(movable.len())]
+                                };
+                                if let Some(t) = state.unit_to_target[u]
+                                    && !ruined.iter().any(|&(ru, _)| ru == u)
+                                {
+                                    ruined.push((u, t));
                                 }
-                            } else {
-                                movable[rng.range(movable.len())]
-                            };
-                            if let Some(t) = state.unit_to_target[u]
-                                && !ruined.iter().any(|&(ru, _)| ru == u)
-                            {
-                                ruined.push((u, t));
                             }
                         }
-                    } else {
-                        picked_targets.clear();
-                        if model.has_pack_goal && trial.is_multiple_of(3) {
-                            // Consolidation LNS mode: pick 1-2 lightest non-empty targets (to
-                            // empty them) plus 1-2 random active targets to repack together.
+                        0 if model.has_pack_goal => {
+                            // Consolidation ruin: pick 1-2 lightest non-empty targets (to empty
+                            // them) plus 1-2 random active targets to repack together.
+                            picked_targets.clear();
                             for &(_, t) in target_heat.iter().rev() {
                                 if !target_units[t].is_empty() && !picked_targets.contains(&t) {
                                     picked_targets.push(t);
@@ -1892,34 +2944,50 @@ impl LocalSearchEngine {
                                     picked_targets.push(rt);
                                 }
                             }
-                        } else {
-                            if hot_pool > 0 && target_heat[0].0 > EPSILON {
-                                picked_targets.push(target_heat[rng.range(hot_pool)].1);
-                                if hot_pool > 1 {
-                                    let t2 = target_heat[rng.range(hot_pool)].1;
-                                    if !picked_targets.contains(&t2) {
-                                        picked_targets.push(t2);
+                            for &t in &picked_targets {
+                                for &u in &target_units[t] {
+                                    if is_movable[u] {
+                                        ruined.push((u, t));
                                     }
                                 }
                             }
-                            let extra = 1 + (trial % 3);
+                        }
+                        _ => {
+                            // Mode 0 (non-pack): 2 hot targets + 1-2 random targets.
+                            // Mode 1: 1 hot target + 2-3 random targets for wider diversification.
+                            picked_targets.clear();
+                            let n_hot = if ruin_op == 0 { 2 } else { 1 };
+                            if hot_pool > 0 && target_heat[0].0 > EPSILON {
+                                for _ in 0..n_hot.min(hot_pool) {
+                                    let ht = target_heat[rng.range(hot_pool)].1;
+                                    if !picked_targets.contains(&ht) {
+                                        picked_targets.push(ht);
+                                    }
+                                }
+                            }
+                            let extra = if ruin_op == 0 {
+                                1 + rng.range(2)
+                            } else {
+                                2 + rng.range(2)
+                            };
                             for _ in 0..extra {
                                 let rt = rng.range(model.num_targets());
                                 if !model.drained[rt] && !picked_targets.contains(&rt) {
                                     picked_targets.push(rt);
                                 }
                             }
-                        }
-                        for &t in &picked_targets {
-                            for &u in &target_units[t] {
-                                if is_movable[u] {
-                                    ruined.push((u, t));
+                            for &t in &picked_targets {
+                                for &u in &target_units[t] {
+                                    if is_movable[u] {
+                                        ruined.push((u, t));
+                                    }
                                 }
                             }
                         }
                     }
 
                     if ruined.len() < 2 {
+                        ruin_weights[ruin_op] = (0.8 * ruin_weights[ruin_op]).max(0.1);
                         stale_best += 1;
                         continue;
                     }
@@ -1938,7 +3006,7 @@ impl LocalSearchEngine {
 
                     order.clear();
                     order.extend(ruined.iter().map(|&(u, _)| u));
-                    match trial % 3 {
+                    match recreate_op {
                         0 => {
                             // Largest total/average demand first (works for target_demand too).
                             order.sort_by(|&a, &b| {
@@ -1966,11 +3034,19 @@ impl LocalSearchEngine {
 
                     let mut all_placed = true;
                     placed_order.clear();
-                    for &u in &order {
+                    'recreate: for &u in &order {
+                        if time_exceeded(evaluations) {
+                            all_placed = false;
+                            break;
+                        }
                         let elig = model.eligible_targets_for(u);
                         let mut best_t: Option<usize> = None;
                         let check_count = elig.len().min(target_sample);
                         for k in 0..check_count {
+                            if time_exceeded(evaluations) {
+                                all_placed = false;
+                                break 'recreate;
+                            }
                             let t = if elig.len() <= target_sample {
                                 elig[k]
                             } else {
@@ -2007,15 +3083,19 @@ impl LocalSearchEngine {
                     }
 
                     let h_off = (lahc_step % lahc_len) * num_tiers;
-                    let accepted = if all_placed && state.depend_all_ok(model) {
+                    let (accepted, improved_incumbent) = if all_placed && state.depend_all_ok(model)
+                    {
                         state.evaluate_dense(model, &mut cand_score);
-                        cmp_dense_lex(&cand_score, &cur_score) != Ordering::Greater
+                        let cmp_cur = cmp_dense_lex(&cand_score, &cur_score);
+                        let acc = cmp_cur != Ordering::Greater
                             || cmp_dense_lex(&cand_score, &history[h_off..h_off + num_tiers])
-                                == Ordering::Less
+                                == Ordering::Less;
+                        (acc, cmp_cur == Ordering::Less)
                     } else {
-                        false
+                        (false, false)
                     };
 
+                    let mut reward = 0.0_f64;
                     if accepted {
                         cur_score.copy_from_slice(&cand_score);
                         cache_dirty = true;
@@ -2023,8 +3103,10 @@ impl LocalSearchEngine {
                             global_best_score.copy_from_slice(&cur_score);
                             global_best_assign.clone_from(&state.unit_to_target);
                             stale_best = 0;
+                            reward = 4.0;
                         } else {
                             stale_best += 1;
+                            reward = if improved_incumbent { 2.0 } else { 0.5 };
                         }
                     } else {
                         for &u in &placed_order {
@@ -2035,6 +3117,9 @@ impl LocalSearchEngine {
                         }
                         stale_best += 1;
                     }
+                    ruin_weights[ruin_op] = (0.8 * ruin_weights[ruin_op] + 0.2 * reward).max(0.1);
+                    recreate_weights[recreate_op] =
+                        (0.8 * recreate_weights[recreate_op] + 0.2 * reward).max(0.1);
                     if cmp_dense_lex(&cur_score, &history[h_off..h_off + num_tiers])
                         == Ordering::Less
                     {
@@ -2099,6 +3184,61 @@ impl Solver for LocalSearchEngine {
     }
 }
 
+/// Rebuilds Phase D's `target_units` and `target_heat` caches in sync from `state`.
+fn rebuild_phase_d_cache(
+    model: &CompiledModel,
+    state: &AssignmentState,
+    movable: &[usize],
+    target_units: &mut [Vec<usize>],
+    target_heat: &mut Vec<(f64, usize)>,
+) {
+    let nr = model.num_resources();
+    for v in target_units.iter_mut() {
+        v.clear();
+    }
+    for &u in movable {
+        if let Some(t) = state.unit_to_target[u] {
+            target_units[t].push(u);
+        }
+    }
+    target_heat.clear();
+    let mut any_soft_excess = false;
+    for t in 0..model.num_targets() {
+        if model.drained[t] {
+            continue;
+        }
+        let mut soft_heat = 0.0_f64;
+        let mut util_heat = 0.0_f64;
+        for r in 0..nr {
+            let slot = t * nr + r;
+            let used = state.target_used[slot];
+            let soft = model.target_soft_capacity[slot];
+            let cap = model.target_capacity[slot];
+            if used > soft {
+                soft_heat += (used - soft) / cap.max(1.0);
+                any_soft_excess = true;
+            }
+            if cap > 0.0 {
+                util_heat += used / cap;
+            }
+        }
+        target_heat.push((
+            if soft_heat > 0.0 {
+                soft_heat
+            } else {
+                util_heat * 1e-4
+            },
+            t,
+        ));
+    }
+    if !any_soft_excess {
+        for (h, _) in target_heat.iter_mut() {
+            *h *= 1e4;
+        }
+    }
+    target_heat.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal));
+}
+
 /// Evaluates variable placement delta of `u` onto `t` while suppressing the one-time
 /// `FixedCost` opening step when `t == newly_opened` so units can populate a candidate facility
 /// before the exact full objective (including fixed cost) is checked.
@@ -2133,6 +3273,7 @@ fn try_place_units_allowed(
     newly_opened: Option<usize>,
     delta_buf: &mut [f64],
     evaluations: &mut u64,
+    time_exceeded: &impl Fn(u64) -> bool,
 ) -> Option<Vec<usize>> {
     let nt = model.num_tiers();
     let mut placed = Vec::with_capacity(units.len());
@@ -2141,6 +3282,9 @@ fn try_place_units_allowed(
     // Pre-order by static regret (2nd-best minus best affinity on allowed targets), then demand.
     let mut ordered: Vec<(f64, f64, usize)> = Vec::with_capacity(units.len());
     for &u in units {
+        if time_exceeded(*evaluations) {
+            return None;
+        }
         let mut best1 = f64::NEG_INFINITY;
         let mut best2 = f64::NEG_INFINITY;
         for &t in model.eligible_targets_for(u) {
@@ -2165,10 +3309,22 @@ fn try_place_units_allowed(
     });
 
     for &(_, _, u) in &ordered {
+        if time_exceeded(*evaluations) {
+            for &pu in placed.iter().rev() {
+                state.unplace(model, pu);
+            }
+            return None;
+        }
         let mut best_t: Option<usize> = None;
         for &t in model.eligible_targets_for(u) {
             if !allowed[t] {
                 continue;
+            }
+            if time_exceeded(*evaluations) {
+                for &pu in placed.iter().rev() {
+                    state.unplace(model, pu);
+                }
+                return None;
             }
             *evaluations += 1;
             if !state.fast_can_place(model, u, t) {
@@ -2210,49 +3366,79 @@ fn weighted_sample_index(weights: &[f64], rng: &mut SplitMix64) -> usize {
 }
 
 /// Attempts to assign all `movable` units onto `open_mask` targets using regret-per-demand
-/// ordering with optional dual capacity shadow prices `shadow_weight * lambda_t * w_agg(u, t)`
-/// scaled consistently with `df.aff_weight` and `df.resource_weights`.
+/// ordering with dual-unit-consistent reduced costs
+/// `-aff_weight * affinity(u, t) + shadow_weight * lambda_t * sum_r alpha_r * demand_on(u, t, r)`.
 /// Enforces 100% hard feasibility via `state.fast_can_place` and `state.depend_all_ok`;
-/// on any failure, restores the exact previous assignment and returns `false`.
+/// on any failure or timeout, restores the exact previous assignment and returns `false`.
 #[allow(clippy::too_many_arguments)]
 fn try_assign_open_set(
     model: &CompiledModel,
     state: &mut AssignmentState,
     movable: &[usize],
     open_mask: &[bool],
-    dual_field: Option<&DualField>,
+    df: &DualField,
     shadow_weight: f64,
     evaluations: &mut u64,
+    time_exceeded: &impl Fn(u64) -> bool,
 ) -> bool {
     let m = model.num_targets();
     let nr = model.num_resources();
-    let aff_weight = dual_field.map_or(1.0, |df| df.aff_weight);
-    let w_agg_for = |u: usize, t: usize| -> f64 {
-        if let Some(df) = dual_field {
-            let mut w = 0.0_f64;
-            for (r, &a) in df.resource_weights.iter().enumerate().take(nr) {
-                w += a * model.demand_on(u, t, r).max(0.0);
-            }
-            w
-        } else {
-            model.sort_demand(u)
-        }
-    };
 
-    // Fast global capacity pre-check (skip when target-dependent demands exist).
+    // Fast residual open-capacity pre-check over constrained resources (skip when target-dependent
+    // demands exist). Properly subtracts non-movable usage on open targets while ignoring pinned
+    // units sitting on closed targets.
     if model.unit_target_demand.is_none() {
-        for r in 0..nr {
-            let mut open_cap = 0.0_f64;
-            for t in 0..m {
-                if open_mask[t] && !model.drained[t] {
-                    open_cap += model.target_capacity[t * nr + r];
+        let mut has_cap_r = vec![false; nr];
+        let mut eff_lim = vec![f64::INFINITY; m * nr];
+        for &ci in &model.non_quota_constraints {
+            if let CompiledConstraint::Capacity {
+                resource_idx,
+                scope_key: None,
+                transient: false,
+                target_limits,
+                ..
+            } = &model.constraints[ci]
+            {
+                let r = *resource_idx;
+                has_cap_r[r] = true;
+                for (t, &lim) in target_limits.iter().enumerate() {
+                    let slot = t * nr + r;
+                    eff_lim[slot] = eff_lim[slot].min(lim);
                 }
             }
-            let mut total_dem = 0.0_f64;
-            for u in 0..model.num_units() {
-                total_dem += model.unit_demand[u * nr + r];
+        }
+        let mut movable_dem = vec![0.0_f64; nr];
+        let mut movable_on_open = vec![0.0_f64; nr];
+        for &u in movable {
+            let on_open = state.unit_to_target[u].is_some_and(|t| open_mask[t] && !model.drained[t]);
+            for r in 0..nr {
+                if has_cap_r[r] {
+                    let d = model.unit_demand[u * nr + r];
+                    movable_dem[r] += d;
+                    if on_open {
+                        movable_on_open[r] += d;
+                    }
+                }
             }
-            if open_cap + EPSILON < total_dem {
+        }
+        for r in 0..nr {
+            if !has_cap_r[r] {
+                continue;
+            }
+            let mut residual_open_cap = 0.0_f64;
+            let mut all_finite = true;
+            for t in 0..m {
+                if open_mask[t] && !model.drained[t] {
+                    let slot = t * nr + r;
+                    let lim = eff_lim[slot];
+                    if !lim.is_finite() {
+                        all_finite = false;
+                        break;
+                    }
+                    residual_open_cap += lim - state.target_used[slot];
+                }
+            }
+            if all_finite && residual_open_cap + movable_on_open[r] + EPSILON < movable_dem[r] {
                 return false;
             }
         }
@@ -2274,21 +3460,41 @@ fn try_assign_open_set(
         }
     }
 
+    let surrogate_dem = |u: usize, t: usize| -> f64 {
+        let mut w_agg = 0.0_f64;
+        for (r, &a) in df.alpha.iter().enumerate() {
+            if a > 0.0 {
+                w_agg += a * model.demand_on(u, t, r);
+            }
+        }
+        w_agg
+    };
+
     // Order movable units by descending (2nd-best eff_cost - 1st-best eff_cost) / demand.
     let mut ordered: Vec<(f64, f64, usize)> = Vec::with_capacity(movable.len());
     for &u in movable {
-        let dem = model.sort_demand(u).max(1e-6);
+        if time_exceeded(*evaluations) {
+            for &(su, prev) in &saved {
+                if let Some(pt) = prev {
+                    state.place(model, su, pt);
+                }
+            }
+            return false;
+        }
         let mut best1 = f64::INFINITY;
         let mut best2 = f64::INFINITY;
+        let mut w_sum = 0.0_f64;
+        let mut w_cnt = 0usize;
         for &t in &open_list {
             if !model.is_statically_eligible(u, t) {
                 continue;
             }
-            let mut eff = -model.affinity_for(u, t) * aff_weight;
-            if shadow_weight > 0.0
-                && let Some(df) = dual_field
-            {
-                eff += shadow_weight * df.target_shadow_price[t] * w_agg_for(u, t);
+            let w_agg = surrogate_dem(u, t);
+            w_sum += w_agg;
+            w_cnt += 1;
+            let mut eff = -model.affinity_for(u, t) * df.aff_weight;
+            if shadow_weight > 0.0 {
+                eff += shadow_weight * df.target_shadow_price[t] * w_agg;
             }
             if eff < best1 {
                 best2 = best1;
@@ -2297,6 +3503,11 @@ fn try_assign_open_set(
                 best2 = eff;
             }
         }
+        let dem = if w_cnt > 0 && w_sum > 1e-9 {
+            w_sum / w_cnt as f64
+        } else {
+            model.sort_demand(u).max(1e-6)
+        };
         let regret = if best2.is_finite() {
             (best2 - best1) / dem
         } else {
@@ -2311,22 +3522,42 @@ fn try_assign_open_set(
     });
 
     let mut placed: Vec<usize> = Vec::with_capacity(movable.len());
-    for &(_, _dem, u) in &ordered {
+    for &(_, _, u) in &ordered {
+        if time_exceeded(*evaluations) {
+            for &pu in placed.iter().rev() {
+                state.unplace(model, pu);
+            }
+            for &(su, prev) in &saved {
+                if let Some(pt) = prev {
+                    state.place(model, su, pt);
+                }
+            }
+            return false;
+        }
         let mut best_t: Option<usize> = None;
         let mut best_eff = f64::INFINITY;
         for &t in &open_list {
             if !model.is_statically_eligible(u, t) {
                 continue;
             }
+            if time_exceeded(*evaluations) {
+                for &pu in placed.iter().rev() {
+                    state.unplace(model, pu);
+                }
+                for &(su, prev) in &saved {
+                    if let Some(pt) = prev {
+                        state.place(model, su, pt);
+                    }
+                }
+                return false;
+            }
             *evaluations += 1;
             if !state.fast_can_place(model, u, t) {
                 continue;
             }
-            let mut eff = -model.affinity_for(u, t) * aff_weight;
-            if shadow_weight > 0.0
-                && let Some(df) = dual_field
-            {
-                eff += shadow_weight * df.target_shadow_price[t] * w_agg_for(u, t);
+            let mut eff = -model.affinity_for(u, t) * df.aff_weight;
+            if shadow_weight > 0.0 {
+                eff += shadow_weight * df.target_shadow_price[t] * surrogate_dem(u, t);
             }
             if eff < best_eff {
                 best_eff = eff;
@@ -2418,9 +3649,10 @@ fn run_dual_field_multistart(
                 state,
                 movable,
                 &open_mask,
-                Some(df),
+                df,
                 sw,
                 evaluations,
+                time_exceeded,
             ) {
                 state.evaluate_dense(model, cand_score);
                 polish_open_targets(
@@ -2457,12 +3689,44 @@ fn run_dual_field_multistart(
             })
     });
 
-    let total_dem: Vec<f64> = (0..nr)
-        .map(|r| {
-            (0..model.num_units())
-                .map(|u| model.unit_demand[u * nr + r])
-                .sum()
-        })
+    // Residual target capacity (eff_lim minus pinned/non-movable usage) and total movable demand
+    // for Bernoulli top-up on constrained resources only.
+    let mut eff_lim = vec![f64::INFINITY; m * nr];
+    for &ci in &model.non_quota_constraints {
+        if let CompiledConstraint::Capacity {
+            resource_idx,
+            scope_key: None,
+            transient: false,
+            target_limits,
+            ..
+        } = &model.constraints[ci]
+        {
+            let r = *resource_idx;
+            for (t, &lim) in target_limits.iter().enumerate() {
+                let slot = t * nr + r;
+                eff_lim[slot] = eff_lim[slot].min(lim);
+            }
+        }
+    }
+    let mut non_movable_used = vec![0.0_f64; m * nr];
+    for u in 0..model.num_units() {
+        if is_movable[u] {
+            continue;
+        }
+        if let Some(t) = state.unit_to_target[u] {
+            for r in 0..nr {
+                non_movable_used[t * nr + r] += model.demand_on(u, t, r);
+            }
+        } else if let Some(parts) = state.unit_splits.get(&u) {
+            for &(t, frac) in parts {
+                for r in 0..nr {
+                    non_movable_used[t * nr + r] += model.demand_on(u, t, r) * frac;
+                }
+            }
+        }
+    }
+    let movable_dem: Vec<f64> = (0..nr)
+        .map(|r| movable.iter().map(|&u| model.unit_demand[u * nr + r]).sum())
         .collect();
 
     let n05 = ranked
@@ -2487,7 +3751,7 @@ fn run_dual_field_multistart(
     }
 
     // Add 20 randomized Bernoulli draws from y_i^* (clamped to [0.02, 0.98]), topped up by y_i^*.
-    for sample_idx in 0..20 {
+    for sample_idx in 0..20usize {
         let mut mask = vec![false; m];
         for &t in &ranked {
             let p = df.target_marginal[t].clamp(0.02, 0.98);
@@ -2499,11 +3763,20 @@ fn run_dual_field_multistart(
             let slack_mult = 1.02 + 0.02 * (sample_idx % 4) as f64;
             for &t in &ranked {
                 let enough = (0..nr).all(|r| {
-                    let cap_sum: f64 = (0..m)
-                        .filter(|&i| mask[i])
-                        .map(|i| model.target_capacity[i * nr + r])
-                        .sum();
-                    cap_sum >= total_dem[r] * slack_mult
+                    if df.alpha[r] <= 0.0 {
+                        return true;
+                    }
+                    let mut cap_sum = 0.0_f64;
+                    for i in 0..m {
+                        if mask[i] && !model.drained[i] {
+                            let slot = i * nr + r;
+                            if !eff_lim[slot].is_finite() {
+                                return true;
+                            }
+                            cap_sum += (eff_lim[slot] - non_movable_used[slot]).max(0.0);
+                        }
+                    }
+                    cap_sum >= movable_dem[r] * slack_mult
                 });
                 if enough {
                     break;
@@ -2511,7 +3784,11 @@ fn run_dual_field_multistart(
                 mask[t] = true;
             }
         }
-        let sw = if sample_idx % 2 == 0 { 0.0 } else { 0.5 };
+        let sw = if sample_idx.is_multiple_of(2) {
+            0.0
+        } else {
+            0.5
+        };
         candidates.push((mask, sw));
     }
 
@@ -2525,13 +3802,15 @@ fn run_dual_field_multistart(
             state,
             movable,
             mask,
-            Some(df),
+            df,
             *sw,
             evaluations,
+            time_exceeded,
         ) {
             state.evaluate_dense(model, cand_score);
             let promising = cmp_dense_lex(cand_score, global_best_score) == Ordering::Less
-                || (global_best_score[0] > 0.0 && cand_score[0] <= global_best_score[0] * 1.04);
+                || (cand_score[0] - global_best_score[0])
+                    <= 0.05 * global_best_score[0].abs().max(1.0);
             if promising {
                 polish_open_targets(
                     model,
@@ -2578,11 +3857,15 @@ fn polish_open_targets(
         return;
     }
 
+    let mut best_s = vec![0.0_f64; nt];
     for _round in 0..4 {
         let mut improved = false;
         // 1-move across currently open targets.
         for u in 0..model.num_units() {
-            if !is_movable[u] || time_exceeded(*evaluations) {
+            if time_exceeded(*evaluations) {
+                break;
+            }
+            if !is_movable[u] {
                 continue;
             }
             let Some(cur_t) = state.unit_to_target[u] else {
@@ -2590,7 +3873,7 @@ fn polish_open_targets(
             };
             state.unplace(model, u);
             let mut best_t = cur_t;
-            let mut best_s = cur_score.to_vec();
+            best_s.copy_from_slice(cur_score);
             for &t in &open_list {
                 if t == cur_t || !model.is_statically_eligible(u, t) {
                     continue;
@@ -2622,7 +3905,11 @@ fn polish_open_targets(
         }
 
         // Bounded 2-swap across open targets (resolves tight capacity exchanges where 1-move stalls).
-        if model.num_units() <= 600 && open_list.len() >= 2 && open_list.len() <= 40 {
+        if !time_exceeded(*evaluations)
+            && model.num_units() <= 600
+            && open_list.len() >= 2
+            && open_list.len() <= 40
+        {
             let mut by_target: Vec<Vec<usize>> = vec![Vec::new(); m];
             for u in 0..model.num_units() {
                 if is_movable[u]
@@ -2631,9 +3918,11 @@ fn polish_open_targets(
                     by_target[t].push(u);
                 }
             }
+            // Only apply the `aff <= 0` fast-skip when Affinity and FixedCost are the ONLY active
+            // goals across ALL tiers (never ignore lower-tier tie-breakers).
             let pure_aff_fc = !model.has_non_separable_goals
                 && model.goals.iter().all(|g| {
-                    g.tier_idx != 0
+                    g.weight <= 0.0
                         || matches!(
                             g.kind,
                             crate::compiled::CompiledGoalKind::Affinity
@@ -2641,8 +3930,11 @@ fn polish_open_targets(
                         )
                 });
             let mut top_t: Vec<(f64, usize)> = Vec::with_capacity(open_list.len());
-            for u1 in 0..model.num_units() {
-                if !is_movable[u1] || time_exceeded(*evaluations) {
+            'u1_loop: for u1 in 0..model.num_units() {
+                if time_exceeded(*evaluations) {
+                    break;
+                }
+                if !is_movable[u1] {
                     continue;
                 }
                 let Some(t1) = state.unit_to_target[u1] else {
@@ -2659,6 +3951,9 @@ fn polish_open_targets(
                 let mut swapped = false;
                 for &(aff12, t2) in top_t.iter().take(4) {
                     for &u2 in &by_target[t2] {
+                        if time_exceeded(*evaluations) {
+                            break 'u1_loop;
+                        }
                         if state.unit_to_target[u2] != Some(t2)
                             || !model.is_statically_eligible(u2, t1)
                         {
@@ -2674,29 +3969,31 @@ fn polish_open_targets(
                         *evaluations += 1;
                         state.unplace(model, u1);
                         state.unplace(model, u2);
-                        let feasible = state.can_leave_scope(model, u1, t1, t2)
-                            && state.can_leave_scope(model, u2, t2, t1)
-                            && state.fast_can_place(model, u1, t2)
-                            && {
-                                state.place(model, u1, t2);
-                                let ok2 = state.fast_can_place(model, u2, t1);
-                                if !ok2 {
+                        let feasible = state.fast_can_place_defer_depend(model, u1, t2) && {
+                            state.place(model, u1, t2);
+                            let ok2 = state.fast_can_place_defer_depend(model, u2, t1);
+                            if ok2 {
+                                state.place(model, u2, t1);
+                                if model.depend_table_sizes.is_empty() || state.depend_all_ok(model)
+                                {
+                                    true
+                                } else {
+                                    state.unplace(model, u2);
                                     state.unplace(model, u1);
+                                    false
                                 }
-                                ok2
-                            };
+                            } else {
+                                state.unplace(model, u1);
+                                false
+                            }
+                        };
                         if feasible {
-                            state.place(model, u2, t1);
-                            let dep_ok =
-                                model.depend_table_sizes.is_empty() || state.depend_all_ok(model);
-                            if dep_ok {
-                                state.evaluate_dense(model, cand_score);
-                                if cmp_dense_lex(cand_score, cur_score) == Ordering::Less {
-                                    cur_score.copy_from_slice(cand_score);
-                                    improved = true;
-                                    swapped = true;
-                                    break;
-                                }
+                            state.evaluate_dense(model, cand_score);
+                            if cmp_dense_lex(cand_score, cur_score) == Ordering::Less {
+                                cur_score.copy_from_slice(cand_score);
+                                improved = true;
+                                swapped = true;
+                                break;
                             }
                             state.unplace(model, u2);
                             state.unplace(model, u1);
@@ -2712,7 +4009,7 @@ fn polish_open_targets(
         }
 
         open_list.retain(|&t| state.target_unit_count[t] > 0);
-        if !improved || open_list.len() <= 1 {
+        if !improved || open_list.len() <= 1 || time_exceeded(*evaluations) {
             break;
         }
     }
@@ -2727,9 +4024,13 @@ fn pull_units_into_target(
     t_open: usize,
     is_movable: &[bool],
     evaluations: &mut u64,
+    time_exceeded: &impl Fn(u64) -> bool,
 ) -> Vec<(usize, usize)> {
     let mut cands: Vec<(f64, usize, usize)> = Vec::new();
     for u in 0..model.num_units() {
+        if time_exceeded(*evaluations) {
+            return Vec::new();
+        }
         if !is_movable[u] {
             continue;
         }
@@ -2739,6 +4040,7 @@ fn pull_units_into_target(
         if cur_t == t_open || !model.is_statically_eligible(u, t_open) {
             continue;
         }
+        *evaluations += 1;
         let gain = model.affinity_for(u, t_open) - model.affinity_for(u, cur_t);
         if gain > EPSILON {
             let ratio = gain / model.sort_demand(u).max(1e-6);
@@ -2749,6 +4051,9 @@ fn pull_units_into_target(
 
     let mut pulled = Vec::new();
     for &(_, u, cur_t) in &cands {
+        if time_exceeded(*evaluations) {
+            break;
+        }
         *evaluations += 1;
         state.unplace(model, u);
         if !state.can_leave_scope(model, u, cur_t, t_open) || !state.fast_can_place(model, u, t_open)
@@ -2764,7 +4069,8 @@ fn pull_units_into_target(
 
 /// Runs one pass of generic facility-level VND (`CloseTarget`, `OpenTarget`, `SwapTarget`)
 /// and optional Dual-Guided ILS perturbation for problems with `GoalKind::FixedCost`.
-/// Returns `(improved_global_best, state_mutated)`.
+/// Returns `(beat_global_best, state_mutated)` where `beat_global_best` is true ONLY when
+/// `global_best_score` strictly improved.
 #[allow(clippy::too_many_arguments)]
 fn fixed_cost_vnd_pass(
     model: &CompiledModel,
@@ -2791,8 +4097,9 @@ fn fixed_cost_vnd_pass(
             continue;
         }
         if state.target_unit_count[t] > 0 {
-            // Only targets with zero pinned/non-movable units can actually be closed.
-            if target_units[t].len() == state.target_unit_count[t] {
+            // Only targets whose every unit is an atomic movable unit in `target_units[t]` can
+            // actually be closed (excludes targets holding pinned, non-movable, or split units).
+            if state.target_unit_count[t] == target_units[t].len() {
                 open_targets.push(t);
             }
         } else {
@@ -2841,9 +4148,16 @@ fn fixed_cost_vnd_pass(
         for &u in &unit_buf {
             state.unplace(model, u);
         }
-        if let Some(placed) =
-            try_place_units_allowed(model, state, &unit_buf, &allowed, None, delta_buf, evaluations)
-        {
+        if let Some(placed) = try_place_units_allowed(
+            model,
+            state,
+            &unit_buf,
+            &allowed,
+            None,
+            delta_buf,
+            evaluations,
+            time_exceeded,
+        ) {
             if state.depend_all_ok(model) {
                 state.evaluate_dense(model, cand_score);
                 if cmp_dense_lex(cand_score, cur_score) == Ordering::Less {
@@ -2858,13 +4172,12 @@ fn fixed_cost_vnd_pass(
                         evaluations,
                         time_exceeded,
                     );
-                    let mut improved_best = false;
-                    if cmp_dense_lex(cur_score, global_best_score) == Ordering::Less {
+                    let beat_global = cmp_dense_lex(cur_score, global_best_score) == Ordering::Less;
+                    if beat_global {
                         global_best_score.copy_from_slice(cur_score);
                         global_best_assign.clone_from(&state.unit_to_target);
-                        improved_best = true;
                     }
-                    return (improved_best, true);
+                    return (beat_global, true);
                 }
             }
             for &u in placed.iter().rev() {
@@ -2886,7 +4199,14 @@ fn fixed_cost_vnd_pass(
         if time_exceeded(*evaluations) {
             return (false, false);
         }
-        let pulled = pull_units_into_target(model, state, t_open, is_movable, evaluations);
+        let pulled = pull_units_into_target(
+            model,
+            state,
+            t_open,
+            is_movable,
+            evaluations,
+            time_exceeded,
+        );
         if pulled.is_empty() {
             continue;
         }
@@ -2904,13 +4224,12 @@ fn fixed_cost_vnd_pass(
                     evaluations,
                     time_exceeded,
                 );
-                let mut improved_best = false;
-                if cmp_dense_lex(cur_score, global_best_score) == Ordering::Less {
+                let beat_global = cmp_dense_lex(cur_score, global_best_score) == Ordering::Less;
+                if beat_global {
                     global_best_score.copy_from_slice(cur_score);
                     global_best_assign.clone_from(&state.unit_to_target);
-                    improved_best = true;
                 }
-                return (improved_best, true);
+                return (beat_global, true);
             }
         }
         for &(u, old_t) in pulled.iter().rev() {
@@ -2974,9 +4293,16 @@ fn fixed_cost_vnd_pass(
                     Some(t_open),
                     delta_buf,
                     evaluations,
+                    time_exceeded,
                 ) {
-                    let pulled =
-                        pull_units_into_target(model, state, t_open, is_movable, evaluations);
+                    let pulled = pull_units_into_target(
+                        model,
+                        state,
+                        t_open,
+                        is_movable,
+                        evaluations,
+                        time_exceeded,
+                    );
                     let ok = state.depend_all_ok(model);
                     if ok {
                         state.evaluate_dense(model, cand_score);
@@ -2992,13 +4318,13 @@ fn fixed_cost_vnd_pass(
                                 evaluations,
                                 time_exceeded,
                             );
-                            let mut improved_best = false;
-                            if cmp_dense_lex(cur_score, global_best_score) == Ordering::Less {
+                            let beat_global =
+                                cmp_dense_lex(cur_score, global_best_score) == Ordering::Less;
+                            if beat_global {
                                 global_best_score.copy_from_slice(cur_score);
                                 global_best_assign.clone_from(&state.unit_to_target);
-                                improved_best = true;
                             }
-                            return (improved_best, true);
+                            return (beat_global, true);
                         }
                     }
                     for &(u, old_t) in pulled.iter().rev() {
@@ -3029,8 +4355,9 @@ fn fixed_cost_vnd_pass(
                 .collect();
             let cur_snapshot = state.unit_to_target.clone();
             let temp = (cur_score[0].abs() * 0.002).max(1e-3);
+            let mut scratch = vec![0.0_f64; model.num_tiers()];
 
-            for attempt in 0..16 {
+            for attempt in 0..16usize {
                 if time_exceeded(*evaluations) {
                     break;
                 }
@@ -3060,23 +4387,23 @@ fn fixed_cost_vnd_pass(
                     allowed[to] = true;
                 }
 
-                let sw = if attempt % 2 == 0 { 0.0 } else { 0.5 };
+                let sw = if attempt.is_multiple_of(2) { 0.0 } else { 0.5 };
                 if !try_assign_open_set(
                     model,
                     state,
                     movable,
                     &allowed,
-                    Some(df),
+                    df,
                     sw,
                     evaluations,
+                    time_exceeded,
                 ) {
                     continue;
                 }
                 state.evaluate_dense(model, cand_score);
                 let promising = cmp_dense_lex(cand_score, cur_score) == Ordering::Less
-                    || (cur_score[0] > 0.0 && cand_score[0] <= cur_score[0] * 1.035);
+                    || (cand_score[0] - cur_score[0]) <= 0.05 * cur_score[0].abs().max(1.0);
                 if promising {
-                    let mut scratch = vec![0.0_f64; model.num_tiers()];
                     polish_open_targets(
                         model,
                         state,
@@ -3089,31 +4416,44 @@ fn fixed_cost_vnd_pass(
                     );
                 }
 
-                // Compare full lexicographic tiers: only apply Metropolis to worsening tier 0,
-                // never accept a move that ties tier 0 and worsens tier 1+.
-                let first_diff = cand_score
-                    .iter()
-                    .zip(cur_score.iter())
-                    .enumerate()
-                    .find(|(_, (c, cur))| (*c - *cur).abs() > EPSILON);
-                let is_better = matches!(first_diff, Some((_, (c, cur))) if c < cur);
-                let accept_metropolis = match first_diff {
-                    Some((0, (&c, &cur))) if c > cur && c.is_finite() && cur.is_finite() => {
-                        rng.next_f64() < (-(c - cur) / temp).exp()
+                let is_better = cmp_dense_lex(cand_score, cur_score) == Ordering::Less;
+                let accept_metropolis = if !is_better
+                    && cand_score.iter().all(|v| v.is_finite())
+                    && cur_score.iter().all(|v| v.is_finite())
+                {
+                    if let Some((k, (&cs, &bs))) = cand_score
+                        .iter()
+                        .zip(cur_score.iter())
+                        .enumerate()
+                        .find(|(_, (a, b))| (*a - *b).abs() > EPSILON)
+                    {
+                        let diff = cs - bs;
+                        if diff > 0.0 {
+                            let t_k = if k == 0 {
+                                temp
+                            } else {
+                                (bs.abs() * 0.002).max(1e-3)
+                            };
+                            rng.next_f64() < (-diff / t_k).exp()
+                        } else {
+                            true
+                        }
+                    } else {
+                        rng.next_f64() < 0.5
                     }
-                    _ => false,
+                } else {
+                    false
                 };
 
-                let mut improved_best = false;
-                if cmp_dense_lex(cand_score, global_best_score) == Ordering::Less {
+                let beat_global = cmp_dense_lex(cand_score, global_best_score) == Ordering::Less;
+                if beat_global {
                     global_best_score.copy_from_slice(cand_score);
                     global_best_assign.clone_from(&state.unit_to_target);
-                    improved_best = true;
                 }
 
-                if is_better || accept_metropolis {
+                if beat_global || is_better || accept_metropolis {
                     cur_score.copy_from_slice(cand_score);
-                    return (improved_best, true);
+                    return (beat_global, true);
                 }
                 restore_movable_snapshot(model, state, movable, &cur_snapshot);
             }
@@ -3122,6 +4462,9 @@ fn fixed_cost_vnd_pass(
 
         // Fallback when DualField is unavailable: random feasible facility swap.
         for _ in 0..6 {
+            if time_exceeded(*evaluations) {
+                break;
+            }
             let t_close = open_targets[rng.range(open_targets.len())];
             let t_open1 = closed_targets[rng.range(closed_targets.len())];
             let t_open2 = closed_targets[rng.range(closed_targets.len())];
@@ -3153,8 +4496,16 @@ fn fixed_cost_vnd_pass(
                 Some(t_open1),
                 delta_buf,
                 evaluations,
+                time_exceeded,
             ) {
-                let pulled = pull_units_into_target(model, state, t_open1, is_movable, evaluations);
+                let pulled = pull_units_into_target(
+                    model,
+                    state,
+                    t_open1,
+                    is_movable,
+                    evaluations,
+                    time_exceeded,
+                );
                 if state.depend_all_ok(model) {
                     state.evaluate_dense(model, cur_score);
                     polish_open_targets(
@@ -3167,13 +4518,12 @@ fn fixed_cost_vnd_pass(
                         evaluations,
                         time_exceeded,
                     );
-                    let mut improved_best = false;
-                    if cmp_dense_lex(cur_score, global_best_score) == Ordering::Less {
+                    let beat_global = cmp_dense_lex(cur_score, global_best_score) == Ordering::Less;
+                    if beat_global {
                         global_best_score.copy_from_slice(cur_score);
                         global_best_assign.clone_from(&state.unit_to_target);
-                        improved_best = true;
                     }
-                    return (improved_best, true);
+                    return (beat_global, true);
                 }
                 for &(u, old_t) in pulled.iter().rev() {
                     state.unplace(model, u);
@@ -3192,8 +4542,7 @@ fn fixed_cost_vnd_pass(
     (false, false)
 }
 
-/// Scale-invariant Shifted Log-Sum-Exp (Entropic Potential) Homotopy for
-/// `GoalKind::PeakQuotaUtilization`:
+/// Scale-invariant Shifted Log-Sum-Exp Homotopy for `GoalKind::PeakQuotaUtilization`:
 ///
 /// Minimizes the smooth strictly convex surrogate
 /// $S_\beta(x) = \sum_{q: L_q > 0} \exp(\operatorname{clamp}(\beta_{\text{eff}} (\rho_q(x) - \rho_{\text{ref}}), -60, 60))$
@@ -3371,7 +4720,6 @@ fn run_peak_quota_homotopy(
 
                     let sp = model.unit_split[u].as_ref();
                     let max_parts = sp.and_then(|s| s.max_parts).unwrap_or(usize::MAX);
-                    let min_f = sp.map_or(0.0, |s| s.min_fraction);
                     let q_den = sp.and_then(|s| s.quantum_denominator);
                     let same_label = sp.and_then(|s| s.same_label.as_deref());
 
@@ -3380,6 +4728,7 @@ fn run_peak_quota_homotopy(
                         if f_from <= EPSILON {
                             continue;
                         }
+                        let min_f_from = sp.map_or(0.0, |s| s.min_frac_on(model, u, t_from));
                         let mut eval_to = |t_to: usize| {
                             if t_to == t_from {
                                 return;
@@ -3387,28 +4736,34 @@ fn run_peak_quota_homotopy(
                             let to_existing = cur_parts.iter().any(|&(pt, _)| pt == t_to);
                             let only_full_replace = !to_existing && cur_parts.len() >= max_parts;
 
-                            // Quick `same_label` compatibility check with remaining parts
-                            // (all parts of a split must carry the label with equal value).
+                            // `same_label` compatibility check: all parts of a multi-part split
+                            // must carry `lbl` with equal value. When splitting an atomic unit
+                            // (`cur_parts.len() == 1`), also compare `t_from` against `t_to` so
+                            // incompatible targets can only be considered for a full atomic move
+                            // and never crowd out valid splits beyond `.take(8)`.
+                            let mut same_label_compatible = true;
                             if let Some(lbl) = same_label {
-                                let will_be_split = cur_parts.len() > 1 || !only_full_replace;
-                                if will_be_split {
-                                    let Some(to_lbl) = model.target_labels[t_to].get(lbl) else {
-                                        return;
-                                    };
-                                    for &(pt, _) in &cur_parts {
-                                        if pt == t_from && (only_full_replace || cur_parts.len() == 1)
-                                        {
-                                            continue;
-                                        }
-                                        let Some(p_lbl) = model.target_labels[pt].get(lbl) else {
-                                            return;
-                                        };
-                                        if !crate::model::values_equal(p_lbl, to_lbl) {
-                                            return;
+                                let to_lbl = model.target_labels[t_to].get(lbl);
+                                for &(pt, _) in &cur_parts {
+                                    if pt == t_from && only_full_replace {
+                                        continue;
+                                    }
+                                    match (model.target_labels[pt].get(lbl), to_lbl) {
+                                        (Some(p_lbl), Some(tl))
+                                            if crate::model::values_equal(p_lbl, tl) => {}
+                                        _ => {
+                                            same_label_compatible = false;
+                                            break;
                                         }
                                     }
                                 }
+                                if !same_label_compatible && cur_parts.len() > 1 {
+                                    return;
+                                }
                             }
+                            let effective_only_full_replace = only_full_replace
+                                || (cur_parts.len() == 1 && !same_label_compatible);
+                            let min_f_to = sp.map_or(0.0, |s| s.min_frac_on(model, u, t_to));
 
                             *evaluations += 1;
                             if let Some((df, dlse)) = best_lse_transfer_step(
@@ -3419,8 +4774,9 @@ fn run_peak_quota_homotopy(
                                 t_to,
                                 f_from,
                                 to_existing,
-                                only_full_replace,
-                                min_f,
+                                effective_only_full_replace,
+                                min_f_from,
+                                min_f_to,
                                 q_den,
                                 beta_eff,
                                 rho_ref,
@@ -3641,8 +4997,8 @@ fn run_peak_quota_homotopy(
     }
 
     // For atomic movable units, break discrete local minima via:
-    // 1. Virtual Relax-Then-Round (Convex LSE Relaxation + Iterative Pessimistic-Estimator
-    //    Rounding on S_beta — Raghavan 1988 / Jain 2001).
+    // 1. Virtual Relax-Then-Round (Convex Shifted LSE Relaxation + Raghavan 1988
+    //    Log-Space Conditional-Expectation MGF Rounding).
     // 2. Bottleneck Ejection Chains (2-move compound ejection q* -> q2 — Glover 1996).
     let has_atomic_movable = movable
         .iter()
@@ -3678,7 +5034,8 @@ fn run_peak_quota_homotopy(
 /// Computes the optimal feasible step `df` in `(0, f_from]` and its exact Shifted LSE delta
 /// when transferring fraction `df` of splittable unit `u` from `t_from` to `t_to`.
 /// Uses the strict convexity of $S_\beta(\text{df})$ for $O(|Q|)$ directional-derivative
-/// screening and 10-iteration bisection on $g'(\text{df}) = 0$.
+/// screening and 16-iteration bisection on $g'(\text{df}) = 0$ (evaluating both `lo` and midpoint
+/// so steep high-$\beta$ walls never reject a strictly improving `lo`).
 #[allow(clippy::too_many_arguments)]
 fn best_lse_transfer_step(
     model: &CompiledModel,
@@ -3689,7 +5046,8 @@ fn best_lse_transfer_step(
     f_from: f64,
     to_existing: bool,
     only_full_replace: bool,
-    min_f: f64,
+    min_f_from: f64,
+    min_f_to: f64,
     q_den: Option<u32>,
     beta_eff: f64,
     rho_ref: f64,
@@ -3738,8 +5096,7 @@ fn best_lse_transfer_step(
             let rho = (state.quota_used[q] + c * df).max(0.0) * inv_lim;
             let arg = beta_eff * (rho - rho_ref);
             if arg >= -60.0 {
-                let e = arg.min(60.0).exp();
-                g += beta_eff * (c * inv_lim) * e;
+                g += beta_eff * (c * inv_lim) * arg.min(60.0).exp();
             }
         }
         g
@@ -3765,6 +5122,9 @@ fn best_lse_transfer_step(
     };
 
     if only_full_replace {
+        if !to_existing && f_from < 1.0 - EPSILON && min_f_to > 0.0 && f_from + EPSILON < min_f_to {
+            return None;
+        }
         let d = eval_delta(f_from);
         return if d < -1e-12 { Some((f_from, d)) } else { None };
     }
@@ -3775,7 +5135,7 @@ fn best_lse_transfer_step(
     } else {
         let mut lo = 0.0_f64;
         let mut hi = f_from;
-        for _ in 0..10 {
+        for _ in 0..16 {
             let mid = 0.5 * (lo + hi);
             if eval_deriv(mid) < 0.0 {
                 lo = mid;
@@ -3783,10 +5143,17 @@ fn best_lse_transfer_step(
                 hi = mid;
             }
         }
-        0.5 * (lo + hi)
+        let mid = 0.5 * (lo + hi);
+        if lo > 0.0 && eval_delta(lo) < eval_delta(mid) {
+            lo
+        } else {
+            mid
+        }
     };
 
-    // Build discrete/feasible candidate steps respecting `quantum_denominator` and `min_fraction`.
+    // Build discrete/feasible candidate steps respecting `quantum_denominator`, `min_f_from`, and
+    // `min_f_to` (note: a full atomic transfer `df == 1.0` leaves `new_parts.len() == 1` and is
+    // not constrained by split-only `min_fraction` / `min_amount`).
     let mut best: Option<(f64, f64)> = None;
     let mut consider = |df: f64| {
         if df <= EPSILON || df > f_from + EPSILON {
@@ -3794,13 +5161,11 @@ fn best_lse_transfer_step(
         }
         let df = df.min(f_from);
         let rem = f_from - df;
-        if min_f > 0.0 {
-            if !to_existing && df + EPSILON < min_f {
-                return;
-            }
-            if rem > EPSILON && rem + EPSILON < min_f {
-                return;
-            }
+        if !to_existing && df < 1.0 - EPSILON && min_f_to > 0.0 && df + EPSILON < min_f_to {
+            return;
+        }
+        if rem > EPSILON && min_f_from > 0.0 && rem + EPSILON < min_f_from {
+            return;
         }
         let d = eval_delta(df);
         if d < -1e-12 && best.is_none_or(|(_, bd)| d < bd) {
@@ -3820,29 +5185,35 @@ fn best_lse_transfer_step(
         if t_hi != t_lo {
             consider((t_hi as f64) / qf);
         }
-        if min_f > 0.0 {
-            let min_ticks = (min_f * qf - 1e-9).ceil().max(1.0) as u32;
-            if min_ticks <= max_ticks {
-                consider((min_ticks as f64) / qf);
-                if max_ticks > min_ticks {
-                    consider(((max_ticks - min_ticks) as f64) / qf);
-                }
+        if !to_existing && min_f_to > 0.0 && min_f_to.is_finite() {
+            let min_to_ticks = (min_f_to * qf - 1e-9).ceil().max(1.0) as u32;
+            if min_to_ticks <= max_ticks {
+                consider((min_to_ticks as f64) / qf);
+            }
+        }
+        if min_f_from > 0.0 && min_f_from.is_finite() {
+            let min_from_ticks = (min_f_from * qf - 1e-9).ceil().max(1.0) as u32;
+            if max_ticks > min_from_ticks {
+                consider(((max_ticks - min_from_ticks) as f64) / qf);
             }
         }
         consider((max_ticks as f64) / qf);
     } else {
         consider(df_star);
-        if min_f > 0.0 {
-            if !to_existing && df_star < min_f {
-                consider(min_f);
+        if min_f_to > 0.0 || min_f_from > 0.0 {
+            if !to_existing && min_f_to.is_finite() && df_star < min_f_to {
+                consider(min_f_to);
             }
             let rem = f_from - df_star;
-            if rem > EPSILON && rem < min_f {
-                consider(f_from);
-                if f_from > min_f {
-                    consider(f_from - min_f);
-                }
+            if min_f_from > 0.0
+                && min_f_from.is_finite()
+                && rem > EPSILON
+                && rem < min_f_from
+                && f_from > min_f_from
+            {
+                consider(f_from - min_f_from);
             }
+            consider(f_from);
         }
     }
 
@@ -3850,15 +5221,19 @@ fn best_lse_transfer_step(
 }
 
 /// Virtual Relax-Then-Round for atomic `GoalKind::PeakQuotaUtilization`:
-/// 1. Relaxes atomic movable units into continuous probability distributions over their eligible
-///    targets on a lightweight `rel_quota: Vec<f64>` and solves the convex Shifted LSE relaxation
-///    via 1D pairwise Frank–Wolfe coordinate descent.
-/// 2. Rounds fractional units via **Iterative Pessimistic-Estimator Rounding** (Raghavan 1988 +
-///    Jain 2001): rounds waves of largest-impact fractional units to the atomic target minimizing
-///    $S_\beta$, re-optimizing remaining unrounded fractional units between waves to absorb
-///    rounding discrepancy.
-/// 3. Builds a 100%-feasible atomic `AssignmentState`, runs a short atomic LSE polish, and adopts
-///    the result if and only if exact `evaluate_dense` strictly improves `cur_score`.
+/// 1. Stage 1 relaxes quotas only, lifting atomic movable units into continuous probability
+///    distributions over their eligible targets on a lightweight `rel_quota: Vec<f64>` and solving
+///    the convex Shifted LSE relaxation via 1D pairwise Frank-Wolfe coordinate descent.
+/// 2. Stage 2 rounds units via **Raghavan (1988) Log-Space Conditional-Expectation MGF Rounding**:
+///    precomputes exact per-unit log-MGF factors $\ln M_{q, u} = \ln(\sum_t p_{u, t} \exp(\beta c_{q, u, t} / L_q))$
+///    stably via log-sum-exp, maintains `placed_rho[q]` and `log_prod[q] = sum_{v unrounded} ln M_{q, v}`,
+///    and selects the `fast_can_place`-feasible target minimizing exact per-target log-sum-exp
+///    $\ln \Delta \Phi(u \to t)$ without clamping. Because Stage 1 relaxes quotas only and Stage 2
+///    filters candidates by `fast_can_place`, the Raghavan conditional-expectation upper-bound
+///    invariant holds strictly on pure quota instances and serves as a guided rounding heuristic
+///    when additional hard constraints prune support targets.
+/// 3. Verifies 100% hard feasibility, runs a short atomic LSE polish, and adopts the result if
+///    and only if exact `evaluate_dense` strictly improves `cur_score`.
 #[allow(clippy::too_many_arguments)]
 fn run_atomic_relax_and_round(
     model: &CompiledModel,
@@ -3891,7 +5266,6 @@ fn run_atomic_relax_and_round(
         .iter()
         .map(|&u| vec![(state.unit_to_target[u].unwrap(), 1.0)])
         .collect();
-    let mut locked = vec![false; n_atom];
     let mut scratch: Vec<(usize, f64)> = Vec::with_capacity(16);
 
     let peak_of = |rq: &[f64]| -> f64 {
@@ -3919,7 +5293,7 @@ fn run_atomic_relax_and_round(
         });
     };
 
-    // Helper: one fractional pairwise Frank-Wolfe sweep over unlocked units in `active_indices`.
+    // Helper: one fractional pairwise Frank-Wolfe sweep over units in `active`.
     let mut fractional_sweep = |rq: &mut [f64],
                                 rparts: &mut [Vec<(usize, f64)>],
                                 active: &[usize],
@@ -3990,8 +5364,7 @@ fn run_atomic_relax_and_round(
                             let rho = (rq[q] + c * df).max(0.0) * inv;
                             let arg = beta_eff * (rho - rho_ref);
                             if arg >= -60.0 {
-                                let e = arg.min(60.0).exp();
-                                g += beta_eff * (c * inv) * e;
+                                g += beta_eff * (c * inv) * arg.min(60.0).exp();
                             }
                         }
                         g
@@ -3999,12 +5372,23 @@ fn run_atomic_relax_and_round(
                     if eval_deriv(0.0) >= -1e-12 {
                         return;
                     }
-                    let df = if eval_deriv(f_from) <= 0.0 {
-                        f_from
+                    let eval_delta = |df: f64| -> f64 {
+                        let mut d = 0.0_f64;
+                        for &(q, c) in &scratch {
+                            let inv = model.quota_inv_limit[q];
+                            let r0 = rq[q] * inv;
+                            let r1 = (rq[q] + c * df).max(0.0) * inv;
+                            d += (beta_eff * (r1 - rho_ref)).clamp(-60.0, 60.0).exp()
+                                - (beta_eff * (r0 - rho_ref)).clamp(-60.0, 60.0).exp();
+                        }
+                        d
+                    };
+                    let (df, dlse) = if eval_deriv(f_from) <= 0.0 {
+                        (f_from, eval_delta(f_from))
                     } else {
                         let mut lo = 0.0_f64;
                         let mut hi = f_from;
-                        for _ in 0..8 {
+                        for _ in 0..16 {
                             let mid = 0.5 * (lo + hi);
                             if eval_deriv(mid) < 0.0 {
                                 lo = mid;
@@ -4012,18 +5396,21 @@ fn run_atomic_relax_and_round(
                                 hi = mid;
                             }
                         }
-                        0.5 * (lo + hi)
+                        let mid = 0.5 * (lo + hi);
+                        let d_mid = eval_delta(mid);
+                        if lo > 0.0 {
+                            let d_lo = eval_delta(lo);
+                            if d_lo < d_mid {
+                                (lo, d_lo)
+                            } else {
+                                (mid, d_mid)
+                            }
+                        } else {
+                            (mid, d_mid)
+                        }
                     };
                     if df <= 1e-6 {
                         return;
-                    }
-                    let mut dlse = 0.0_f64;
-                    for &(q, c) in &scratch {
-                        let inv = model.quota_inv_limit[q];
-                        let r0 = rq[q] * inv;
-                        let r1 = (rq[q] + c * df).max(0.0) * inv;
-                        dlse += (beta_eff * (r1 - rho_ref)).clamp(-60.0, 60.0).exp()
-                            - (beta_eff * (r0 - rho_ref)).clamp(-60.0, 60.0).exp();
                     }
                     if dlse < -1e-12 && best_move.is_none_or(|(bd, _, _, _)| dlse < bd) {
                         best_move = Some((dlse, t_from, t_to, df));
@@ -4080,6 +5467,9 @@ fn run_atomic_relax_and_round(
             break;
         }
         for _ in 0..6 {
+            if time_exceeded(*evaluations) {
+                break;
+            }
             if !fractional_sweep(
                 &mut rel_quota,
                 &mut rel_parts,
@@ -4093,109 +5483,12 @@ fn run_atomic_relax_and_round(
         }
     }
 
-    // Stage 2: Iterative Pessimistic-Estimator Rounding (Raghavan 1988 + Jain 2001).
-    loop {
-        if time_exceeded(*evaluations) {
-            return;
-        }
-        let mut frac_indices: Vec<(f64, usize)> = Vec::new();
-        for idx in 0..n_atom {
-            if !locked[idx] && rel_parts[idx].len() > 1 {
-                let max_f = rel_parts[idx]
-                    .iter()
-                    .map(|&(_, f)| f)
-                    .fold(0.0_f64, f64::max);
-                let impact = model.sort_demand(atomic_movable[idx]) * (1.0 - max_f);
-                frac_indices.push((impact, idx));
-            }
-        }
-        if frac_indices.is_empty() {
-            break;
-        }
-        frac_indices.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-
-        let wave_len = if frac_indices.len() <= 8 {
-            1
-        } else {
-            (frac_indices.len() / 4).max(1)
-        };
-        let round_beta = 256.0_f64;
-
-        for &(_, idx) in frac_indices.iter().take(wave_len) {
-            let u = atomic_movable[idx];
-            // Remove fractional allocation from `rel_quota`.
-            for &(pt, pf) in &rel_parts[idx] {
-                apply_rel(&mut rel_quota, u, pt, -pf);
-            }
-            let rho_ref = peak_of(&rel_quota).max(1e-9);
-            let beta_eff = round_beta / rho_ref;
-
-            // Pick the single atomic target minimizing exact Shifted LSE (pessimistic estimator).
-            let elig = model.eligible_targets_for(u);
-            let mut best_t = rel_parts[idx][0].0;
-            let mut best_lse = f64::INFINITY;
-            let mut eval_cand = |t: usize| {
-                *evaluations += 1;
-                let mut dlse = 0.0_f64;
-                model.for_each_matching_quota(u, t, |q, ri, _, _| {
-                    let inv = model.quota_inv_limit[q];
-                    if inv > 0.0 {
-                        let inc = match ri {
-                            Some(r) => model.demand_on(u, t, r),
-                            None => 1.0,
-                        };
-                        if inc > 0.0 {
-                            let r0 = rel_quota[q] * inv;
-                            let r1 = (rel_quota[q] + inc) * inv;
-                            dlse += (beta_eff * (r1 - rho_ref)).clamp(-60.0, 60.0).exp()
-                                - (beta_eff * (r0 - rho_ref)).clamp(-60.0, 60.0).exp();
-                        }
-                    }
-                });
-                if dlse < best_lse {
-                    best_lse = dlse;
-                    best_t = t;
-                }
-            };
-            if elig.len() <= target_sample {
-                for &t in elig {
-                    eval_cand(t);
-                }
-            } else {
-                for &(pt, _) in &rel_parts[idx] {
-                    eval_cand(pt);
-                }
-            }
-
-            rel_parts[idx].clear();
-            rel_parts[idx].push((best_t, 1.0));
-            apply_rel(&mut rel_quota, u, best_t, 1.0);
-            locked[idx] = true;
-        }
-
-        // Re-optimize remaining unrounded fractional units to absorb rounding discrepancy.
-        let remaining: Vec<usize> = frac_indices
-            .iter()
-            .skip(wave_len)
-            .map(|&(_, idx)| idx)
-            .collect();
-        if !remaining.is_empty() {
-            for _ in 0..2 {
-                if !fractional_sweep(
-                    &mut rel_quota,
-                    &mut rel_parts,
-                    &remaining,
-                    256.0,
-                    evaluations,
-                    rng,
-                ) {
-                    break;
-                }
-            }
-        }
+    if time_exceeded(*evaluations) {
+        return;
     }
 
-    // Stage 3: Build & verify a real 100%-feasible atomic `AssignmentState` from the rounded targets.
+    // Stage 2: Raghavan (1988) Log-Space Conditional-Expectation MGF Rounding directly into a
+    // hard-feasible `AssignmentState`.
     let mut is_atom_movable = vec![false; model.num_units()];
     for &u in &atomic_movable {
         is_atom_movable[u] = true;
@@ -4213,35 +5506,188 @@ fn run_atomic_relax_and_round(
         cand_state.place_split(model, u, parts.clone());
     }
 
-    for (idx, &u) in atomic_movable.iter().enumerate() {
-        let rounded_t = rel_parts[idx][0].0;
-        if cand_state.fast_can_place(model, u, rounded_t) {
-            cand_state.place(model, u, rounded_t);
-        } else {
-            // Fallback to best feasible eligible target minimizing LSE.
-            let rho_ref = cand_state.peak_quota_utilization(model).max(1e-9);
-            let beta_eff = 256.0 / rho_ref;
-            let mut fb_t: Option<usize> = None;
-            let mut fb_lse = f64::INFINITY;
-            for &t in model.eligible_targets_for(u) {
+    let mut placed_rho = vec![0.0_f64; model.num_quotas];
+    let mut active_quotas = 0usize;
+    for (q, (&used, &inv)) in cand_state
+        .quota_used
+        .iter()
+        .zip(model.quota_inv_limit.iter())
+        .enumerate()
+    {
+        if inv > 0.0 {
+            placed_rho[q] = used * inv;
+            active_quotas += 1;
+        }
+    }
+    if active_quotas == 0 {
+        return;
+    }
+
+    let rho_frac = peak_of(&rel_quota).max(1e-9);
+    let beta_round = (4.0 * ((active_quotas as f64) + 2.0).ln()).clamp(12.0, 64.0);
+    let beta_eff = beta_round / rho_frac;
+
+    // Precompute exact per-unit log-MGF factors `ln M_{q, u} = ln(sum_t p_{u,t} exp(beta * c_{q,u,t} / L_q))`
+    // stably via log-sum-exp, and accumulate `log_prod[q] = sum_{v unrounded} ln M_{q, v}`.
+    let mut log_prod = vec![0.0_f64; model.num_quotas];
+    let mut unit_log_mgf: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_atom];
+    let mut mgf_terms: Vec<(usize, f64, f64)> = Vec::with_capacity(32);
+
+    for idx in 0..n_atom {
+        if time_exceeded(*evaluations) {
+            return;
+        }
+        let u = atomic_movable[idx];
+        mgf_terms.clear();
+        for &(pt, pf) in &rel_parts[idx] {
+            if pf <= 0.0 {
+                continue;
+            }
+            model.for_each_matching_quota(u, pt, |q, ri, _, _| {
+                let inv = model.quota_inv_limit[q];
+                if inv > 0.0 {
+                    let load = match ri {
+                        Some(r) => model.demand_on(u, pt, r),
+                        None => 1.0,
+                    };
+                    if load > 0.0 {
+                        mgf_terms.push((q, pf, beta_eff * load * inv));
+                    }
+                }
+            });
+        }
+        if mgf_terms.is_empty() {
+            continue;
+        }
+        mgf_terms.sort_unstable_by_key(|&(q, _, _)| q);
+        let mut i = 0;
+        while i < mgf_terms.len() {
+            let q = mgf_terms[i].0;
+            let mut j = i;
+            let mut p_touched = 0.0_f64;
+            let mut max_a = 0.0_f64;
+            while j < mgf_terms.len() && mgf_terms[j].0 == q {
+                p_touched += mgf_terms[j].1;
+                if mgf_terms[j].2 > max_a {
+                    max_a = mgf_terms[j].2;
+                }
+                j += 1;
+            }
+            let p_zero = (1.0 - p_touched).max(0.0);
+            let mut sum_exp = if p_zero > 0.0 {
+                p_zero * (-max_a).exp()
+            } else {
+                0.0
+            };
+            for &(_, pf, a) in &mgf_terms[i..j] {
+                sum_exp += pf * (a - max_a).exp();
+            }
+            let ln_m = if sum_exp > 0.0 {
+                (max_a + sum_exp.ln()).max(0.0)
+            } else {
+                0.0
+            };
+            if ln_m > 0.0 {
+                unit_log_mgf[idx].push((q, ln_m));
+                log_prod[q] += ln_m;
+            }
+            i = j;
+        }
+    }
+
+    // Round largest-demand units first (breaking ties by higher fractionality) so big units
+    // secure hard-feasible slots before smaller units while preserving exact MGF expectations.
+    let mut round_order: Vec<(f64, f64, usize)> = (0..n_atom)
+        .map(|idx| {
+            let max_f = rel_parts[idx]
+                .iter()
+                .map(|&(_, f)| f)
+                .fold(0.0_f64, f64::max);
+            (model.sort_demand(atomic_movable[idx]), 1.0 - max_f, idx)
+        })
+        .collect();
+    round_order.sort_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then_with(|| b.1.total_cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+
+    let mut cand_targets: Vec<usize> = Vec::with_capacity(target_sample.min(model.num_targets()));
+    let mut scratch_terms: Vec<f64> = Vec::with_capacity(16);
+    for &(_, _, idx) in &round_order {
+        if time_exceeded(*evaluations) {
+            return;
+        }
+        let u = atomic_movable[idx];
+        // Condition out unit `u`'s MGF factor before scoring candidate atomic placements.
+        for &(q, ln_m) in &unit_log_mgf[idx] {
+            log_prod[q] = (log_prod[q] - ln_m).max(0.0);
+        }
+
+        let elig = model.eligible_targets_for(u);
+        cand_targets.clear();
+        if elig.len() <= target_sample {
+            for &t in elig {
                 if time_exceeded(*evaluations) {
                     return;
                 }
                 *evaluations += 1;
                 if cand_state.fast_can_place(model, u, t) {
-                    let dlse = cand_state.delta_quota_lse(model, u, t, 1.0, beta_eff, rho_ref);
-                    if dlse < fb_lse {
-                        fb_lse = dlse;
-                        fb_t = Some(t);
+                    cand_targets.push(t);
+                }
+            }
+        } else {
+            for &(pt, _) in &rel_parts[idx] {
+                if time_exceeded(*evaluations) {
+                    return;
+                }
+                *evaluations += 1;
+                if cand_state.fast_can_place(model, u, pt) {
+                    cand_targets.push(pt);
+                }
+            }
+            if cand_targets.is_empty() {
+                for &t in elig {
+                    if time_exceeded(*evaluations) {
+                        return;
+                    }
+                    *evaluations += 1;
+                    if cand_state.fast_can_place(model, u, t) {
+                        cand_targets.push(t);
+                        if cand_targets.len() >= target_sample {
+                            break;
+                        }
                     }
                 }
             }
-            if let Some(t) = fb_t {
-                cand_state.place(model, u, t);
-            } else {
-                return;
-            }
         }
+        if cand_targets.is_empty() {
+            return;
+        }
+
+        let best_t = select_raghavan_target(
+            model,
+            u,
+            &cand_targets,
+            beta_eff,
+            &placed_rho,
+            &log_prod,
+            &mut scratch_terms,
+        );
+
+        cand_state.place(model, u, best_t);
+        model.for_each_matching_quota(u, best_t, |q, ri, _, _| {
+            let inv = model.quota_inv_limit[q];
+            if inv > 0.0 {
+                let inc = match ri {
+                    Some(r) => model.demand_on(u, best_t, r),
+                    None => 1.0,
+                };
+                if inc > 0.0 {
+                    placed_rho[q] += inc * inv;
+                }
+            }
+        });
     }
 
     if (!model.depend_table_sizes.is_empty() && !cand_state.depend_all_ok(model))
@@ -4278,18 +5724,7 @@ fn run_atomic_relax_and_round(
                 let mut best_t: Option<usize> = None;
                 let mut best_dlse = -1e-12;
                 let check_len = elig.len().min(target_sample);
-                let stride = if elig.len() > check_len {
-                    (elig.len() / check_len.max(1)).max(1)
-                } else {
-                    1
-                };
-                let start_off = if elig.len() > check_len {
-                    (u * 17) % elig.len()
-                } else {
-                    0
-                };
-                for k in 0..check_len {
-                    let t = elig[(start_off + k * stride) % elig.len()];
+                for &t in elig.iter().take(check_len) {
                     if t == from_t {
                         continue;
                     }
@@ -4350,6 +5785,64 @@ fn run_atomic_relax_and_round(
     }
 }
 
+/// Selects the candidate target minimizing exact per-target log-sum-exp of positive Raghavan MGF
+/// increments $\ln \Delta\Phi(u \to t) = \ln \sum_q e^{\text{post\_l}_q}(1 - e^{-d_q})$ with zero
+/// clamping and zero overflow/underflow across the full `f64` range. Preserves candidate order on
+/// exact ties (requires strictly `< best_log_dphi - 1e-12`).
+fn select_raghavan_target(
+    model: &CompiledModel,
+    u: usize,
+    cand_targets: &[usize],
+    beta_eff: f64,
+    placed_rho: &[f64],
+    log_prod: &[f64],
+    scratch_terms: &mut Vec<f64>,
+) -> usize {
+    let mut best_t = cand_targets[0];
+    let mut best_log_dphi = f64::INFINITY;
+    for (ci, &t) in cand_targets.iter().enumerate() {
+        scratch_terms.clear();
+        let mut max_l = f64::NEG_INFINITY;
+        model.for_each_matching_quota(u, t, |q, ri, _, _| {
+            let inv = model.quota_inv_limit[q];
+            if inv > 0.0 {
+                let inc = match ri {
+                    Some(r) => model.demand_on(u, t, r),
+                    None => 1.0,
+                };
+                if inc > 0.0 {
+                    let d = beta_eff * inc * inv;
+                    let post_l = beta_eff * placed_rho[q] + log_prod[q] + d;
+                    let log_factor = if d >= 40.0 {
+                        0.0
+                    } else {
+                        (-(-d).exp_m1()).ln()
+                    };
+                    let term_l = post_l + log_factor;
+                    if term_l > max_l {
+                        max_l = term_l;
+                    }
+                    scratch_terms.push(term_l);
+                }
+            }
+        });
+        let log_dphi = if scratch_terms.is_empty() {
+            f64::NEG_INFINITY
+        } else {
+            let mut sum_exp = 0.0_f64;
+            for &tl in scratch_terms.iter() {
+                sum_exp += (tl - max_l).exp();
+            }
+            max_l + sum_exp.ln()
+        };
+        if ci == 0 || log_dphi < best_log_dphi - 1e-12 {
+            best_log_dphi = log_dphi;
+            best_t = t;
+        }
+    }
+    best_t
+}
+
 /// Bottleneck Ejection Chains (2-move compound ejection $q^* \to q_2$, Glover 1996):
 /// Repeatedly identifies the exact bottleneck quota $q^* = \arg\max_q \rho_q$ and searches for
 /// either a 1-move or a 2-move compound ejection (`u1` off $q^*$ onto `t1_new` creating new peak
@@ -4402,7 +5895,10 @@ fn run_bottleneck_ejection_chains(
         load
     };
 
-    for round in 0..16 {
+    let mut q_star_units: Vec<(f64, usize, usize)> = Vec::new();
+    let mut q2_units: Vec<(f64, usize, usize)> = Vec::new();
+
+    for _round in 0..16 {
         if time_exceeded(*evaluations) {
             break;
         }
@@ -4414,7 +5910,7 @@ fn run_bottleneck_ejection_chains(
         }
 
         // Collect atomic movable units loading q_star (descending load on q_star).
-        let mut q_star_units: Vec<(f64, usize, usize)> = Vec::new();
+        q_star_units.clear();
         for &u in movable {
             if !model.splittable[u]
                 && let Some(t) = state.unit_to_target[u]
@@ -4437,19 +5933,7 @@ fn run_bottleneck_ejection_chains(
                 break;
             }
             let elig1 = model.eligible_targets_for(u1);
-            let n1 = elig1.len().min(64);
-            let stride1 = if elig1.len() > n1 {
-                (elig1.len() / n1.max(1)).max(1)
-            } else {
-                1
-            };
-            let off1 = if elig1.len() > n1 {
-                (round * 13 + u1 * 7) % elig1.len()
-            } else {
-                0
-            };
-            for k1 in 0..n1 {
-                let t1_new = elig1[(off1 + k1 * stride1) % elig1.len()];
+            for &t1_new in elig1.iter().take(16) {
                 if time_exceeded(*evaluations) {
                     break 'outer;
                 }
@@ -4491,7 +5975,7 @@ fn run_bottleneck_ejection_chains(
                     let q2_inv = model.quota_inv_limit[q2];
                     let q2_need = (state.quota_used[q2] - (cur_peak - EPSILON) / q2_inv).max(0.0);
 
-                    let mut q2_units: Vec<(f64, usize, usize)> = Vec::new();
+                    q2_units.clear();
                     for &u2 in movable {
                         if u2 != u1
                             && !model.splittable[u2]
@@ -4509,20 +5993,7 @@ fn run_bottleneck_ejection_chains(
                         if time_exceeded(*evaluations) {
                             break;
                         }
-                        let elig2 = model.eligible_targets_for(u2);
-                        let n2 = elig2.len().min(64);
-                        let stride2 = if elig2.len() > n2 {
-                            (elig2.len() / n2.max(1)).max(1)
-                        } else {
-                            1
-                        };
-                        let off2 = if elig2.len() > n2 {
-                            (round * 19 + u2 * 11) % elig2.len()
-                        } else {
-                            0
-                        };
-                        for k2 in 0..n2 {
-                            let t2_new = elig2[(off2 + k2 * stride2) % elig2.len()];
+                        for &t2_new in model.eligible_targets_for(u2).iter().take(16) {
                             if t2_new == t2 {
                                 continue;
                             }
@@ -4592,22 +6063,23 @@ fn run_bottleneck_ejection_chains(
     }
 }
 
-/// Lagrangian Feasibility Tunneling (Strategic Oscillation + Dual Shadow Prices,
-/// Yagiura–Ibaraki–Glover 2004):
+/// Penalty-Guided Feasibility Escape for tight pure-capacity discrete problems:
 ///
-/// On tight pure-capacity discrete problems (GAP, Bin Packing, SSCFLP), feasible solutions often
-/// form disconnected islands under feasible 1-moves. This pass:
-/// 1. Relaxes unscoped `Capacity` into per-(target, resource) shadow prices $\lambda_{t,r} > 0$,
-///    minimizing $L(x, \lambda) = f_0(x) + \sum_{t,r} \lambda_{t,r} \max(0, \text{used}_{t,r} - \text{lim}_{t,r})$.
-/// 2. Tunnels briefly into the slightly-infeasible region (2 Lagrangian 1-move sweeps, plus a
-///    Lagrangian facility-close probe when `FixedCost` is active).
-/// 3. Repairs back to the feasible boundary via multiplicative subgradient dual ascent
-///    ($\lambda_{t,r} \leftarrow 2.0\,\lambda_{t,r}$ on overloaded slots) and reduced-cost
-///    ejections.
+/// On tight capacity-constrained discrete problems (GAP, Bin Packing, SSCFLP), feasible solutions
+/// can form disconnected basins under strictly feasible 1-moves. This heuristic pass:
+/// 1. Relaxes unscoped non-transient `Capacity` into per-(target, resource) linear overage
+///    penalties $\lambda_{t,r} > 0$, minimizing
+///    $P(x, \lambda) = f_0(x) + \sum_{t,r} \lambda_{t,r} \max(0, \text{used}_{t,r} - \text{lim}_{t,r})$.
+/// 2. Takes 2 penalized 1-move sweeps (plus an optional closable-target disperse probe when
+///    `FixedCost` is active) to cross narrow capacity barriers.
+/// 3. Escalates penalties multiplicatively ($\lambda_{t,r} \leftarrow 2\lambda_{t,r}$) on
+///    overloaded slots and ejects lowest-cost units back to hard feasibility.
 /// 4. Commits if and only if the landed state is 100% feasible and strictly improves `cur_score`;
-///    otherwise restores the exact pre-tunnel feasible state.
+///    otherwise restores the exact pre-escape feasible state.
+///
+/// Returns `(mutated, beat_global_best)`.
 #[allow(clippy::too_many_arguments)]
-fn run_lagrangian_tunneling_pass(
+fn run_penalty_feasibility_escape(
     model: &CompiledModel,
     state: &mut AssignmentState,
     movable: &[usize],
@@ -4620,11 +6092,11 @@ fn run_lagrangian_tunneling_pass(
     rng: &mut SplitMix64,
     time_exceeded: &impl Fn(u64) -> bool,
     attempt: usize,
-) -> bool {
+) -> (bool, bool) {
     let nr = model.num_resources();
     let nt = model.num_targets();
     if nr == 0 || nt < 2 || cur_score.is_empty() || model.has_non_separable_goals {
-        return false;
+        return (false, false);
     }
 
     // Verify every non-quota constraint is strictly unscoped non-transient `Capacity` or `Drain`
@@ -4647,22 +6119,23 @@ fn run_lagrangian_tunneling_pass(
                 }
             }
             crate::compiled::CompiledConstraint::Drain { .. } => {}
-            _ => return false,
+            _ => return (false, false),
         }
     }
     if !has_cap {
-        return false;
+        return (false, false);
     }
 
-    // Bit-exact snapshot of pre-tunnel feasible state for guaranteed safe rollback.
+    // Bit-exact snapshot of pre-escape feasible state for guaranteed safe rollback.
     let saved_state = state.clone();
 
-    // Scale-calibrate initial Lagrangian shadow prices from current tier-0 score & demand.
+    // Scale-calibrate initial overage penalties from current tier-0 score & demand.
+    // Floor at `1e-6` (not `1.0`) so small-scale objectives like `Balance::Squares` remain active.
     let mut total_dem = 0.0_f64;
     for &u in movable {
         total_dem += model.sort_demand(u);
     }
-    let avg_cost = (cur_score[0].abs() / (movable.len() as f64).max(1.0)).max(1.0);
+    let avg_cost = (cur_score[0].abs() / (movable.len() as f64).max(1.0)).max(1e-6);
     let avg_dem = (total_dem / (movable.len() as f64).max(1.0)).max(1e-6);
     const SCALES: [f64; 4] = [0.25, 0.6, 1.1, 1.8];
     let init_lambda = (avg_cost / avg_dem) * SCALES[attempt % SCALES.len()];
@@ -4681,12 +6154,12 @@ fn run_lagrangian_tunneling_pass(
         ex
     };
 
-    // Helper: evaluate exact Lagrangian delta of placing unplaced `u` onto `t` (vs. current state).
-    let lagrangian_place_cost = |st: &AssignmentState,
-                                 u: usize,
-                                 t: usize,
-                                 lam: &[f64],
-                                 dbuf: &mut [f64]|
+    // Helper: evaluate penalized delta of placing unplaced `u` onto `t` (vs. current state).
+    let penalized_place_cost = |st: &AssignmentState,
+                                u: usize,
+                                t: usize,
+                                lam: &[f64],
+                                dbuf: &mut [f64]|
      -> f64 {
         st.delta_place_separable(model, u, t, dbuf);
         let mut pen = 0.0_f64;
@@ -4705,11 +6178,21 @@ fn run_lagrangian_tunneling_pass(
         dbuf[0] + pen
     };
 
-    // Optional FixedCost tunneling kick: close 1 random open target by dispersing its units to
-    // other currently-open targets under Lagrangian pricing (temporarily overflowing them).
+    // Optional FixedCost probe: close 1 random closable open target by dispersing its units to
+    // other currently-open targets under linear overage penalties (temporarily overflowing them).
     if model.has_fixed_cost_goal && attempt.is_multiple_of(2) {
+        let mut movable_count = vec![0usize; nt];
+        for &u in movable {
+            if let Some(t) = state.unit_to_target[u] {
+                movable_count[t] += 1;
+            }
+        }
         let open_targets: Vec<usize> = (0..nt)
-            .filter(|&t| !model.drained[t] && state.target_unit_count[t] > 0)
+            .filter(|&t| {
+                !model.drained[t]
+                    && state.target_unit_count[t] > 0
+                    && state.target_unit_count[t] == movable_count[t]
+            })
             .collect();
         if open_targets.len() >= 2 {
             let t_close = open_targets[rng.range(open_targets.len())];
@@ -4730,7 +6213,7 @@ fn run_lagrangian_tunneling_pass(
                         continue;
                     }
                     *evaluations += 1;
-                    let c = lagrangian_place_cost(state, u, t, &lambda, delta_buf);
+                    let c = penalized_place_cost(state, u, t, &lambda, delta_buf);
                     if c < best_c {
                         best_c = c;
                         best_t = Some(t);
@@ -4745,7 +6228,7 @@ fn run_lagrangian_tunneling_pass(
         }
     }
 
-    // Phase 1: Tunnel into slightly-infeasible region (2 Lagrangian 1-move sweeps).
+    // Phase 1: Explore slightly-infeasible region (2 penalized 1-move sweeps).
     for _ in 0..2 {
         if time_exceeded(*evaluations) {
             break;
@@ -4763,7 +6246,7 @@ fn run_lagrangian_tunneling_pass(
                 continue;
             }
             state.unplace(model, u);
-            let cur_c = lagrangian_place_cost(state, u, from_t, &lambda, delta_buf);
+            let cur_c = penalized_place_cost(state, u, from_t, &lambda, delta_buf);
             let mut best_t = from_t;
             let mut best_c = cur_c - 1e-9;
             for &t in elig {
@@ -4771,7 +6254,7 @@ fn run_lagrangian_tunneling_pass(
                     continue;
                 }
                 *evaluations += 1;
-                let c = lagrangian_place_cost(state, u, t, &lambda, delta_buf);
+                let c = penalized_place_cost(state, u, t, &lambda, delta_buf);
                 if c < best_c {
                     best_c = c;
                     best_t = t;
@@ -4787,14 +6270,14 @@ fn run_lagrangian_tunneling_pass(
         }
     }
 
-    // Phase 2: Subgradient dual ascent + reduced-cost feasibility repair (up to 8 rounds).
+    // Phase 2: Multiplicative penalty escalation + lowest-cost feasibility repair (up to 8 rounds).
     let mut landed_feasible = cap_excess(state) <= EPSILON;
+    let mut target_over = vec![false; nt];
     for _round in 0..8 {
         if landed_feasible || time_exceeded(*evaluations) {
             break;
         }
-        // Multiplicative dual ascent on overloaded (target, resource) slots.
-        let mut target_over = vec![false; nt];
+        target_over.fill(false);
         for (t, over_flag) in target_over.iter_mut().enumerate() {
             for r in 0..nr {
                 let slot = t * nr + r;
@@ -4805,7 +6288,7 @@ fn run_lagrangian_tunneling_pass(
             }
         }
 
-        // Eject cheapest reduced-cost units off overloaded targets.
+        // Eject cheapest penalized-cost units off overloaded targets.
         let mut any_moved = false;
         for &u in movable {
             if time_exceeded(*evaluations) {
@@ -4818,7 +6301,7 @@ fn run_lagrangian_tunneling_pass(
                 continue;
             }
             state.unplace(model, u);
-            let cur_c = lagrangian_place_cost(state, u, from_t, &lambda, delta_buf);
+            let cur_c = penalized_place_cost(state, u, from_t, &lambda, delta_buf);
             let mut best_t = from_t;
             let mut best_c = cur_c - 1e-9;
             for &t in model.eligible_targets_for(u) {
@@ -4826,7 +6309,7 @@ fn run_lagrangian_tunneling_pass(
                     continue;
                 }
                 *evaluations += 1;
-                let c = lagrangian_place_cost(state, u, t, &lambda, delta_buf);
+                let c = penalized_place_cost(state, u, t, &lambda, delta_buf);
                 if c < best_c {
                     best_c = c;
                     best_t = t;
@@ -4839,7 +6322,7 @@ fn run_lagrangian_tunneling_pass(
         }
         landed_feasible = cap_excess(state) <= EPSILON;
         if !any_moved && !landed_feasible {
-            // Escalate lambda faster if stuck on an overloaded target.
+            // Escalate penalties faster if stuck on an overloaded target.
             for slot in 0..(nt * nr) {
                 if cap_lim[slot].is_finite() && state.target_used[slot] > cap_lim[slot] + EPSILON {
                     lambda[slot] = (lambda[slot] * 4.0).min(1e12);
@@ -4852,154 +6335,180 @@ fn run_lagrangian_tunneling_pass(
         state.evaluate_dense(model, cand_score);
         if cmp_dense_lex(cand_score, cur_score) == Ordering::Less {
             cur_score.copy_from_slice(cand_score);
-            if cmp_dense_lex(cur_score, global_best_score) == Ordering::Less {
+            let beat_global = cmp_dense_lex(cur_score, global_best_score) == Ordering::Less;
+            if beat_global {
                 global_best_score.copy_from_slice(cur_score);
                 global_best_assign.clone_from(&state.unit_to_target);
             }
-            return true;
+            return (true, beat_global);
         }
     }
 
-    // Bit-exact safe rollback to pre-tunnel feasible state.
+    // Bit-exact safe rollback to pre-escape feasible state.
     *state = saved_state;
-    false
+    (false, false)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{ConstraintSpec, GoalKind, GoalSpec, Problem, SolveMode};
-    use crate::verifier::SolveStatus;
-
-    fn cpu_cap_spec() -> ConstraintSpec {
-        ConstraintSpec::Capacity {
-            resource: "cpu".to_string(),
-            max_utilization: Some(1.0),
-            max_absolute: None,
-            scope: None,
-            transient: false,
-        }
-    }
+    use crate::model::{
+        ConstraintSpec, GoalKind, GoalSpec, LabelExpr, PreferenceSpec, Problem, SplitSpec,
+        TargetSpec, UnitSpec,
+    };
+    use crate::verifier::{verify_independent_full, SolveStatus};
 
     #[test]
-    fn local_search_lse_derivative_bisects_under_large_beta_overshoot() {
-        // Two targets each with a quota: t0 limit 10.0, t1 limit 1.0. Unit u0 (splittable,
-        // demand 10.0) starts atomically on t0 (rho0 = 1.0, rho1 = 0.0). At beta = 1024,
-        // transferring full f_from = 1.0 pushes rho1 to 10.0 -> arg = 1024 * 9.0 = 9216 >> 60.0!
-        // With the old `(-60..=60).contains(&arg)` bug, the derivative term at f_from = 1.0 was
-        // dropped to 0, skipping bisection and jumping to f_from = 1.0!
-        let problem = Problem::builder()
-            .mode(SolveMode::PlacePending)
-            .target("t0")
-            .capacity([("cpu", 100.0)])
-            .label("pool", "p0")
-            .done()
-            .target("t1")
-            .capacity([("cpu", 100.0)])
-            .label("pool", "p1")
-            .done()
-            .unit("u0")
-            .demand([("cpu", 10.0)])
-            .splittable(true)
-            .done()
-            .constraint(cpu_cap_spec())
-            .constraint(ConstraintSpec::Quota {
-                where_unit: Vec::new(),
-                where_target: vec![crate::model::LabelExpr::eq("pool", "p0")],
-                resource: "cpu".to_string(),
-                max_absolute: Some(10.0),
-                max_share: None,
-                soft: true,
-            })
-            .constraint(ConstraintSpec::Quota {
-                where_unit: Vec::new(),
-                where_target: vec![crate::model::LabelExpr::eq("pool", "p1")],
-                resource: "cpu".to_string(),
-                max_absolute: Some(1.0),
-                max_share: None,
-                soft: true,
+    fn fixed_cost_without_time_budget_terminates_cleanly() {
+        // Exercises both DualField-guided ILS/VND and non-DualField fallback with NO wall-clock
+        // or evaluation cap: `stale_best` must advance strictly unless `global_best_score` improves.
+        let mut b = Problem::builder()
+            .capacity_limit("cpu", 1.0)
+            .goal(GoalSpec {
+                priority: 0,
+                weight: 1.0,
+                kind: GoalKind::FixedCost,
             })
             .goal(GoalSpec {
                 priority: 0,
                 weight: 1.0,
-                kind: GoalKind::PeakQuotaUtilization,
-            })
-            .build();
-
-        let model = CompiledModel::compile(problem).expect("compile");
-        let mut state = AssignmentState::new(&model);
-        state.place(&model, 0, 0); // u0 atomically on t0: rho0=1.0, rho1=0.0
-        let mut scratch = Vec::new();
-        let (df, _dlse) = best_lse_transfer_step(
-            &model,
-            &state,
-            0,
-            0,
-            1,
-            1.0,
-            false,
-            false,
-            0.0,
-            None,
-            1024.0,
-            1.0,
-            &mut scratch,
-        )
-        .expect("should find interior improving transfer step");
-        // With beta_eff=1024, arg0 drops below -60 at df = 60/1024 ~ 0.0586, so the single step
-        // cleanly bisects into the interior (0.04 < df < 0.12) instead of skipping bisection to
-        // df = 1.0 and returning None; and full LocalSearch converges to the exact 10/11 ~ 0.9091 peak.
-        assert!(
-            df > 0.04 && df < 0.12,
-            "expected interior bisection step under beta=1024 overshoot, got {df}"
-        );
-        let sol = LocalSearchEngine
-            .solve_compiled(&model, Budget::millis(200))
-            .expect("solve");
+                kind: GoalKind::Affinity,
+            });
+        for t in 0..4 {
+            let fc = if t % 2 == 0 { 50.0 } else { 200.0 };
+            b = b
+                .target(format!("f{t}"))
+                .capacity([("cpu", 10.0)])
+                .fixed_cost(fc)
+                .done();
+        }
+        for u in 0..6 {
+            let pref = if u < 3 { "f0" } else { "f2" };
+            b = b
+                .unit(format!("u{u}"))
+                .demand([("cpu", 3.0)])
+                .prefer_target(pref, 100.0)
+                .done();
+        }
+        let prob = b.build();
+        let unbudgeted = Budget {
+            max_duration: None,
+            max_evaluations: None,
+            ..Budget::default()
+        };
+        let sol = LocalSearchEngine.solve(&prob, unbudgeted).expect("solve");
         assert_eq!(sol.status, SolveStatus::Feasible);
-        assert!(sol.violations.is_empty());
-        let peak = sol.objective.tiers[&0];
+        assert!(verify_independent_full(&prob, &sol.assignments, &sol.split_assignments).is_empty());
+        // Optimal cost: f0(50) + f2(50) - 6*100 = -500 (also verifies negative tier-0 scores!).
+        let t0_score = sol.objective.tiers.get(&0).copied().unwrap_or(0.0);
         assert!(
-            (peak - (10.0 / 11.0)).abs() < 1e-2,
-            "expected converged PeakQuotaUtilization ~ 0.9091, got {peak}"
+            t0_score <= -499.9,
+            "expected optimal negative tier-0 score -500.0, got {t0_score}"
         );
     }
 
     #[test]
-    fn local_search_peak_quota_with_secondary_goal_optimizes_both_tiers() {
-        let mut b = Problem::builder().mode(SolveMode::PlacePending);
+    fn fixed_cost_without_dual_field_terminates_and_respects_depend() {
+        // Adding a `Depend` constraint disables `DualField`, exercising the fallback random swap
+        // plus `pull_units_into_target` and `polish_open_targets` `can_leave_scope` ordering.
+        let mut b = Problem::builder()
+            .capacity_limit("cpu", 1.0)
+            .constraint(ConstraintSpec::Depend {
+                group: "role".to_string(),
+                scope: "zone".to_string(),
+                dependencies: vec![("app".to_string(), "db".to_string())],
+            })
+            .goal(GoalSpec {
+                priority: 0,
+                weight: 1.0,
+                kind: GoalKind::FixedCost,
+            })
+            .goal(GoalSpec {
+                priority: 0,
+                weight: 1.0,
+                kind: GoalKind::Affinity,
+            });
         for t in 0..4 {
+            let zone = if t < 2 { "z0" } else { "z1" };
+            let fc = if t == 0 || t == 2 { 40.0 } else { 150.0 };
             b = b
                 .target(format!("t{t}"))
                 .capacity([("cpu", 10.0)])
-                .label("pool", if t < 2 { "p0" } else { "p1" })
+                .scope("zone", zone)
+                .fixed_cost(fc)
                 .done();
         }
-        for u in 0..4 {
+        b = b
+            .unit("db0")
+            .demand([("cpu", 2.0)])
+            .group("role", "db")
+            .prefer_target("t2", 50.0)
+            .done();
+        for i in 0..4 {
             b = b
-                .unit(format!("u{u}"))
+                .unit(format!("app{i}"))
                 .demand([("cpu", 2.0)])
-                .prefer_target(if u % 2 == 0 { "t0" } else { "t3" }, 20.0)
+                .group("role", "app")
+                .prefer_target("t0", 10.0)
                 .done();
         }
-        let problem = b
-            .constraint(cpu_cap_spec())
-            .constraint(ConstraintSpec::Quota {
-                where_unit: Vec::new(),
-                where_target: vec![crate::model::LabelExpr::eq("pool", "p0")],
-                resource: "cpu".to_string(),
-                max_absolute: Some(10.0),
-                max_share: None,
-                soft: true,
+        let prob = b.build();
+        let unbudgeted = Budget {
+            max_duration: None,
+            max_evaluations: None,
+            ..Budget::default()
+        };
+        let sol = LocalSearchEngine.solve(&prob, unbudgeted).expect("solve");
+        assert_eq!(sol.status, SolveStatus::Feasible);
+        assert!(verify_independent_full(&prob, &sol.assignments, &sol.split_assignments).is_empty());
+    }
+
+    #[test]
+    fn small_churn_cap_allows_two_swap_on_full_targets() {
+        // Two completely full targets (`cpu = 4`), `MaxChurn(max_total_moves = Some(2))`.
+        // No 1-move fits, so only a 2-swap (`u0: t0->t1`, `u1: t1->t0`) improves Affinity!
+        let prob = Problem::builder()
+            .mode(SolveMode::Rebalance)
+            .capacity_limit("cpu", 1.0)
+            .max_churn(Some(2), None)
+            .goal(GoalSpec {
+                priority: 0,
+                weight: 1.0,
+                kind: GoalKind::Affinity,
             })
-            .constraint(ConstraintSpec::Quota {
-                where_unit: Vec::new(),
-                where_target: vec![crate::model::LabelExpr::eq("pool", "p1")],
-                resource: "cpu".to_string(),
-                max_absolute: Some(10.0),
-                max_share: None,
-                soft: true,
-            })
+            .target("t0")
+            .capacity([("cpu", 4.0)])
+            .done()
+            .target("t1")
+            .capacity([("cpu", 4.0)])
+            .done()
+            .unit("u0")
+            .demand([("cpu", 4.0)])
+            .assigned("t0")
+            .prefer_target("t1", 100.0)
+            .done()
+            .unit("u1")
+            .demand([("cpu", 4.0)])
+            .assigned("t1")
+            .prefer_target("t0", 100.0)
+            .done()
+            .build();
+
+        let sol = LocalSearchEngine
+            .solve(&prob, Budget::millis(200))
+            .expect("solve");
+        assert_eq!(sol.status, SolveStatus::Feasible);
+        assert!(verify_independent_full(&prob, &sol.assignments, &sol.split_assignments).is_empty());
+        assert_eq!(sol.assignments.get("u0").map(String::as_str), Some("t1"));
+        assert_eq!(sol.assignments.get("u1").map(String::as_str), Some("t0"));
+    }
+
+    #[test]
+    fn peak_quota_with_secondary_goal_runs_phase_d_and_raghavan_rounding() {
+        // Tier 0: PeakQuotaUtilization across 2 targets with overlapping quotas (2 units each).
+        // Tier 1: Affinity tie-breaker (must NOT be skipped by `peak_is_sole_goal`!).
+        let mut b = Problem::builder()
+            .capacity_limit("cpu", 1.0)
             .goal(GoalSpec {
                 priority: 0,
                 weight: 1.0,
@@ -5009,91 +6518,639 @@ mod tests {
                 priority: 1,
                 weight: 1.0,
                 kind: GoalKind::Affinity,
-            })
-            .build();
-
+            });
+        for t in 0..2 {
+            b = b
+                .target(format!("t{t}"))
+                .capacity([("cpu", 100.0)])
+                .label("id", format!("t{t}"))
+                .done();
+            b = b.constraint(ConstraintSpec::Quota {
+                where_unit: vec![],
+                where_target: vec![LabelExpr::eq("id", format!("t{t}"))],
+                resource: "cpu".to_string(),
+                max_absolute: Some(10.0),
+                max_share: None,
+                soft: true,
+            });
+        }
+        // Symmetric peak (2+2 = 4 on each target -> peak 0.4), but u0,u1 prefer t0 and u2,u3 prefer t1.
+        for u in 0..4 {
+            let pref = if u < 2 { "t0" } else { "t1" };
+            b = b
+                .unit(format!("u{u}"))
+                .demand([("cpu", 2.0)])
+                .prefer_target(pref, 50.0)
+                .done();
+        }
+        let prob = b.build();
         let sol = LocalSearchEngine
-            .solve(&problem, Budget::millis(300))
+            .solve(&prob, Budget::millis(300))
             .expect("solve");
         assert_eq!(sol.status, SolveStatus::Feasible);
-        assert!(sol.violations.is_empty());
-        // Optimal tier 0 = 0.4 (2 units per pool), optimal tier 1 = -80.0 (even units on t0, odd on t3).
+        assert!(verify_independent_full(&prob, &sol.assignments, &sol.split_assignments).is_empty());
+        let peak = sol.objective.tiers.get(&0).copied().unwrap_or(99.0);
+        let aff = sol.objective.tiers.get(&1).copied().unwrap_or(0.0);
+        assert!(peak <= 0.4 + 1e-6, "expected balanced peak 0.4, got {peak}");
         assert!(
-            (sol.objective.tiers[&0] - 0.4).abs() < 1e-6,
-            "tier 0 peak quota = {}",
-            sol.objective.tiers[&0]
-        );
-        assert!(
-            (sol.objective.tiers[&1] - (-80.0)).abs() < 1e-6,
-            "tier 1 affinity = {}",
-            sol.objective.tiers[&1]
+            aff <= -199.9,
+            "expected Phase D to optimize tier-1 Affinity to -200, got {aff}"
         );
     }
 
     #[test]
-    fn local_search_fixed_cost_fallback_terminates_without_timeout_burn() {
-        // FixedCost + Spread (ineligible for DualField -> exercises fallback perturbation path)
-        // with a pinned unit on f0. Should terminate via stale_best well before a 2s timeout.
-        let problem = Problem::builder()
+    fn peak_quota_homotopy_respects_same_label_when_splitting_atomic_unit() {
+        // 12 targets in zone "B" (empty) and 2 targets in zone "A" (`a0`, `a1`).
+        // Unit `u0` starts atomically on `a0` with `same_label: "zone"`.
+        // Incompatible zone-"B" targets must NOT crowd out `a1` beyond `.take(8)`.
+        let mut b = Problem::builder()
             .mode(SolveMode::Rebalance)
-            .target("f0")
-            .capacity([("cpu", 10.0)])
-            .fixed_cost(50.0)
-            .done()
-            .target("f1")
-            .capacity([("cpu", 10.0)])
-            .fixed_cost(50.0)
-            .done()
-            .target("f2")
-            .capacity([("cpu", 10.0)])
-            .fixed_cost(200.0)
-            .done()
-            .unit("u_pin")
-            .demand([("cpu", 2.0)])
-            .group("app", "web")
-            .assigned("f0")
-            .pinned(true)
-            .done()
-            .unit("u1")
-            .demand([("cpu", 2.0)])
-            .group("app", "web")
-            .done()
-            .unit("u2")
-            .demand([("cpu", 2.0)])
-            .group("app", "db")
-            .done()
-            .constraint(cpu_cap_spec())
-            .constraint(ConstraintSpec::Spread {
-                group: Some("app".to_string()),
-                where_unit: Vec::new(),
-                max_per_target: Some(1),
-                max_per_scope: None,
-                min_scopes: None,
+            .capacity_limit("cpu", 1.0)
+            .goal(GoalSpec {
+                priority: 0,
+                weight: 1.0,
+                kind: GoalKind::PeakQuotaUtilization,
+            });
+        let add_quota = |b: crate::builder::ProblemBuilder, id: &str| {
+            b.constraint(ConstraintSpec::Quota {
+                where_unit: vec![],
+                where_target: vec![LabelExpr::eq("id", id)],
+                resource: "cpu".to_string(),
+                max_absolute: Some(10.0),
+                max_share: None,
+                soft: true,
+            })
+        };
+        for i in 0..12 {
+            let id = format!("b{i}");
+            b = b
+                .target(&id)
+                .capacity([("cpu", 10.0)])
+                .label("zone", "B")
+                .label("id", id.as_str())
+                .done();
+            b = add_quota(b, &id);
+        }
+        for i in 0..2 {
+            let id = format!("a{i}");
+            b = b
+                .target(&id)
+                .capacity([("cpu", 10.0)])
+                .label("zone", "A")
+                .label("id", id.as_str())
+                .done();
+            b = add_quota(b, &id);
+        }
+        // Pin an unmovable load on every zone-B target slightly below a0 so zone-B looks attractive
+        // to partial splits, while only a1 shares zone="A" with a0!
+        for i in 0..12 {
+            b = b
+                .unit(format!("pin_b{i}"))
+                .demand([("cpu", 1.0)])
+                .assigned(format!("b{i}"))
+                .pinned(true)
+                .done();
+        }
+        // Put u0 atomically on a0, splittable with same_label = "zone".
+        let mut prob = b.build();
+        prob.units.insert(
+            "u0".to_string(),
+            UnitSpec {
+                demand: BTreeMap::from([("cpu".to_string(), 8.0)]),
+                assigned: Some("a0".to_string()),
+                splittable: true,
+                split: Some(SplitSpec {
+                    max_parts: Some(2),
+                    min_fraction: Some(0.1),
+                    min_amount: None,
+                    same_label: Some("zone".to_string()),
+                    quantum_denominator: None,
+                }),
+                ..Default::default()
+            },
+        );
+        let sol = LocalSearchEngine
+            .solve(&prob, Budget::millis(300))
+            .expect("solve");
+        assert_eq!(sol.status, SolveStatus::Feasible);
+        assert!(verify_independent_full(&prob, &sol.assignments, &sol.split_assignments).is_empty());
+        let peak = sol.objective.tiers.get(&0).copied().unwrap_or(1.0);
+        assert!(
+            peak <= 0.45,
+            "expected u0 to split across zone-A targets a0 & a1 to peak 0.4, got {peak}"
+        );
+    }
+
+    #[test]
+    fn fixed_cost_respects_pinned_unit_on_open_target() {
+        let mut targets = BTreeMap::new();
+        for (name, fc) in [("f0", 500.0), ("f1", 50.0), ("f2", 50.0)] {
+            targets.insert(
+                name.to_string(),
+                TargetSpec {
+                    capacity: BTreeMap::from([("cpu".to_string(), 10.0)]),
+                    fixed_cost: fc,
+                    ..Default::default()
+                },
+            );
+        }
+        let mut units = BTreeMap::new();
+        units.insert(
+            "pin0".to_string(),
+            UnitSpec {
+                demand: BTreeMap::from([("cpu".to_string(), 4.0)]),
+                assigned: Some("f0".to_string()),
+                pinned: true,
+                ..Default::default()
+            },
+        );
+        for i in 0..3 {
+            units.insert(
+                format!("m{i}"),
+                UnitSpec {
+                    demand: BTreeMap::from([("cpu".to_string(), 2.0)]),
+                    prefer: vec![PreferenceSpec {
+                        target: Some("f0".to_string()),
+                        scope: None,
+                        scope_value: None,
+                        score: 20.0,
+                    }],
+                    ..Default::default()
+                },
+            );
+        }
+        let prob = Problem {
+            version: 1,
+            mode: SolveMode::Rebalance,
+            targets,
+            units,
+            constraints: vec![ConstraintSpec::Capacity {
+                resource: "cpu".to_string(),
+                max_utilization: Some(1.0),
+                max_absolute: None,
                 scope: None,
+                transient: false,
+            }],
+            goals: vec![
+                GoalSpec {
+                    priority: 0,
+                    weight: 1.0,
+                    kind: GoalKind::FixedCost,
+                },
+                GoalSpec {
+                    priority: 0,
+                    weight: 1.0,
+                    kind: GoalKind::Affinity,
+                },
+            ],
+            damping: None,
+        };
+        let sol = LocalSearchEngine
+            .solve(&prob, Budget::millis(200))
+            .expect("solve");
+        assert_eq!(sol.status, SolveStatus::Feasible);
+        assert!(verify_independent_full(&prob, &sol.assignments, &sol.split_assignments).is_empty());
+        // Since f0 is already opened by pin0 (residual cap 6), all 3 movable units (3*2=6) belong on f0!
+        for i in 0..3 {
+            assert_eq!(
+                sol.assignments.get(&format!("m{i}")).map(String::as_str),
+                Some("f0")
+            );
+        }
+    }
+
+    #[test]
+    fn place_pending_colocate_never_moves_healthy_preassigned_units() {
+        // Two healthy pre-assigned units (u0, u1) fill t0 (zone z0, cap 6) while pending unit u2
+        // (demand 4) belongs to the same Colocate bucket and cannot fit on t0. Both Phase A
+        // Colocate repair and Phase A1 4c whole-bucket relocation must treat u0 and u1 as
+        // immutable in SolveMode::PlacePending (neither moved nor pushed into `target_units`).
+        let prob = Problem::builder()
+            .mode(SolveMode::PlacePending)
+            .capacity_limit("cpu", 1.0)
+            .constraint(ConstraintSpec::Colocate {
+                group: Some("svc".to_string()),
+                where_unit: vec![],
+                scope: Some("zone".to_string()),
                 on_target_label: None,
+                within_scope: None,
+                within_target_label: None,
             })
             .goal(GoalSpec {
                 priority: 0,
                 weight: 1.0,
-                kind: GoalKind::FixedCost,
+                kind: GoalKind::Pack,
             })
+            .target("t0")
+            .capacity([("cpu", 6.0)])
+            .scope("zone", "z0")
+            .done()
+            .target("t1")
+            .capacity([("cpu", 20.0)])
+            .scope("zone", "z1")
+            .done()
+            .unit("u0")
+            .demand([("cpu", 3.0)])
+            .group("svc", "web")
+            .assigned("t0")
+            .done()
+            .unit("u1")
+            .demand([("cpu", 3.0)])
+            .group("svc", "web")
+            .assigned("t0")
+            .done()
+            .unit("u2")
+            .demand([("cpu", 4.0)])
+            .group("svc", "web")
+            .done()
             .build();
 
-        let t0 = Instant::now();
         let sol = LocalSearchEngine
-            .solve(&problem, Budget::millis(2000))
+            .solve(&prob, Budget::millis(200))
             .expect("solve");
-        let elapsed = t0.elapsed();
-        assert_eq!(sol.status, SolveStatus::Feasible);
-        assert!(sol.violations.is_empty());
-        assert!(
-            elapsed < Duration::from_millis(500),
-            "fallback FixedCost perturbation should terminate via stale_best, took {:?}",
-            elapsed
+        assert_eq!(sol.status, SolveStatus::Partial);
+        assert!(verify_independent_full(&prob, &sol.assignments, &sol.split_assignments).is_empty());
+        assert_eq!(sol.assignments.get("u0").map(String::as_str), Some("t0"));
+        assert_eq!(sol.assignments.get("u1").map(String::as_str), Some("t0"));
+        assert_eq!(sol.assignments.get("u2"), None);
+    }
+
+    #[test]
+    fn raghavan_per_target_lse_distinguishes_under_hot_baseline() {
+        // Three targets with one quota each (limit = 10 -> inv = 0.1). Unit u0 has cpu = 6,
+        // beta_eff = 10 -> d = 6.0.
+        // t0 (hot): base_l = 84 -> e^90 - e^84
+        // t1 (mid): base_l = 18 -> e^24 - e^18
+        // t2 (cold): base_l = 0 -> e^6 - 1
+        // Exact per-target LSE must select t2 even when t0 (base_l = 84) and t1 precede it.
+        let mut b = Problem::builder()
+            .capacity_limit("cpu", 1.0)
+            .goal(GoalSpec {
+                priority: 0,
+                weight: 1.0,
+                kind: GoalKind::PeakQuotaUtilization,
+            });
+        for name in ["t0", "t1", "t2"] {
+            b = b
+                .target(name)
+                .capacity([("cpu", 100.0)])
+                .label("id", name)
+                .done()
+                .constraint(ConstraintSpec::Quota {
+                    where_unit: vec![],
+                    where_target: vec![LabelExpr::eq("id", name)],
+                    resource: "cpu".to_string(),
+                    max_absolute: Some(10.0),
+                    max_share: None,
+                    soft: true,
+                });
+        }
+        let prob = b.unit("u0").demand([("cpu", 6.0)]).done().build();
+        let model = CompiledModel::compile(prob).expect("compile");
+        let u = model.unit_index["u0"];
+        let t0 = model.target_index["t0"];
+        let t1 = model.target_index["t1"];
+        let t2 = model.target_index["t2"];
+
+        let mut placed_rho = vec![0.0_f64; model.num_quotas];
+        let log_prod = vec![0.0_f64; model.num_quotas];
+        let set_rho = |placed: &mut [f64], t: usize, rho: f64| {
+            model.for_each_matching_quota(u, t, |q, _, _, _| {
+                placed[q] = rho;
+            });
+        };
+        set_rho(&mut placed_rho, t0, 8.4); // base_l = 84.0
+        set_rho(&mut placed_rho, t1, 1.8); // base_l = 18.0 -> e^24 - e^18
+        set_rho(&mut placed_rho, t2, 0.0); // base_l = 0.0  -> e^6 - 1
+
+        let mut scratch_terms = Vec::new();
+        let chosen = select_raghavan_target(
+            &model,
+            u,
+            &[t0, t1, t2],
+            10.0,
+            &placed_rho,
+            &log_prod,
+            &mut scratch_terms,
         );
+        assert_eq!(
+            chosen, t2,
+            "per-target LSE must pick cold t2 (e^6 - 1) over mid t1 (e^24 - e^18) despite hot t0 (base_l = 84)"
+        );
+
+        // Exact ties preserve candidate order.
+        set_rho(&mut placed_rho, t1, 0.0);
+        let tied = select_raghavan_target(
+            &model,
+            u,
+            &[t0, t1, t2],
+            10.0,
+            &placed_rho,
+            &log_prod,
+            &mut scratch_terms,
+        );
+        assert_eq!(tied, t1, "exact ties must preserve candidate order");
+    }
+
+    #[test]
+    fn lse_transfer_step_high_beta_bisection_and_continuous_full_transfer() {
+        // Case 1: Steep high-beta (beta = 1024) 1D LSE bisection where 10-step midpoint overshoots
+        // onto the exponential wall, while 16-step bisection + evaluating `lo` vs `mid` finds a
+        // strictly improving transfer.
+        let prob_steep = Problem::builder()
+            .capacity_limit("cpu", 1.0)
+            .goal(GoalSpec {
+                priority: 0,
+                weight: 1.0,
+                kind: GoalKind::PeakQuotaUtilization,
+            })
+            .target("t0")
+            .capacity([("cpu", 100.0)])
+            .label("id", "t0")
+            .done()
+            .target("t1")
+            .capacity([("cpu", 100.0)])
+            .label("id", "t1")
+            .done()
+            .constraint(ConstraintSpec::Quota {
+                where_unit: vec![],
+                where_target: vec![LabelExpr::eq("id", "t0")],
+                resource: "cpu".to_string(),
+                max_absolute: Some(10.0),
+                max_share: None,
+                soft: true,
+            })
+            .constraint(ConstraintSpec::Quota {
+                where_unit: vec![],
+                where_target: vec![LabelExpr::eq("id", "t1")],
+                resource: "cpu".to_string(),
+                max_absolute: Some(0.2),
+                max_share: None,
+                soft: true,
+            })
+            .unit("u0")
+            .demand([("cpu", 10.0)])
+            .assigned("t0")
+            .done()
+            .unit("bg1")
+            .demand([("cpu", 0.199)])
+            .assigned("t1")
+            .pinned(true)
+            .done()
+            .build();
+        let m_steep = CompiledModel::compile(prob_steep).expect("compile steep");
+        let mut st_steep = AssignmentState::new(&m_steep);
+        let u0 = m_steep.unit_index["u0"];
+        let bg1 = m_steep.unit_index["bg1"];
+        let t0 = m_steep.target_index["t0"];
+        let t1 = m_steep.target_index["t1"];
+        st_steep.place(&m_steep, u0, t0);
+        st_steep.place(&m_steep, bg1, t1);
+
+        let mut scratch = Vec::new();
+        let step_steep = best_lse_transfer_step(
+            &m_steep,
+            &st_steep,
+            u0,
+            t0,
+            t1,
+            1.0,
+            false,
+            false,
+            0.0,
+            0.0,
+            None,
+            1024.0,
+            1.0,
+            &mut scratch,
+        );
+        let (df_steep, dlse_steep) =
+            step_steep.expect("beta=1024 bisection must find strictly improving transfer");
+        assert!(df_steep > 0.0 && df_steep < 1e-4, "unexpected df={df_steep}");
+        assert!(dlse_steep < -1e-3, "expected negative dlse, got {dlse_steep}");
+
+        // Case 2: Continuous `min_f = 0.25, f_from = 0.4` where unconstrained `df_star ≈ 0.11 < 0.25`
+        // and `rem = f_from - df_star ≈ 0.29 >= 0.25`, so both `df_star` and `min_f` are infeasible,
+        // while the full transfer `df = f_from = 0.4` is feasible and strictly improves LSE.
+        let prob_cont = Problem::builder()
+            .capacity_limit("cpu", 1.0)
+            .goal(GoalSpec {
+                priority: 0,
+                weight: 1.0,
+                kind: GoalKind::PeakQuotaUtilization,
+            })
+            .target("t0")
+            .capacity([("cpu", 200.0)])
+            .label("id", "t0")
+            .done()
+            .target("t1")
+            .capacity([("cpu", 200.0)])
+            .label("id", "t1")
+            .done()
+            .target("t2")
+            .capacity([("cpu", 200.0)])
+            .label("id", "t2")
+            .done()
+            .constraint(ConstraintSpec::Quota {
+                where_unit: vec![],
+                where_target: vec![LabelExpr::eq("id", "t0")],
+                resource: "cpu".to_string(),
+                max_absolute: Some(10.0),
+                max_share: None,
+                soft: true,
+            })
+            .constraint(ConstraintSpec::Quota {
+                where_unit: vec![],
+                where_target: vec![LabelExpr::eq("id", "t1")],
+                resource: "cpu".to_string(),
+                max_absolute: Some(100.0),
+                max_share: None,
+                soft: true,
+            })
+            .unit("u0")
+            .demand([("cpu", 10.0)])
+            .done()
+            .unit("bg0")
+            .demand([("cpu", 5.0)])
+            .assigned("t0")
+            .pinned(true)
+            .done()
+            .unit("bg1")
+            .demand([("cpu", 79.0)])
+            .assigned("t1")
+            .pinned(true)
+            .done()
+            .build();
+        let m_cont = CompiledModel::compile(prob_cont).expect("compile cont");
+        let mut st_cont = AssignmentState::new(&m_cont);
+        let u0 = m_cont.unit_index["u0"];
+        let bg0 = m_cont.unit_index["bg0"];
+        let bg1 = m_cont.unit_index["bg1"];
+        let t0 = m_cont.target_index["t0"];
+        let t1 = m_cont.target_index["t1"];
+        let t2 = m_cont.target_index["t2"];
+        st_cont.place(&m_cont, bg0, t0);
+        st_cont.place(&m_cont, bg1, t1);
+        // u0 split: 0.4 on t0 (total t0 = 9.0 -> rho = 0.90), 0.6 on t2; t1 = 79/100 -> rho = 0.79.
+        st_cont.place_split(&m_cont, u0, vec![(t0, 0.4), (t2, 0.6)]);
+
+        let step_cont = best_lse_transfer_step(
+            &m_cont,
+            &st_cont,
+            u0,
+            t0,
+            t1,
+            0.4,
+            false,
+            false,
+            0.25,
+            0.25,
+            None,
+            16.0 / 0.90,
+            0.90,
+            &mut scratch,
+        );
+        let (df_cont, dlse_cont) =
+            step_cont.expect("continuous min_f=0.25, f_from=0.4 full transfer must succeed");
+        assert!(
+            (df_cont - 0.4).abs() < 1e-9,
+            "expected full transfer df=0.4, got {df_cont}"
+        );
+        assert!(dlse_cont < -1e-3, "expected negative dlse, got {dlse_cont}");
+    }
+
+    #[test]
+    fn rebalance_broken_spread_start_seeds_and_repairs_full_fleet() {
+        use crate::model::{BalanceFormula, ConstraintSpec, GoalSpec, Problem, SolveMode};
+        use crate::verifier::SolveStatus;
+
+        // 40 targets across 10 racks, 400 units in 80 spread groups (5 units/group), all stacked
+        // onto the first 4 targets so initial_assignment massively violates Capacity and Spread.
+        // Without movement/churn coupling, LocalSearchEngine must seed cleanly via Greedy and
+        // return a 0-violation Feasible placement with all 400 units placed (never wiped to 0).
+        let mut b = Problem::builder().mode(SolveMode::Rebalance);
+        for t in 0..40 {
+            b = b
+                .target(format!("t{t:02}"))
+                .capacity([("cpu", 100.0)])
+                .scope("rack", format!("r{}", t / 4))
+                .done();
+        }
+        for u in 0..400 {
+            b = b
+                .unit(format!("u{u:03}"))
+                .demand([("cpu", 5.0)])
+                .group("svc", format!("s{}", u / 5))
+                .assigned(format!("t{:02}", u % 4))
+                .done();
+        }
+        let prob = b
+            .capacity_limit("cpu", 1.0)
+            .constraint(ConstraintSpec::Spread {
+                group: Some("svc".to_string()),
+                max_per_target: Some(1),
+                scope: Some("rack".to_string()),
+                on_target_label: None,
+                max_per_scope: Some(1),
+                min_scopes: None,
+                where_unit: vec![],
+            })
+            .goal(GoalSpec::balance("cpu", BalanceFormula::Squares).priority(0))
+            .build();
+
+        let sol = LocalSearchEngine
+            .solve(&prob, Budget::millis(1_000))
+            .expect("solve");
+        assert_eq!(sol.status, SolveStatus::Feasible);
+        assert!(sol.violations.is_empty(), "violations: {:?}", sol.violations);
+        assert_eq!(sol.assignments.len(), 400);
+        assert!(sol.unassigned.is_empty());
+    }
+
+    #[test]
+    fn rebalance_broken_spread_start_with_movement_cost_repairs_via_fast_phase_a() {
+        use crate::model::{BalanceFormula, ConstraintSpec, GoalSpec, Problem, SolveMode};
+        use crate::verifier::SolveStatus;
+
+        // Same broken-start Spread + Capacity setup, but WITH MinimizeMovement so LocalSearch
+        // preserves `initial_assignment` and repairs via Phase A incremental delta_violation_place.
+        let mut b = Problem::builder().mode(SolveMode::Rebalance);
+        for t in 0..40 {
+            b = b
+                .target(format!("t{t:02}"))
+                .capacity([("cpu", 100.0)])
+                .scope("rack", format!("r{}", t / 4))
+                .done();
+        }
+        for u in 0..200 {
+            b = b
+                .unit(format!("u{u:03}"))
+                .demand([("cpu", 5.0)])
+                .group("svc", format!("s{}", u / 5))
+                .assigned(format!("t{:02}", u % 4))
+                .done();
+        }
+        let prob = b
+            .capacity_limit("cpu", 1.0)
+            .constraint(ConstraintSpec::Spread {
+                group: Some("svc".to_string()),
+                max_per_target: Some(1),
+                scope: Some("rack".to_string()),
+                on_target_label: None,
+                max_per_scope: Some(1),
+                min_scopes: None,
+                where_unit: vec![],
+            })
+            .goal(GoalSpec::balance("cpu", BalanceFormula::Squares).priority(0))
+            .goal(GoalSpec::minimize_movement().priority(1))
+            .build();
+
+        let sol = LocalSearchEngine
+            .solve(&prob, Budget::millis(1_000))
+            .expect("solve");
+        assert_eq!(sol.status, SolveStatus::Feasible);
+        assert!(sol.violations.is_empty(), "violations: {:?}", sol.violations);
+        assert_eq!(sol.assignments.len(), 200);
+        assert!(sol.unassigned.is_empty());
+    }
+
+    #[test]
+    fn rebalance_broken_start_expired_budget_never_wipes_fleet_to_empty() {
+        use crate::model::{BalanceFormula, GoalSpec, Problem, SolveMode};
+
+        // Overloaded initial Rebalance state with MinimizeMovement and a tiny evaluation budget
+        // that expires mid-Phase A before all violations are repaired. LocalSearch must keep its
+        // best partially-repaired assignment rather than overwriting with a 0-unit Greedy timeout.
+        let mut b = Problem::builder().mode(SolveMode::Rebalance);
+        for t in 0..20 {
+            b = b
+                .target(format!("t{t:02}"))
+                .capacity([("cpu", 10.0)])
+                .done();
+        }
+        for u in 0..40 {
+            b = b
+                .unit(format!("u{u:02}"))
+                .demand([("cpu", 4.0)])
+                .assigned("t00")
+                .done();
+        }
+        let prob = b
+            .capacity_limit("cpu", 1.0)
+            .goal(GoalSpec::balance("cpu", BalanceFormula::Squares).priority(0))
+            .goal(GoalSpec::minimize_movement().priority(1))
+            .build();
+
+        let mut tight_budget = Budget::millis(1_000);
+        tight_budget.max_evaluations = Some(20);
+        let sol = LocalSearchEngine.solve(&prob, tight_budget).expect("solve");
+        assert_eq!(
+            sol.assignments.len(),
+            40,
+            "expired budget must never wipe placed units to an empty fallback"
+        );
+        assert!(sol.unassigned.is_empty());
     }
 }
-
-
 
 
