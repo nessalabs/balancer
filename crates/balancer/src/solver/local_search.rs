@@ -68,7 +68,14 @@ impl LocalSearchEngine {
             s
         } else {
             let mut s = model.initial_state_for_solving();
-            let (seed_evals, _) = GreedyEngine::seed_state(model, &mut s, movable.clone(), false);
+            let (seed_evals, _, _) = GreedyEngine::seed_state_with_budget(
+                model,
+                &mut s,
+                movable.clone(),
+                false,
+                Some(&budget),
+                Some(start),
+            );
             evaluations += seed_evals;
             s
         };
@@ -143,12 +150,21 @@ impl LocalSearchEngine {
             && !time_exceeded(evaluations)
         {
             let snapshot = state.clone();
-            for &u in &unplaced_movable {
+            let mut timed_out = false;
+            for (u_idx, &u) in unplaced_movable.iter().enumerate() {
+                if (u_idx & 63) == 0 && time_exceeded(evaluations) {
+                    timed_out = true;
+                    break;
+                }
                 let elig = model.eligible_targets_for(u);
                 let mut best_t = elig[0];
                 let mut best_v = f64::INFINITY;
                 if only_cap_quota_drain {
-                    for &t in elig {
+                    for (t_i, &t) in elig.iter().enumerate() {
+                        if (t_i & 255) == 0 && time_exceeded(evaluations) {
+                            timed_out = true;
+                            break;
+                        }
                         evaluations += 1;
                         let v = state.delta_violation_place(model, u, t);
                         if v < best_v {
@@ -158,6 +174,10 @@ impl LocalSearchEngine {
                     }
                 } else {
                     for &t in elig.iter().take(64) {
+                        if time_exceeded(evaluations) {
+                            timed_out = true;
+                            break;
+                        }
                         evaluations += 1;
                         state.place(model, u, t);
                         let v = state.violation_score(model);
@@ -168,9 +188,17 @@ impl LocalSearchEngine {
                         }
                     }
                 }
+                if timed_out {
+                    break;
+                }
                 state.place(model, u, best_t);
             }
-            Some(snapshot)
+            if timed_out {
+                state = snapshot;
+                None
+            } else {
+                Some(snapshot)
+            }
         } else {
             None
         };
@@ -429,15 +457,19 @@ impl LocalSearchEngine {
                             state.place(model, u2, t1);
                             state.violation_score(model)
                         };
+                        let allow_equal_viol_obj = model.churn_constraints.is_empty();
                         let better_viol = v + EPSILON < cur_viol;
                         let accept = if better_viol
-                            || (allow_neutral_lahc && pass >= 2 && v <= v_hist[h_idx] + EPSILON)
+                            || (allow_neutral_lahc
+                                && allow_equal_viol_obj
+                                && pass >= 2
+                                && v <= v_hist[h_idx] + EPSILON)
                         {
                             if only_cap_quota_drain {
                                 state.place(model, u2, t1);
                             }
                             true
-                        } else if (v - cur_viol).abs() <= EPSILON {
+                        } else if allow_equal_viol_obj && (v - cur_viol).abs() <= EPSILON {
                             if only_cap_quota_drain {
                                 state.place(model, u2, t1);
                             }
@@ -555,8 +587,14 @@ impl LocalSearchEngine {
                     // unit exceeds every target's hard cap): fall back to a clean Greedy valid
                     // partial so we never return overloaded targets or last-resort flooding.
                     let mut greedy_state = model.initial_state_for_solving();
-                    let (g_evals, _) =
-                        GreedyEngine::seed_state(model, &mut greedy_state, movable.clone(), false);
+                    let (g_evals, _, _) = GreedyEngine::seed_state_with_budget(
+                        model,
+                        &mut greedy_state,
+                        movable.clone(),
+                        false,
+                        Some(&budget),
+                        Some(start),
+                    );
                     evaluations += g_evals;
                     if greedy_state.violation_score(model) <= EPSILON {
                         state = greedy_state;
@@ -846,8 +884,9 @@ impl LocalSearchEngine {
             }
         } else if !movable.is_empty() && cur_viol <= EPSILON {
             // Phase C: General incremental 1-Move + 2-Swap hill-climbing passes.
-            let max_passes = if movable.len() > 20_000 { 2 } else { 200 };
-            let target_sample = if movable.len() > 20_000 { 32 } else { 128 };
+            let n_mov = movable.len().max(1);
+            let max_passes = (400_000 / n_mov).clamp(4, 200);
+            let target_sample = (1_280_000 / n_mov).clamp(32, 128);
 
             for _pass in 0..max_passes {
                 if time_exceeded(evaluations) {
@@ -1187,18 +1226,20 @@ impl LocalSearchEngine {
 
             // Phase D: Alternating Scale-Invariant Late Acceptance Hill Climbing (LAHC),
             // Targeted Hot-Target 2-Swap, and Adaptive Multi-Mode Ruin-and-Recreate (LNS).
-            let peak_is_primary = model.has_peak_quota_goal
-                && model.goals.iter().any(|g| {
-                    g.tier_idx == 0
-                        && g.weight > 0.0
-                        && matches!(g.kind, crate::compiled::CompiledGoalKind::PeakQuotaUtilization)
+            let peak_is_sole_goal = model.has_peak_quota_goal
+                && model.num_tiers() == 1
+                && model.goals.iter().all(|g| {
+                    g.weight <= 0.0
+                        || matches!(
+                            g.kind,
+                            crate::compiled::CompiledGoalKind::PeakQuotaUtilization
+                        )
                 });
             let at_global_opt =
                 model.all_goals_non_negative && cur_score.iter().all(|&s| s <= EPSILON);
             if cur_viol <= EPSILON
                 && !at_global_opt
-                && !peak_is_primary
-                && movable.len() <= 20_000
+                && !peak_is_sole_goal
                 && model.num_targets() >= 2
                 && !time_exceeded(evaluations)
             {
@@ -1269,9 +1310,9 @@ impl LocalSearchEngine {
                 let max_stale = if movable.len() <= 10 {
                     60
                 } else if deep_search {
-                    6000
+                    (40_000_000 / movable.len().max(1)).clamp(80, 6000)
                 } else {
-                    1200
+                    (12_000_000 / movable.len().max(1)).clamp(40, 1200)
                 };
 
                 let mut trial = 0usize;
@@ -1333,11 +1374,18 @@ impl LocalSearchEngine {
                     }
 
                     // Facility-level VND (CloseTarget / OpenTarget / SwapTarget) + Dual-Guided ILS
-                    // perturbation when `GoalKind::FixedCost` is active.
-                    if model.has_fixed_cost_goal
-                        && (dual_field.is_some() && !trial.is_multiple_of(8)
-                            || dual_field.is_none() && !trial.is_multiple_of(4))
-                    {
+                    // perturbation when `GoalKind::FixedCost` is active. Leave slots for hot-target
+                    // LAHC bursts (`trial % 8 == 0`), TightPack 3-way/2-for-1 swaps (`deep_search &&
+                    // trial % 8 == 4`), and LNS ruin-and-recreate (`trial % 8 == 6`).
+                    let run_fixed_cost_vnd = model.has_fixed_cost_goal
+                        && if dual_field.is_some() {
+                            !trial.is_multiple_of(8)
+                                && trial % 8 != 6
+                                && !(deep_search && trial % 8 == 4)
+                        } else {
+                            !trial.is_multiple_of(4)
+                        };
+                    if run_fixed_cost_vnd {
                         if dual_field.is_some() && stale_best > 0 && stale_best.is_multiple_of(25) {
                             restore_movable_snapshot(
                                 model,
@@ -1364,7 +1412,7 @@ impl LocalSearchEngine {
                         } else {
                             stale_best >= 4 && trial % 4 == 3
                         };
-                        let (fc_improved, fc_mutated) = fixed_cost_vnd_pass(
+                        let (fc_improved_best, fc_mutated) = fixed_cost_vnd_pass(
                             model,
                             &mut state,
                             &movable,
@@ -1384,7 +1432,7 @@ impl LocalSearchEngine {
                         if fc_mutated {
                             cache_dirty = true;
                         }
-                        if fc_improved {
+                        if fc_improved_best {
                             stale_best = 0;
                             // Polish customer assignments via 1-move + 2-swap on the next burst.
                             continue;
@@ -2162,7 +2210,8 @@ fn weighted_sample_index(weights: &[f64], rng: &mut SplitMix64) -> usize {
 }
 
 /// Attempts to assign all `movable` units onto `open_mask` targets using regret-per-demand
-/// ordering with optional capacity shadow prices `shadow_weight * lambda_t * demand(u)`.
+/// ordering with optional dual capacity shadow prices `shadow_weight * lambda_t * w_agg(u, t)`
+/// scaled consistently with `df.aff_weight` and `df.resource_weights`.
 /// Enforces 100% hard feasibility via `state.fast_can_place` and `state.depend_all_ok`;
 /// on any failure, restores the exact previous assignment and returns `false`.
 #[allow(clippy::too_many_arguments)]
@@ -2171,12 +2220,24 @@ fn try_assign_open_set(
     state: &mut AssignmentState,
     movable: &[usize],
     open_mask: &[bool],
-    shadow_prices: Option<&[f64]>,
+    dual_field: Option<&DualField>,
     shadow_weight: f64,
     evaluations: &mut u64,
 ) -> bool {
     let m = model.num_targets();
     let nr = model.num_resources();
+    let aff_weight = dual_field.map_or(1.0, |df| df.aff_weight);
+    let w_agg_for = |u: usize, t: usize| -> f64 {
+        if let Some(df) = dual_field {
+            let mut w = 0.0_f64;
+            for (r, &a) in df.resource_weights.iter().enumerate().take(nr) {
+                w += a * model.demand_on(u, t, r).max(0.0);
+            }
+            w
+        } else {
+            model.sort_demand(u)
+        }
+    };
 
     // Fast global capacity pre-check (skip when target-dependent demands exist).
     if model.unit_target_demand.is_none() {
@@ -2223,11 +2284,11 @@ fn try_assign_open_set(
             if !model.is_statically_eligible(u, t) {
                 continue;
             }
-            let mut eff = -model.affinity_for(u, t);
+            let mut eff = -model.affinity_for(u, t) * aff_weight;
             if shadow_weight > 0.0
-                && let Some(lam) = shadow_prices
+                && let Some(df) = dual_field
             {
-                eff += shadow_weight * lam[t] * dem;
+                eff += shadow_weight * df.target_shadow_price[t] * w_agg_for(u, t);
             }
             if eff < best1 {
                 best2 = best1;
@@ -2250,7 +2311,7 @@ fn try_assign_open_set(
     });
 
     let mut placed: Vec<usize> = Vec::with_capacity(movable.len());
-    for &(_, dem, u) in &ordered {
+    for &(_, _dem, u) in &ordered {
         let mut best_t: Option<usize> = None;
         let mut best_eff = f64::INFINITY;
         for &t in &open_list {
@@ -2261,11 +2322,11 @@ fn try_assign_open_set(
             if !state.fast_can_place(model, u, t) {
                 continue;
             }
-            let mut eff = -model.affinity_for(u, t);
+            let mut eff = -model.affinity_for(u, t) * aff_weight;
             if shadow_weight > 0.0
-                && let Some(lam) = shadow_prices
+                && let Some(df) = dual_field
             {
-                eff += shadow_weight * lam[t] * dem;
+                eff += shadow_weight * df.target_shadow_price[t] * w_agg_for(u, t);
             }
             if eff < best_eff {
                 best_eff = eff;
@@ -2357,7 +2418,7 @@ fn run_dual_field_multistart(
                 state,
                 movable,
                 &open_mask,
-                Some(&df.target_shadow_price),
+                Some(df),
                 sw,
                 evaluations,
             ) {
@@ -2464,7 +2525,7 @@ fn run_dual_field_multistart(
             state,
             movable,
             mask,
-            Some(&df.target_shadow_price),
+            Some(df),
             *sw,
             evaluations,
         ) {
@@ -2611,14 +2672,11 @@ fn polish_open_targets(
                             }
                         }
                         *evaluations += 1;
-                        if !state.can_leave_scope(model, u1, t1, t2)
-                            || !state.can_leave_scope(model, u2, t2, t1)
-                        {
-                            continue;
-                        }
                         state.unplace(model, u1);
                         state.unplace(model, u2);
-                        let feasible = state.fast_can_place(model, u1, t2)
+                        let feasible = state.can_leave_scope(model, u1, t1, t2)
+                            && state.can_leave_scope(model, u2, t2, t1)
+                            && state.fast_can_place(model, u1, t2)
                             && {
                                 state.place(model, u1, t2);
                                 let ok2 = state.fast_can_place(model, u2, t1);
@@ -2692,11 +2750,12 @@ fn pull_units_into_target(
     let mut pulled = Vec::new();
     for &(_, u, cur_t) in &cands {
         *evaluations += 1;
+        state.unplace(model, u);
         if !state.can_leave_scope(model, u, cur_t, t_open) || !state.fast_can_place(model, u, t_open)
         {
+            state.place(model, u, cur_t);
             continue;
         }
-        state.unplace(model, u);
         state.place(model, u, t_open);
         pulled.push((u, cur_t));
     }
@@ -2705,7 +2764,7 @@ fn pull_units_into_target(
 
 /// Runs one pass of generic facility-level VND (`CloseTarget`, `OpenTarget`, `SwapTarget`)
 /// and optional Dual-Guided ILS perturbation for problems with `GoalKind::FixedCost`.
-/// Returns `(improved_cur, state_mutated)`.
+/// Returns `(improved_global_best, state_mutated)`.
 #[allow(clippy::too_many_arguments)]
 fn fixed_cost_vnd_pass(
     model: &CompiledModel,
@@ -2732,7 +2791,8 @@ fn fixed_cost_vnd_pass(
             continue;
         }
         if state.target_unit_count[t] > 0 {
-            if target_units[t].iter().all(|&u| is_movable[u]) {
+            // Only targets with zero pinned/non-movable units can actually be closed.
+            if target_units[t].len() == state.target_unit_count[t] {
                 open_targets.push(t);
             }
         } else {
@@ -2798,11 +2858,13 @@ fn fixed_cost_vnd_pass(
                         evaluations,
                         time_exceeded,
                     );
+                    let mut improved_best = false;
                     if cmp_dense_lex(cur_score, global_best_score) == Ordering::Less {
                         global_best_score.copy_from_slice(cur_score);
                         global_best_assign.clone_from(&state.unit_to_target);
+                        improved_best = true;
                     }
-                    return (true, true);
+                    return (improved_best, true);
                 }
             }
             for &u in placed.iter().rev() {
@@ -2842,11 +2904,13 @@ fn fixed_cost_vnd_pass(
                     evaluations,
                     time_exceeded,
                 );
+                let mut improved_best = false;
                 if cmp_dense_lex(cur_score, global_best_score) == Ordering::Less {
                     global_best_score.copy_from_slice(cur_score);
                     global_best_assign.clone_from(&state.unit_to_target);
+                    improved_best = true;
                 }
-                return (true, true);
+                return (improved_best, true);
             }
         }
         for &(u, old_t) in pulled.iter().rev() {
@@ -2928,11 +2992,13 @@ fn fixed_cost_vnd_pass(
                                 evaluations,
                                 time_exceeded,
                             );
+                            let mut improved_best = false;
                             if cmp_dense_lex(cur_score, global_best_score) == Ordering::Less {
                                 global_best_score.copy_from_slice(cur_score);
                                 global_best_assign.clone_from(&state.unit_to_target);
+                                improved_best = true;
                             }
-                            return (true, true);
+                            return (improved_best, true);
                         }
                     }
                     for &(u, old_t) in pulled.iter().rev() {
@@ -3000,7 +3066,7 @@ fn fixed_cost_vnd_pass(
                     state,
                     movable,
                     &allowed,
-                    Some(&df.target_shadow_price),
+                    Some(df),
                     sw,
                     evaluations,
                 ) {
@@ -3023,20 +3089,31 @@ fn fixed_cost_vnd_pass(
                     );
                 }
 
-                let is_better = cmp_dense_lex(cand_score, cur_score) == Ordering::Less;
-                let accept_metropolis = !is_better
-                    && cand_score[0].is_finite()
-                    && cur_score[0].is_finite()
-                    && rng.next_f64() < (-((cand_score[0] - cur_score[0]).max(0.0)) / temp).exp();
+                // Compare full lexicographic tiers: only apply Metropolis to worsening tier 0,
+                // never accept a move that ties tier 0 and worsens tier 1+.
+                let first_diff = cand_score
+                    .iter()
+                    .zip(cur_score.iter())
+                    .enumerate()
+                    .find(|(_, (c, cur))| (*c - *cur).abs() > EPSILON);
+                let is_better = matches!(first_diff, Some((_, (c, cur))) if c < cur);
+                let accept_metropolis = match first_diff {
+                    Some((0, (&c, &cur))) if c > cur && c.is_finite() && cur.is_finite() => {
+                        rng.next_f64() < (-(c - cur) / temp).exp()
+                    }
+                    _ => false,
+                };
 
+                let mut improved_best = false;
                 if cmp_dense_lex(cand_score, global_best_score) == Ordering::Less {
                     global_best_score.copy_from_slice(cand_score);
                     global_best_assign.clone_from(&state.unit_to_target);
+                    improved_best = true;
                 }
 
                 if is_better || accept_metropolis {
                     cur_score.copy_from_slice(cand_score);
-                    return (is_better, true);
+                    return (improved_best, true);
                 }
                 restore_movable_snapshot(model, state, movable, &cur_snapshot);
             }
@@ -3090,11 +3167,13 @@ fn fixed_cost_vnd_pass(
                         evaluations,
                         time_exceeded,
                     );
+                    let mut improved_best = false;
                     if cmp_dense_lex(cur_score, global_best_score) == Ordering::Less {
                         global_best_score.copy_from_slice(cur_score);
                         global_best_assign.clone_from(&state.unit_to_target);
+                        improved_best = true;
                     }
-                    return (true, true);
+                    return (improved_best, true);
                 }
                 for &(u, old_t) in pulled.iter().rev() {
                     state.unplace(model, u);
@@ -3658,8 +3737,9 @@ fn best_lse_transfer_step(
             let inv_lim = model.quota_inv_limit[q];
             let rho = (state.quota_used[q] + c * df).max(0.0) * inv_lim;
             let arg = beta_eff * (rho - rho_ref);
-            if (-60.0..=60.0).contains(&arg) {
-                g += beta_eff * (c * inv_lim) * arg.exp();
+            if arg >= -60.0 {
+                let e = arg.min(60.0).exp();
+                g += beta_eff * (c * inv_lim) * e;
             }
         }
         g
@@ -3909,8 +3989,9 @@ fn run_atomic_relax_and_round(
                             let inv = model.quota_inv_limit[q];
                             let rho = (rq[q] + c * df).max(0.0) * inv;
                             let arg = beta_eff * (rho - rho_ref);
-                            if (-60.0..=60.0).contains(&arg) {
-                                g += beta_eff * (c * inv) * arg.exp();
+                            if arg >= -60.0 {
+                                let e = arg.min(60.0).exp();
+                                g += beta_eff * (c * inv) * e;
                             }
                         }
                         g
@@ -4197,7 +4278,18 @@ fn run_atomic_relax_and_round(
                 let mut best_t: Option<usize> = None;
                 let mut best_dlse = -1e-12;
                 let check_len = elig.len().min(target_sample);
-                for &t in elig.iter().take(check_len) {
+                let stride = if elig.len() > check_len {
+                    (elig.len() / check_len.max(1)).max(1)
+                } else {
+                    1
+                };
+                let start_off = if elig.len() > check_len {
+                    (u * 17) % elig.len()
+                } else {
+                    0
+                };
+                for k in 0..check_len {
+                    let t = elig[(start_off + k * stride) % elig.len()];
                     if t == from_t {
                         continue;
                     }
@@ -4310,7 +4402,7 @@ fn run_bottleneck_ejection_chains(
         load
     };
 
-    for _round in 0..16 {
+    for round in 0..16 {
         if time_exceeded(*evaluations) {
             break;
         }
@@ -4345,7 +4437,19 @@ fn run_bottleneck_ejection_chains(
                 break;
             }
             let elig1 = model.eligible_targets_for(u1);
-            for &t1_new in elig1.iter().take(16) {
+            let n1 = elig1.len().min(64);
+            let stride1 = if elig1.len() > n1 {
+                (elig1.len() / n1.max(1)).max(1)
+            } else {
+                1
+            };
+            let off1 = if elig1.len() > n1 {
+                (round * 13 + u1 * 7) % elig1.len()
+            } else {
+                0
+            };
+            for k1 in 0..n1 {
+                let t1_new = elig1[(off1 + k1 * stride1) % elig1.len()];
                 if time_exceeded(*evaluations) {
                     break 'outer;
                 }
@@ -4405,7 +4509,20 @@ fn run_bottleneck_ejection_chains(
                         if time_exceeded(*evaluations) {
                             break;
                         }
-                        for &t2_new in model.eligible_targets_for(u2).iter().take(16) {
+                        let elig2 = model.eligible_targets_for(u2);
+                        let n2 = elig2.len().min(64);
+                        let stride2 = if elig2.len() > n2 {
+                            (elig2.len() / n2.max(1)).max(1)
+                        } else {
+                            1
+                        };
+                        let off2 = if elig2.len() > n2 {
+                            (round * 19 + u2 * 11) % elig2.len()
+                        } else {
+                            0
+                        };
+                        for k2 in 0..n2 {
+                            let t2_new = elig2[(off2 + k2 * stride2) % elig2.len()];
                             if t2_new == t2 {
                                 continue;
                             }
@@ -4746,6 +4863,235 @@ fn run_lagrangian_tunneling_pass(
     // Bit-exact safe rollback to pre-tunnel feasible state.
     *state = saved_state;
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{ConstraintSpec, GoalKind, GoalSpec, Problem, SolveMode};
+    use crate::verifier::SolveStatus;
+
+    fn cpu_cap_spec() -> ConstraintSpec {
+        ConstraintSpec::Capacity {
+            resource: "cpu".to_string(),
+            max_utilization: Some(1.0),
+            max_absolute: None,
+            scope: None,
+            transient: false,
+        }
+    }
+
+    #[test]
+    fn local_search_lse_derivative_bisects_under_large_beta_overshoot() {
+        // Two targets each with a quota: t0 limit 10.0, t1 limit 1.0. Unit u0 (splittable,
+        // demand 10.0) starts atomically on t0 (rho0 = 1.0, rho1 = 0.0). At beta = 1024,
+        // transferring full f_from = 1.0 pushes rho1 to 10.0 -> arg = 1024 * 9.0 = 9216 >> 60.0!
+        // With the old `(-60..=60).contains(&arg)` bug, the derivative term at f_from = 1.0 was
+        // dropped to 0, skipping bisection and jumping to f_from = 1.0!
+        let problem = Problem::builder()
+            .mode(SolveMode::PlacePending)
+            .target("t0")
+            .capacity([("cpu", 100.0)])
+            .label("pool", "p0")
+            .done()
+            .target("t1")
+            .capacity([("cpu", 100.0)])
+            .label("pool", "p1")
+            .done()
+            .unit("u0")
+            .demand([("cpu", 10.0)])
+            .splittable(true)
+            .done()
+            .constraint(cpu_cap_spec())
+            .constraint(ConstraintSpec::Quota {
+                where_unit: Vec::new(),
+                where_target: vec![crate::model::LabelExpr::eq("pool", "p0")],
+                resource: "cpu".to_string(),
+                max_absolute: Some(10.0),
+                max_share: None,
+                soft: true,
+            })
+            .constraint(ConstraintSpec::Quota {
+                where_unit: Vec::new(),
+                where_target: vec![crate::model::LabelExpr::eq("pool", "p1")],
+                resource: "cpu".to_string(),
+                max_absolute: Some(1.0),
+                max_share: None,
+                soft: true,
+            })
+            .goal(GoalSpec {
+                priority: 0,
+                weight: 1.0,
+                kind: GoalKind::PeakQuotaUtilization,
+            })
+            .build();
+
+        let model = CompiledModel::compile(problem).expect("compile");
+        let mut state = AssignmentState::new(&model);
+        state.place(&model, 0, 0); // u0 atomically on t0: rho0=1.0, rho1=0.0
+        let mut scratch = Vec::new();
+        let (df, _dlse) = best_lse_transfer_step(
+            &model,
+            &state,
+            0,
+            0,
+            1,
+            1.0,
+            false,
+            false,
+            0.0,
+            None,
+            1024.0,
+            1.0,
+            &mut scratch,
+        )
+        .expect("should find interior improving transfer step");
+        // With beta_eff=1024, arg0 drops below -60 at df = 60/1024 ~ 0.0586, so the single step
+        // cleanly bisects into the interior (0.04 < df < 0.12) instead of skipping bisection to
+        // df = 1.0 and returning None; and full LocalSearch converges to the exact 10/11 ~ 0.9091 peak.
+        assert!(
+            df > 0.04 && df < 0.12,
+            "expected interior bisection step under beta=1024 overshoot, got {df}"
+        );
+        let sol = LocalSearchEngine
+            .solve_compiled(&model, Budget::millis(200))
+            .expect("solve");
+        assert_eq!(sol.status, SolveStatus::Feasible);
+        assert!(sol.violations.is_empty());
+        let peak = sol.objective.tiers[&0];
+        assert!(
+            (peak - (10.0 / 11.0)).abs() < 1e-2,
+            "expected converged PeakQuotaUtilization ~ 0.9091, got {peak}"
+        );
+    }
+
+    #[test]
+    fn local_search_peak_quota_with_secondary_goal_optimizes_both_tiers() {
+        let mut b = Problem::builder().mode(SolveMode::PlacePending);
+        for t in 0..4 {
+            b = b
+                .target(format!("t{t}"))
+                .capacity([("cpu", 10.0)])
+                .label("pool", if t < 2 { "p0" } else { "p1" })
+                .done();
+        }
+        for u in 0..4 {
+            b = b
+                .unit(format!("u{u}"))
+                .demand([("cpu", 2.0)])
+                .prefer_target(if u % 2 == 0 { "t0" } else { "t3" }, 20.0)
+                .done();
+        }
+        let problem = b
+            .constraint(cpu_cap_spec())
+            .constraint(ConstraintSpec::Quota {
+                where_unit: Vec::new(),
+                where_target: vec![crate::model::LabelExpr::eq("pool", "p0")],
+                resource: "cpu".to_string(),
+                max_absolute: Some(10.0),
+                max_share: None,
+                soft: true,
+            })
+            .constraint(ConstraintSpec::Quota {
+                where_unit: Vec::new(),
+                where_target: vec![crate::model::LabelExpr::eq("pool", "p1")],
+                resource: "cpu".to_string(),
+                max_absolute: Some(10.0),
+                max_share: None,
+                soft: true,
+            })
+            .goal(GoalSpec {
+                priority: 0,
+                weight: 1.0,
+                kind: GoalKind::PeakQuotaUtilization,
+            })
+            .goal(GoalSpec {
+                priority: 1,
+                weight: 1.0,
+                kind: GoalKind::Affinity,
+            })
+            .build();
+
+        let sol = LocalSearchEngine
+            .solve(&problem, Budget::millis(300))
+            .expect("solve");
+        assert_eq!(sol.status, SolveStatus::Feasible);
+        assert!(sol.violations.is_empty());
+        // Optimal tier 0 = 0.4 (2 units per pool), optimal tier 1 = -80.0 (even units on t0, odd on t3).
+        assert!(
+            (sol.objective.tiers[&0] - 0.4).abs() < 1e-6,
+            "tier 0 peak quota = {}",
+            sol.objective.tiers[&0]
+        );
+        assert!(
+            (sol.objective.tiers[&1] - (-80.0)).abs() < 1e-6,
+            "tier 1 affinity = {}",
+            sol.objective.tiers[&1]
+        );
+    }
+
+    #[test]
+    fn local_search_fixed_cost_fallback_terminates_without_timeout_burn() {
+        // FixedCost + Spread (ineligible for DualField -> exercises fallback perturbation path)
+        // with a pinned unit on f0. Should terminate via stale_best well before a 2s timeout.
+        let problem = Problem::builder()
+            .mode(SolveMode::Rebalance)
+            .target("f0")
+            .capacity([("cpu", 10.0)])
+            .fixed_cost(50.0)
+            .done()
+            .target("f1")
+            .capacity([("cpu", 10.0)])
+            .fixed_cost(50.0)
+            .done()
+            .target("f2")
+            .capacity([("cpu", 10.0)])
+            .fixed_cost(200.0)
+            .done()
+            .unit("u_pin")
+            .demand([("cpu", 2.0)])
+            .group("app", "web")
+            .assigned("f0")
+            .pinned(true)
+            .done()
+            .unit("u1")
+            .demand([("cpu", 2.0)])
+            .group("app", "web")
+            .done()
+            .unit("u2")
+            .demand([("cpu", 2.0)])
+            .group("app", "db")
+            .done()
+            .constraint(cpu_cap_spec())
+            .constraint(ConstraintSpec::Spread {
+                group: Some("app".to_string()),
+                where_unit: Vec::new(),
+                max_per_target: Some(1),
+                max_per_scope: None,
+                min_scopes: None,
+                scope: None,
+                on_target_label: None,
+            })
+            .goal(GoalSpec {
+                priority: 0,
+                weight: 1.0,
+                kind: GoalKind::FixedCost,
+            })
+            .build();
+
+        let t0 = Instant::now();
+        let sol = LocalSearchEngine
+            .solve(&problem, Budget::millis(2000))
+            .expect("solve");
+        let elapsed = t0.elapsed();
+        assert_eq!(sol.status, SolveStatus::Feasible);
+        assert!(sol.violations.is_empty());
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "fallback FixedCost perturbation should terminate via stale_best, took {:?}",
+            elapsed
+        );
+    }
 }
 
 

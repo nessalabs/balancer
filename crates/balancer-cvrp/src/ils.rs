@@ -99,6 +99,7 @@ struct IlsState {
     r_len: Vec<usize>,
     r_cost: Vec<i64>,
     free_routes: Vec<usize>,
+    route_in_free: Vec<bool>,
     total_cost: i64,
     total_overload: i64,
     active_routes: usize,
@@ -183,6 +184,7 @@ impl UndoLog {
         st.r_load.truncate(self.orig_num_routes);
         st.r_len.truncate(self.orig_num_routes);
         st.r_cost.truncate(self.orig_num_routes);
+        st.route_in_free.truncate(self.orig_num_routes);
 
         for &(r, start, len, load, cost) in &self.saved_meta {
             st.r_load[r] = load;
@@ -214,8 +216,16 @@ impl UndoLog {
         st.total_cost = self.orig_total_cost;
         st.total_overload = self.orig_total_overload;
         st.active_routes = self.orig_active_routes;
+        for &r in &st.free_routes {
+            if r < st.route_in_free.len() {
+                st.route_in_free[r] = false;
+            }
+        }
         st.free_routes.clear();
-        st.free_routes.extend_from_slice(&self.orig_free);
+        for &r in &self.orig_free {
+            st.free_routes.push(r);
+            st.route_in_free[r] = true;
+        }
     }
 
     #[inline]
@@ -225,6 +235,14 @@ impl UndoLog {
 }
 
 impl IlsState {
+    #[inline]
+    fn push_free_route(&mut self, r: usize) {
+        if !self.route_in_free[r] {
+            self.route_in_free[r] = true;
+            self.free_routes.push(r);
+        }
+    }
+
     fn new_singletons(inst: &CvrpInstance, cache: &SparseCache) -> Self {
         let n = inst.num_nodes;
         let m = n - 1;
@@ -276,6 +294,7 @@ impl IlsState {
             r_len,
             r_cost,
             free_routes: Vec::new(),
+            route_in_free: vec![false; m],
             total_cost,
             total_overload,
             active_routes: m,
@@ -317,9 +336,12 @@ impl IlsState {
 
     fn alloc_route(&mut self, undo: &mut UndoLog) -> usize {
         while let Some(r) = self.free_routes.pop() {
-            if r < self.r_head.len() && self.r_len[r] == 0 {
-                undo.touch(self, r);
-                return r;
+            if r < self.r_head.len() {
+                self.route_in_free[r] = false;
+                if self.r_len[r] == 0 {
+                    undo.touch(self, r);
+                    return r;
+                }
             }
         }
         let r = self.r_head.len();
@@ -328,6 +350,7 @@ impl IlsState {
         self.r_load.push(0);
         self.r_len.push(0);
         self.r_cost.push(0);
+        self.route_in_free.push(false);
         r
     }
 
@@ -375,7 +398,7 @@ impl IlsState {
         if self.r_len[r] == 0 {
             self.r_cost[r] = 0;
             self.active_routes -= 1;
-            self.free_routes.push(r);
+            self.push_free_route(r);
         } else {
             let dem_u = inst.demands[u];
             let mut cur = nx;
@@ -554,7 +577,7 @@ impl IlsState {
             st.r_len[rv] = 0;
             st.r_cost[rv] = 0;
             st.active_routes -= 1;
-            st.free_routes.push(rv);
+            st.push_free_route(rv);
         }
         st.compact_routes();
         st
@@ -588,6 +611,8 @@ impl IlsState {
         self.r_load.truncate(new_r);
         self.r_len.truncate(new_r);
         self.r_cost.truncate(new_r);
+        self.route_in_free.truncate(new_r);
+        self.route_in_free.fill(false);
         self.free_routes.clear();
         self.active_routes = new_r;
     }
@@ -829,7 +854,7 @@ fn apply_inter_2opt_star_reversed(
         if old_rv_len > 0 {
             st.active_routes -= 1;
         }
-        st.free_routes.push(rv);
+        st.push_free_route(rv);
     }
     st.total_cost += (st.r_cost[ru] + st.r_cost[rv]) - old_sum;
     frontier.mark_neighborhood(st, u);
@@ -957,7 +982,7 @@ fn local_search_dirty<const PENALIZED: bool>(
                         let mut w = st.r_head[rv];
                         while w != 0 {
                             let dw = inst.demands[w];
-                            if dw >= need && w != v {
+                            if dw >= need && w != v && w != nv {
                                 let pw = st.prev[w];
                                 let nw = st.next[w];
                                 let rem_w = cache.dist(inst, pw, nw) - st.d_prev[w] - st.d_next[w];
@@ -1362,6 +1387,11 @@ fn try_eliminate_small_routes(
                 if rn == r || st.r_len[rn] == 0 {
                     continue;
                 }
+                // Forbid reusing the same insertion anchor `nb` for two nodes of `r` so
+                // `d_next[nb]` is never double-subtracted across planned insertions.
+                if plan[..extra_len].iter().any(|&(_, _, prev_nb)| prev_nb == nb) {
+                    continue;
+                }
                 let mut added = 0i32;
                 for &(rr, l) in &extra_load[..extra_len] {
                     if rr == rn {
@@ -1389,12 +1419,27 @@ fn try_eliminate_small_routes(
         }
 
         if all_ok && total_add < st.r_cost[r] {
+            let orig_cost = st.total_cost;
+            let orig_ov = st.total_overload;
+            let manage_undo = !undo.active;
+            if manage_undo {
+                undo.begin(st);
+            }
             for &(u, _, _) in &plan[..k] {
                 st.remove_node(inst, cache, u, undo);
             }
             for &(u, rn, after) in &plan[..k] {
                 st.insert_after(inst, cache, u, rn, after, undo);
-                frontier.mark_neighborhood(st, u);
+            }
+            if st.total_cost < orig_cost && st.total_overload <= orig_ov {
+                if manage_undo {
+                    undo.commit();
+                }
+                for &(u, _, _) in &plan[..k] {
+                    frontier.mark_neighborhood(st, u);
+                }
+            } else if manage_undo {
+                undo.rollback(inst, cache, st);
             }
         }
     }
@@ -2213,14 +2258,54 @@ fn repair_via_augmenting_chains(
     const MAX_DEPTH: u8 = 8;
     const MAX_POPS: usize = 256;
     const MAX_SCAN_NODES: usize = 64;
+    const MAX_PARETO: usize = 4;
 
     let cap = inst.capacity;
     let mut pool: Vec<ChainStep> = Vec::with_capacity(512);
-    let mut best_r_cost: Vec<i64> = Vec::new();
-    let mut best_r_delta: Vec<i32> = Vec::new();
+    // Coupled Pareto frontier per route: up to `MAX_PARETO` undominated `(cost, in_delta)` labels.
+    let mut pareto: Vec<([(i64, i32); MAX_PARETO], u8)> = Vec::new();
     let mut heap: std::collections::BinaryHeap<std::cmp::Reverse<(i64, usize)>> =
         std::collections::BinaryHeap::with_capacity(512);
     let mut path_steps: Vec<usize> = Vec::with_capacity(16);
+
+    let try_insert_pareto = |entry: &mut ([(i64, i32); MAX_PARETO], u8), c: i64, d: i32| -> bool {
+        let len = entry.1 as usize;
+        // Reject if dominated by any existing coupled label `(ec <= c && ed <= d)`.
+        for &(ec, ed) in &entry.0[..len] {
+            if ec <= c && ed <= d {
+                return false;
+            }
+        }
+        // Remove any existing labels dominated by `(c, d)`.
+        let mut write = 0usize;
+        for read in 0..len {
+            let (ec, ed) = entry.0[read];
+            if !(c <= ec && d <= ed) {
+                entry.0[write] = (ec, ed);
+                write += 1;
+            }
+        }
+        if write < MAX_PARETO {
+            entry.0[write] = (c, d);
+            entry.1 = (write + 1) as u8;
+            true
+        } else {
+            // Bounded frontier full: replace the entry with largest cost if `(c, d)` improves
+            // either extreme (cost or delta).
+            let mut worst = 0usize;
+            for i in 1..MAX_PARETO {
+                if entry.0[i].0 > entry.0[worst].0 {
+                    worst = i;
+                }
+            }
+            if c < entry.0[worst].0 || d < entry.0[worst].1 {
+                entry.0[worst] = (c, d);
+                true
+            } else {
+                false
+            }
+        }
+    };
 
     for _chain in 0..max_chains {
         if st.total_overload <= 0 {
@@ -2243,10 +2328,8 @@ fn repair_via_augmenting_chains(
         }
 
         let num_r = st.r_head.len();
-        best_r_cost.clear();
-        best_r_cost.resize(num_r, i64::MAX);
-        best_r_delta.clear();
-        best_r_delta.resize(num_r, i32::MAX);
+        pareto.clear();
+        pareto.resize(num_r, ([(i64::MAX, i32::MAX); MAX_PARETO], 0));
         pool.clear();
         heap.clear();
 
@@ -2260,11 +2343,12 @@ fn repair_via_augmenting_chains(
             swap_v: 0,
             anchor: 0,
         });
-        best_r_cost[r0] = 0;
-        best_r_delta[r0] = 0;
+        pareto[r0].0[0] = (0, 0);
+        pareto[r0].1 = 1;
         heap.push(std::cmp::Reverse((0, 0)));
 
         let mut sink_idx = usize::MAX;
+        let mut best_sink_cost = i64::MAX;
         let mut pops = 0usize;
 
         while let Some(std::cmp::Reverse((c, si))) = heap.pop() {
@@ -2274,7 +2358,16 @@ fn repair_via_augmenting_chains(
                 sink_idx = si;
                 break;
             }
-            if c > best_r_cost[step.r] && step.in_delta > best_r_delta[step.r] {
+            // Skip only if strictly dominated by another label currently on `pareto[step.r]`.
+            let plen = pareto[step.r].1 as usize;
+            let mut dominated = false;
+            for &(ec, ed) in &pareto[step.r].0[..plen] {
+                if ec <= c && ed <= step.in_delta && (ec < c || ed < step.in_delta) {
+                    dominated = true;
+                    break;
+                }
+            }
+            if dominated {
                 continue;
             }
             pops += 1;
@@ -2332,18 +2425,19 @@ fn repair_via_augmenting_chains(
                         let nx = st.next[nb];
                         let dc = (rem_u + cdist[idx] + cache.dist(inst, u, nx) - st.d_next[nb])
                             as i64;
-                        let new_cost = step.cost + dc;
+                        let new_cost = step.cost.saturating_add(dc);
                         let is_sink = st.r_load[rb] + du <= cap;
-                        if new_cost < best_r_cost[rb]
-                            || du < best_r_delta[rb]
-                            || (is_sink && new_cost < i64::MAX / 2)
-                        {
-                            if new_cost < best_r_cost[rb] {
-                                best_r_cost[rb] = new_cost;
+                        let accept = if is_sink {
+                            if new_cost < best_sink_cost {
+                                best_sink_cost = new_cost;
+                                true
+                            } else {
+                                false
                             }
-                            if du < best_r_delta[rb] {
-                                best_r_delta[rb] = du;
-                            }
+                        } else {
+                            try_insert_pareto(&mut pareto[rb], new_cost, du)
+                        };
+                        if accept {
                             let child_idx = pool.len();
                             pool.push(ChainStep {
                                 r: rb,
@@ -2373,18 +2467,19 @@ fn repair_via_augmenting_chains(
                             + cache.dist(inst, u, nv)
                             - st.d_prev[nb]
                             - st.d_next[nb]) as i64;
-                        let new_cost = step.cost + dc;
+                        let new_cost = step.cost.saturating_add(dc);
                         let is_sink = st.r_load[rb] + delta_d <= cap;
-                        if new_cost < best_r_cost[rb]
-                            || delta_d < best_r_delta[rb]
-                            || (is_sink && new_cost < i64::MAX / 2)
-                        {
-                            if new_cost < best_r_cost[rb] {
-                                best_r_cost[rb] = new_cost;
+                        let accept = if is_sink {
+                            if new_cost < best_sink_cost {
+                                best_sink_cost = new_cost;
+                                true
+                            } else {
+                                false
                             }
-                            if delta_d < best_r_delta[rb] {
-                                best_r_delta[rb] = delta_d;
-                            }
+                        } else {
+                            try_insert_pareto(&mut pareto[rb], new_cost, delta_d)
+                        };
+                        if accept {
                             let child_idx = pool.len();
                             pool.push(ChainStep {
                                 r: rb,
@@ -2642,6 +2737,7 @@ fn init_laguerre_ot(
         r_len: vec![0; k_target],
         r_cost: vec![0; k_target],
         free_routes: Vec::new(),
+        route_in_free: vec![false; k_target],
         total_cost: 0,
         total_overload: 0,
         active_routes: 0,
@@ -2664,6 +2760,13 @@ fn init_laguerre_ot(
     }
     st.compact_routes();
 
+    // Pigeonhole check: if fewer than K_min non-empty Laguerre cells survived,
+    // no capacity-feasible packing exists in `st.active_routes` routes.
+    let k_min = ((inst.total_demand + cap as i64 - 1) / cap as i64).max(1) as usize;
+    if st.active_routes < k_min {
+        return None;
+    }
+
     // 4. Repair residual integer overload via augmenting chains + penalized LS/SWAP*.
     let mut undo = UndoLog::new(st.r_head.len() + 64);
     let mut frontier = DirtyFrontier::new(n);
@@ -2685,6 +2788,7 @@ fn init_laguerre_ot(
                 }
             }
         }
+        undo.begin(&st);
         let ok = repair_infeasible_state(
             inst,
             cache,
@@ -2704,6 +2808,7 @@ fn init_laguerre_ot(
         if !ok {
             return None;
         }
+        undo.commit();
     }
 
     // Hard feasibility barrier: unconditionally discard if ANY route violates capacity.
@@ -3496,6 +3601,7 @@ fn init_stratified_dc_lap(
         r_len: vec![0; k_target],
         r_cost: vec![0; k_target],
         free_routes: Vec::new(),
+        route_in_free: vec![false; k_target],
         total_cost: 0,
         total_overload: 0,
         active_routes: 0,
@@ -3723,6 +3829,7 @@ pub fn solve_cvrp_ils(inst: &CvrpInstance, cfg: &HgsConfig) -> CvrpSolution {
         return solve_ils_single(inst, cfg, cfg.seed);
     }
 
+    let start = Instant::now();
     let mut handles = Vec::with_capacity(threads);
     for t in 0..threads {
         let inst_c = inst.clone();
@@ -3733,13 +3840,18 @@ pub fn solve_cvrp_ils(inst: &CvrpInstance, cfg: &HgsConfig) -> CvrpSolution {
         }));
     }
     let mut best: Option<CvrpSolution> = None;
+    let mut total_iters = 0usize;
     for h in handles {
         let sol = h.join().expect("ILS thread panicked");
+        total_iters += sol.iterations;
         if best.as_ref().is_none_or(|b| sol.cost < b.cost) {
             best = Some(sol);
         }
     }
-    best.unwrap()
+    let mut res = best.unwrap();
+    res.iterations = total_iters;
+    res.elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+    res
 }
 
 fn solve_ils_single(inst: &CvrpInstance, cfg: &HgsConfig, seed: u64) -> CvrpSolution {
@@ -3802,11 +3914,15 @@ fn solve_ils_single(inst: &CvrpInstance, cfg: &HgsConfig, seed: u64) -> CvrpSolu
     elite_tested_best_gen.push(0);
 
     let avg_route_len = ((n - 1) as f64 / state.active_routes.max(1) as f64).max(2.0);
-    let omega_min = (avg_route_len * 0.75).round().clamp(8.0, 20.0);
+    let half_m = ((n - 1) as f64 * 0.5).max(2.0);
     let omega_max = (avg_route_len * 3.5)
         .round()
         .clamp(28.0, 72.0)
-        .min((n - 1) as f64 * 0.5);
+        .min(half_m);
+    let omega_min = (avg_route_len * 0.75)
+        .round()
+        .clamp(8.0, 20.0)
+        .min(omega_max);
     let mut omega_f = (omega_min + omega_max) * 0.4;
     let omega_mid = ((omega_min + omega_max) * 0.5).round().max(1.0) as usize;
 
@@ -4479,6 +4595,7 @@ fn recombine_bipartite(
         r_len,
         r_cost,
         free_routes: Vec::new(),
+        route_in_free: vec![false; active_routes],
         total_cost,
         total_overload: 0,
         active_routes,
@@ -4927,6 +5044,269 @@ mod tests {
         // Certified Lagrangian lower bound must never exceed optimal set-partitioning cost 22.
         assert!(lb <= 22.0 + 1e-6, "LB {lb} exceeded opt 22");
         assert!(lb >= 20.0, "LB {lb} too loose");
+    }
+
+    fn build_state_from_routes(
+        inst: &CvrpInstance,
+        cache: &SparseCache,
+        routes: &[Vec<usize>],
+    ) -> IlsState {
+        let n = inst.num_nodes;
+        let nr = routes.len();
+        let mut st = IlsState {
+            prev: vec![0; n],
+            next: vec![0; n],
+            d_prev: vec![0; n],
+            d_next: vec![0; n],
+            route_of: vec![0; n],
+            cum_load: vec![0; n],
+            pos: vec![0u16; n],
+            r_head: vec![0; nr],
+            r_tail: vec![0; nr],
+            r_load: vec![0; nr],
+            r_len: vec![0; nr],
+            r_cost: vec![0; nr],
+            free_routes: Vec::new(),
+            route_in_free: vec![false; nr],
+            total_cost: 0,
+            total_overload: 0,
+            active_routes: 0,
+        };
+        for (r, route) in routes.iter().enumerate() {
+            if route.is_empty() {
+                continue;
+            }
+            st.r_head[r] = route[0];
+            for i in 0..route.len() {
+                let u = route[i];
+                st.prev[u] = if i == 0 { 0 } else { route[i - 1] };
+                st.next[u] = if i + 1 == route.len() { 0 } else { route[i + 1] };
+            }
+            st.recompute_route_meta(inst, cache, r);
+            st.total_cost += st.r_cost[r];
+            st.total_overload += route_overload(st.r_load[r], inst.capacity);
+            st.active_routes += 1;
+        }
+        st
+    }
+
+    #[test]
+    fn ejection_chain_with_w_eq_nv_never_accepts_uphill_move() {
+        // Exact counterexample where `w == nv` used to double-subtract d(v, nv)=100:
+        // Depot 0=(0,0), cap=10.
+        // Route 0: [a=1 (0,104), u=2 (0,105)], demands 4 and 6.
+        // Route 1: [v=3 (0,10), w=4 (0,110)], demands 4 and 6 (full -> need=6).
+        // Route 2: [z=5 (100,110)], demand 4 (4 + dw = 10 <= cap).
+        // Ejecting w=4 (which equals nv of v=3!) to z=5 while inserting u=2 after v=3
+        // actually INCREASES cost by +49, whereas double-subtracting d(v, w) computed -141.
+        let coords: Vec<(f64, f64)> = vec![
+            (0.0, 0.0),
+            (0.0, 104.0),   // 1 = a
+            (0.0, 105.0),   // 2 = u
+            (0.0, 10.0),    // 3 = v
+            (0.0, 110.0),   // 4 = w == nv
+            (100.0, 110.0), // 5 = z
+        ];
+        let demands = vec![0, 4, 6, 4, 6, 4];
+        let n = coords.len();
+        let mut dist = vec![0i32; n * n];
+        for i in 0..n {
+            for j in 0..n {
+                let dx = coords[i].0 - coords[j].0;
+                let dy = coords[i].1 - coords[j].1;
+                dist[i * n + j] = (dx * dx + dy * dy).sqrt().round() as i32;
+            }
+        }
+        // Force u=2 to scan v=3 first and w=4 to scan z=5 first.
+        let correlated = vec![
+            vec![],
+            vec![2, 3, 4, 5],
+            vec![3],          // u=2 scans only v=3
+            vec![1, 2, 4, 5],
+            vec![5],          // w=4 scans only z=5
+            vec![4, 1, 2, 3],
+        ];
+        let polar_angle = coords.iter().map(|&(x, y)| y.atan2(x)).collect();
+        let inst = CvrpInstance {
+            name: "ej-w-eq-nv".to_string(),
+            num_nodes: n,
+            capacity: 10,
+            coords,
+            demands,
+            dist,
+            correlated,
+            polar_angle,
+            total_demand: 24,
+        };
+        let cache = SparseCache::build(&inst);
+        let mut st = build_state_from_routes(&inst, &cache, &[vec![1, 2], vec![3, 4], vec![5]]);
+        let orig_cost = st.total_cost;
+        assert_eq!(inst.verify_routes(&st.to_routes()).unwrap(), orig_cost);
+
+        let mut undo = UndoLog::new(8);
+        let mut frontier = DirtyFrontier::new(n);
+        frontier.push(2); // Trigger local_search_dirty on u=2 -> v=3
+        local_search_dirty::<false>(&inst, &cache, &mut st, &mut frontier, &mut undo, 10, 0, 100);
+
+        let after_cost = inst.verify_routes(&st.to_routes()).expect("must stay feasible");
+        assert_eq!(after_cost, st.total_cost);
+        assert!(
+            after_cost <= orig_cost,
+            "2-step ejection chain accepted uphill move: {after_cost} > {orig_cost}"
+        );
+    }
+
+    #[test]
+    fn eliminate_small_routes_shared_anchor_never_worsens_cost() {
+        // Small route r = [1, 2] at (-40, 0) and (40, 0), cost = 40 + 80 + 40 = 160.
+        // Neighbor route rn = [3, 4] at (-50, 40) and (50, 40), d(3, 4) = 100.
+        // Both 1 and 2 have cheapest insertion after anchor 3 (delta 39 each -> sum 78 < 160),
+        // yet inserting both after 3 gives [3, 2, 1, 4] which worsens cost by +16!
+        let coords: Vec<(f64, f64)> = vec![
+            (0.0, 0.0),
+            (-40.0, 0.0),
+            (40.0, 0.0),
+            (-50.0, 40.0),
+            (50.0, 40.0),
+        ];
+        let demands = vec![0, 5, 5, 5, 5];
+        let n = coords.len();
+        let mut dist = vec![0i32; n * n];
+        for i in 0..n {
+            for j in 0..n {
+                let dx = coords[i].0 - coords[j].0;
+                let dy = coords[i].1 - coords[j].1;
+                dist[i * n + j] = (dx * dx + dy * dy).sqrt().round() as i32;
+            }
+        }
+        // Only expose anchor 3 to nodes 1 and 2 so both try to share anchor 3.
+        let correlated = vec![vec![], vec![3], vec![3], vec![1, 4], vec![2, 3]];
+        let polar_angle = coords.iter().map(|&(x, y)| y.atan2(x)).collect();
+        let inst = CvrpInstance {
+            name: "elim-shared-anchor".to_string(),
+            num_nodes: n,
+            capacity: 100,
+            coords,
+            demands,
+            dist,
+            correlated,
+            polar_angle,
+            total_demand: 20,
+        };
+        let cache = SparseCache::build(&inst);
+        let mut st = build_state_from_routes(&inst, &cache, &[vec![1, 2], vec![3, 4]]);
+        let orig_cost = st.total_cost;
+
+        let mut undo = UndoLog::new(8);
+        let mut frontier = DirtyFrontier::new(n);
+        try_eliminate_small_routes(&inst, &cache, &mut st, &mut undo, &mut frontier);
+
+        let after_cost = inst.verify_routes(&st.to_routes()).expect("must stay feasible");
+        assert_eq!(after_cost, st.total_cost);
+        assert!(
+            after_cost <= orig_cost,
+            "try_eliminate_small_routes regressed cost: {after_cost} > {orig_cost}"
+        );
+    }
+
+    #[test]
+    fn free_routes_stays_bounded_across_repeated_remove_insert_cycles() {
+        let vrp = "\
+NAME : free-bound
+DIMENSION : 4
+EDGE_WEIGHT_TYPE : EUC_2D
+CAPACITY : 10
+NODE_COORD_SECTION
+1 0 0
+2 10 0
+3 0 10
+4 -10 0
+DEMAND_SECTION
+1 0
+2 5
+3 5
+4 5
+DEPOT_SECTION
+1
+-1
+EOF
+";
+        let inst = CvrpInstance::from_vrp_str("free-bound", vrp, 10).unwrap();
+        let cache = SparseCache::build(&inst);
+        let mut st = build_state_from_routes(&inst, &cache, &[vec![1], vec![2], vec![3]]);
+        let mut undo = UndoLog::new(8);
+
+        for iter in 0..500 {
+            if iter % 3 == 0 {
+                undo.begin(&st);
+                st.remove_node(&inst, &cache, 1, &mut undo);
+                st.insert_after(&inst, &cache, 1, 0, 0, &mut undo);
+                st.remove_node(&inst, &cache, 1, &mut undo);
+                undo.rollback(&inst, &cache, &mut st);
+            } else {
+                st.remove_node(&inst, &cache, 1, &mut undo);
+                st.insert_after(&inst, &cache, 1, 0, 0, &mut undo);
+            }
+            assert!(
+                st.free_routes.len() <= st.r_head.len(),
+                "free_routes grew unbounded: len={} > num_routes={}",
+                st.free_routes.len(),
+                st.r_head.len()
+            );
+            // Verify route_in_free invariant: no duplicates in free_routes.
+            let mut seen = vec![false; st.r_head.len()];
+            for &r in &st.free_routes {
+                assert!(!seen[r], "duplicate route {r} in free_routes");
+                seen[r] = true;
+                assert!(st.route_in_free[r]);
+            }
+            for (r, &flag) in st.route_in_free.iter().enumerate() {
+                assert_eq!(flag, seen[r]);
+            }
+        }
+    }
+
+    #[test]
+    fn solve_cvrp_ils_handles_small_n_and_sums_multithread_iters() {
+        let vrp = "\
+NAME : small-ils
+DIMENSION : 7
+EDGE_WEIGHT_TYPE : EUC_2D
+CAPACITY : 10
+NODE_COORD_SECTION
+1 0 0
+2 10 0
+3 12 0
+4 14 0
+5 -10 0
+6 -12 0
+7 -14 0
+DEMAND_SECTION
+1 0
+2 3
+3 3
+4 3
+5 3
+6 3
+7 3
+DEPOT_SECTION
+1
+-1
+EOF
+";
+        let inst = CvrpInstance::from_vrp_str("small-ils", vrp, 10).unwrap();
+        let sol = solve_cvrp_ils(
+            &inst,
+            &HgsConfig {
+                time_limit: std::time::Duration::from_millis(60),
+                threads: 2,
+                seed: 7,
+                ..HgsConfig::default()
+            },
+        );
+        let verified = inst.verify_routes(&sol.routes).expect("valid ILS routes");
+        assert_eq!(verified, sol.cost);
+        assert!(sol.iterations > 0);
     }
 }
 

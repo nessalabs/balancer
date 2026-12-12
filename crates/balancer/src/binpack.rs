@@ -38,22 +38,84 @@ pub fn ffd_upper_bound(items: &[f64], capacity: f64) -> usize {
     bins.len().max(1)
 }
 
-/// Parses an OR-Library Falkenauer Bin Packing file (`binpack1.txt` .. `binpack8.txt`).
-pub fn parse_orlib_binpack_file(path: &Path) -> Result<Vec<BinPackInstance>, String> {
+const MAX_BINPACK_ITEMS: usize = 1_000_000;
+
+/// Parses a Bin Packing file in either:
+/// - **OR-Library Falkenauer multi-instance format** (`binpack1.txt` .. `binpack8.txt`):
+///   `P`, followed by `P` blocks of `name capacity N best_known_bins w_1..w_N`, OR
+/// - **BPPLIB single-instance format** (Scholl, Hard28, Schwerin, Wäscher, etc.):
+///   `N`, `capacity`, followed by `N` item weights `w_1..w_N` (`best_known_bins = 0`).
+pub fn parse_binpack_file(path: &Path) -> Result<Vec<BinPackInstance>, String> {
     let raw = fs::read_to_string(path)
         .map_err(|e| format!("failed to read binpack file {}: {e}", path.display()))?;
-    let mut it = raw.split_whitespace();
+    let default_name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("bpplib");
+    parse_binpack_str(&raw, default_name, &path.display().to_string())
+}
+
+/// Parses an OR-Library Falkenauer (`binpack1.txt` .. `binpack8.txt`) or single-instance BPPLIB
+/// Bin Packing file. Alias for [`parse_binpack_file`] kept for backward compatibility.
+pub fn parse_orlib_binpack_file(path: &Path) -> Result<Vec<BinPackInstance>, String> {
+    parse_binpack_file(path)
+}
+
+fn parse_binpack_str(
+    raw: &str,
+    default_name: &str,
+    source: &str,
+) -> Result<Vec<BinPackInstance>, String> {
+    let toks: Vec<&str> = raw.split_whitespace().collect();
+    if toks.is_empty() {
+        return Err(format!("unexpected EOF reading binpack file {source}"));
+    }
+
+    // Disjoint format detection:
+    // - BPPLIB single-instance format has exact token count `2 + N` (for `N >= 1`), with
+    //   `toks[0] = N`, `toks[1] = C > 0`, and `N` item weights.
+    // - OR-Library multi-instance format has `P` instances each with >= 4 header tokens, so
+    //   total tokens >= 1 + 4*P > 2 + P for all P >= 1.
+    if toks.len() >= 3
+        && let Ok(n) = toks[0].parse::<usize>()
+        && (1..=MAX_BINPACK_ITEMS).contains(&n)
+        && toks.len() == 2 + n
+        && let Ok(capacity) = toks[1].parse::<f64>()
+        && capacity.is_finite()
+        && capacity > 0.0
+    {
+        let mut items = Vec::with_capacity(n);
+        for (idx, &tok) in toks[2..].iter().enumerate() {
+            let w = tok
+                .parse::<f64>()
+                .map_err(|e| format!("invalid f64 '{tok}' for item_size[{idx}] in {source}: {e}"))?;
+            if !w.is_finite() || w < 0.0 {
+                return Err(format!(
+                    "invalid non-negative float {w} for item_size[{idx}] in {source}"
+                ));
+            }
+            items.push(w);
+        }
+        return Ok(vec![BinPackInstance {
+            name: default_name.to_string(),
+            capacity,
+            items,
+            best_known_bins: 0,
+        }]);
+    }
+
+    let mut it = toks.into_iter();
     let next_str = |it: &mut dyn Iterator<Item = &str>, field: &str| -> Result<String, String> {
         it.next()
             .map(str::to_string)
-            .ok_or_else(|| format!("unexpected EOF reading {field} in {}", path.display()))
+            .ok_or_else(|| format!("unexpected EOF reading {field} in {source}"))
     };
     let next_usize = |it: &mut dyn Iterator<Item = &str>, field: &str| -> Result<usize, String> {
         let tok = next_str(it, field)?;
         let v = tok
             .parse::<usize>()
             .map_err(|e| format!("invalid usize '{tok}' for {field}: {e}"))?;
-        if v > 1_000_000 {
+        if v > MAX_BINPACK_ITEMS {
             return Err(format!("value {v} exceeds bound for {field}"));
         }
         Ok(v)
@@ -173,5 +235,42 @@ impl BinPackInstance {
             }
         }
         (true, active_bins.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_orlib_multi_instance_and_bpplib_single_instance() {
+        let orlib = "\
+2
+u120_00
+150 3 2
+70
+80
+60
+u120_01
+100 2 1
+40
+60
+";
+        let insts = parse_binpack_str(orlib, "binpack1", "binpack1.txt").unwrap();
+        assert_eq!(insts.len(), 2);
+        assert_eq!(insts[0].name, "u120_00");
+        assert_eq!(insts[0].capacity, 150.0);
+        assert_eq!(insts[0].best_known_bins, 2);
+        assert_eq!(insts[0].items, vec![70.0, 80.0, 60.0]);
+        assert_eq!(insts[1].name, "u120_01");
+        assert_eq!(insts[1].best_known_bins, 1);
+
+        let bpplib = "4\n100\n60\n40\n55\n45\n";
+        let single = parse_binpack_str(bpplib, "hard28_01", "hard28_01.txt").unwrap();
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].name, "hard28_01");
+        assert_eq!(single[0].capacity, 100.0);
+        assert_eq!(single[0].best_known_bins, 0);
+        assert_eq!(single[0].items, vec![60.0, 40.0, 55.0, 45.0]);
     }
 }

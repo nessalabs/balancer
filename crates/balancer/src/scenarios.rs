@@ -1,5 +1,5 @@
 use crate::model::{
-    BalanceFormula, DampingSpec, GoalSpec, LabelExpr, Problem, SolveMode, TargetTier,
+    BalanceFormula, DampingSpec, GoalSpec, LabelExpr, Problem, SolveMode, TargetTier, UnitExpr,
 };
 
 /// Built-in synthetic scenarios for experimentation, benchmarking, and testing.
@@ -19,6 +19,9 @@ pub enum ScenarioKind {
     ConsistentDamped,
     /// Seeded random heterogeneous fleet + tasks for stress testing and solver comparison.
     Random,
+    /// Tight (~90% util) 2D non-collinear fleet with uncorrelated CPU/RAM demands, Affinity,
+    /// hard Quota, and Spread constraints.
+    Constrained,
 }
 
 /// Generates a [`Problem`] for the chosen scenario.
@@ -31,6 +34,7 @@ pub fn generate(kind: ScenarioKind, seed: u64, targets: usize, units: usize) -> 
         ScenarioKind::DeviceDrain => device_drain(),
         ScenarioKind::ConsistentDamped => consistent_damped(),
         ScenarioKind::Random => random_fleet(seed, targets.max(2), units.max(1)),
+        ScenarioKind::Constrained => constrained_fleet(seed, targets.max(4), units.max(1)),
     }
 }
 
@@ -369,4 +373,127 @@ pub fn random_fleet(seed: u64, num_targets: usize, num_units: usize) -> Problem 
     }
 
     b.build()
+}
+
+/// Generates a tight (~90% utilization) synthetic fleet with genuinely 2D non-collinear demands
+/// (uncorrelated CPU vs RAM profiles), `Affinity` (zone + preferred target), hard `Quota`
+/// (capping `tenant=t0` to 40% of `pool=premium` CPU), and `Spread` (`max_per_target = 1` per
+/// `service`).
+pub fn constrained_fleet(seed: u64, num_targets: usize, num_units: usize) -> Problem {
+    let mut rng = SplitMix64(seed.wrapping_add(0x517c_c1b7_2722_0a95));
+    let n_targets = num_targets.max(4);
+    let zones = ["z0", "z1", "z2", "z3"];
+    let tenants = ["t0", "t1", "t2", "t3"];
+    // Five uncorrelated (cpu, ram_gb) demand profiles spanning 0.5 GB/core to 16 GB/core.
+    let demand_profiles: [(f64, f64); 5] = [
+        (4.0, 2.0),  // compute-heavy
+        (1.0, 16.0), // memory-heavy
+        (3.0, 4.0),  // compute-leaning
+        (1.0, 10.0), // memory-leaning
+        (2.0, 6.0),  // balanced
+    ];
+
+    // Pre-generate units so target capacities can be calibrated to ~90% utilization on BOTH dims.
+    let max_svc_size = (n_targets / 3).clamp(1, 8);
+    let num_services = num_units.div_ceil(max_svc_size).max(1);
+    let mut unit_specs: Vec<(f64, f64, usize, usize, usize, usize)> = Vec::with_capacity(num_units);
+    let mut total_cpu = 0.0_f64;
+    let mut total_ram = 0.0_f64;
+    for j in 0..num_units {
+        let (cpu, ram) = demand_profiles[rng.range(demand_profiles.len())];
+        total_cpu += cpu;
+        total_ram += ram;
+        let svc_id = j % num_services;
+        let tenant_id = rng.range(tenants.len());
+        let pref_zone = rng.range(zones.len());
+        let pref_target = rng.range(n_targets);
+        unit_specs.push((cpu, ram, svc_id, tenant_id, pref_zone, pref_target));
+    }
+
+    // Heterogeneous non-collinear target archetypes (compute-heavy, memory-heavy, balanced).
+    let mut target_weights: Vec<(f64, f64)> = Vec::with_capacity(n_targets);
+    let mut sum_w_cpu = 0.0_f64;
+    let mut sum_w_ram = 0.0_f64;
+    for i in 0..n_targets {
+        let (wc, wr) = match i % 3 {
+            0 => (1.35, 0.65),
+            1 => (0.65, 1.35),
+            _ => (1.0, 1.0),
+        };
+        sum_w_cpu += wc;
+        sum_w_ram += wr;
+        target_weights.push((wc, wr));
+    }
+    let desired_total_cpu = (total_cpu / 0.90).max(n_targets as f64 * 8.0);
+    let desired_total_ram = (total_ram / 0.90).max(n_targets as f64 * 16.0);
+
+    let mut b = Problem::builder()
+        .capacity_limit("cpu", 1.0)
+        .capacity_limit("ram_gb", 1.0)
+        .spread_per_target("service", 1)
+        .quota_share(
+            [UnitExpr::label_eq("tenant", "t0")],
+            [LabelExpr::eq("pool", "premium")],
+            "cpu",
+            0.40,
+        )
+        .goal(GoalSpec::affinity().priority(0))
+        .goal(GoalSpec::balance("cpu", BalanceFormula::Squares).priority(1))
+        .goal(GoalSpec::balance("ram_gb", BalanceFormula::Squares).priority(1));
+
+    for (i, &(wc, wr)) in target_weights.iter().enumerate() {
+        let cpu = (desired_total_cpu * (wc / sum_w_cpu)).ceil().max(4.0);
+        let ram = (desired_total_ram * (wr / sum_w_ram)).ceil().max(16.0);
+        let pool = if i % 2 == 0 { "premium" } else { "general" };
+        b = b
+            .target(format!("node-{i:04}"))
+            .capacity([("cpu", cpu), ("ram_gb", ram)])
+            .label("pool", pool)
+            .scope("zone", zones[i % zones.len()])
+            .done();
+    }
+
+    for (j, &(cpu, ram, svc_id, tenant_id, pref_zone, pref_target)) in unit_specs.iter().enumerate()
+    {
+        b = b
+            .unit(format!("task-{j:06}"))
+            .demand([("cpu", cpu), ("ram_gb", ram)])
+            .label("tenant", tenants[tenant_id])
+            .group("service", format!("svc-{svc_id:05}"))
+            .prefer_scope("zone", zones[pref_zone], 5.0)
+            .prefer_target(format!("node-{pref_target:04}"), 2.0)
+            .done();
+    }
+
+    b.build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::solver::{Budget, GreedyEngine, LocalSearchEngine, Solver};
+
+    #[test]
+    fn constrained_fleet_has_uncorrelated_2d_demands_and_solves_feasibly() {
+        let prob = constrained_fleet(42, 32, 200);
+        let tot_cpu_dem: f64 = prob.units.values().map(|u| u.demand["cpu"]).sum();
+        let tot_ram_dem: f64 = prob.units.values().map(|u| u.demand["ram_gb"]).sum();
+        let tot_cpu_cap: f64 = prob.targets.values().map(|t| t.capacity["cpu"]).sum();
+        let tot_ram_cap: f64 = prob.targets.values().map(|t| t.capacity["ram_gb"]).sum();
+        let cpu_util = tot_cpu_dem / tot_cpu_cap;
+        let ram_util = tot_ram_dem / tot_ram_cap;
+        assert!(
+            (0.84..=0.93).contains(&cpu_util),
+            "expected ~90% CPU util, got {cpu_util:.3}"
+        );
+        assert!(
+            (0.84..=0.93).contains(&ram_util),
+            "expected ~90% RAM util, got {ram_util:.3}"
+        );
+
+        let greedy = GreedyEngine.solve(&prob, Budget::millis(500)).unwrap();
+        assert!(greedy.violations.is_empty(), "{:?}", greedy.violations);
+        let ls = LocalSearchEngine.solve(&prob, Budget::millis(500)).unwrap();
+        assert!(ls.violations.is_empty(), "{:?}", ls.violations);
+    }
 }

@@ -115,7 +115,8 @@ impl Individual {
         }
     }
 
-    /// Broken-pairs distance in `[0, 1]` (Vidal et al. 2012): fraction of customer edges not shared.
+    /// Symmetric broken-pairs distance in `[0, 1]` (Vidal et al. 2012): fraction of undirected
+    /// incident edges (customer-customer and depot-customer) not shared between `self` and `other`.
     #[inline]
     fn broken_pairs(&self, other: &Self) -> f64 {
         let m = self.tour.len();
@@ -124,11 +125,22 @@ impl Individual {
         }
         let mut diff = 0usize;
         for u in 1..self.pred.len() {
-            if self.succ[u] != other.succ[u] && self.succ[u] != other.pred[u] {
+            let (a0, a1) = if self.pred[u] <= self.succ[u] {
+                (self.pred[u], self.succ[u])
+            } else {
+                (self.succ[u], self.pred[u])
+            };
+            let (b0, b1) = if other.pred[u] <= other.succ[u] {
+                (other.pred[u], other.succ[u])
+            } else {
+                (other.succ[u], other.pred[u])
+            };
+            if a0 == b0 && a1 == b1 {
+                // Both incident edges match.
+            } else if a0 == b0 || a0 == b1 || a1 == b0 || a1 == b1 {
                 diff += 1;
-            }
-            if self.pred[u] == 0 && other.pred[u] != 0 && other.succ[u] != 0 {
-                diff += 1;
+            } else {
+                diff += 2;
             }
         }
         (diff as f64) / (2.0 * m as f64)
@@ -423,7 +435,19 @@ impl SubPopulation {
             self.dist_mat[j * cap + idx] = d;
         }
         self.dist_mat[idx * cap + idx] = 0.0;
+        let cost = ind.penalized_cost;
         self.inds.push(ind);
+        // Keep `order_buf` continuously sorted by ascending `penalized_cost` so newly pushed
+        // global bests and migrants are immediately visible to elite operators like SISRs.
+        let pos = self
+            .order_buf
+            .partition_point(|&i| self.inds[i].penalized_cost < cost);
+        self.order_buf.insert(pos, idx);
+    }
+
+    #[inline]
+    fn elite(&self, rank: usize) -> &Individual {
+        &self.inds[self.order_buf[rank]]
     }
 
     /// Recomputes `biased_fitness` in O(k² log k) float ops using the cached proximity matrix.
@@ -502,6 +526,14 @@ impl SubPopulation {
         }
         debug_assert_eq!(self.inds.len(), new_k);
         self.dist_mat = new_mat;
+        self.order_buf.clear();
+        self.order_buf.extend(0..new_k);
+        self.order_buf.sort_by(|&a, &b| {
+            self.inds[a]
+                .penalized_cost
+                .partial_cmp(&self.inds[b].penalized_cost)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
     }
 
     /// Selects the top `mu` survivors using cached broken-pairs distances (penalizing clones),
@@ -769,7 +801,7 @@ fn solve_island(
         // 75% use Order Crossover (OX) + Bellman Split + full LS.
         if iterations.is_multiple_of(4) && !feas_pop.is_empty() {
             let elite_span = feas_pop.len().min(cfg.nb_elite.max(2));
-            let parent = &feas_pop.inds[rand_usize(&mut rng, elite_span)];
+            let parent = feas_pop.elite(rand_usize(&mut rng, elite_span));
             sisrs_ws.ruin_and_recreate(inst, &parent.routes, pen_cap, &mut rng, &mut routes_buf);
             ls.run_selective(
                 inst,
@@ -945,5 +977,74 @@ pub fn solve_cvrp(inst: &CvrpInstance, cfg: &HgsConfig) -> CvrpSolution {
         cost: guard.0,
         iterations: total_iters,
         elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tiny_inst() -> CvrpInstance {
+        let vrp = "\
+NAME : tiny-bp
+DIMENSION : 4
+EDGE_WEIGHT_TYPE : EUC_2D
+CAPACITY : 10
+NODE_COORD_SECTION
+1 0 0
+2 10 0
+3 20 0
+4 0 10
+DEMAND_SECTION
+1 0
+2 3
+3 3
+4 3
+DEPOT_SECTION
+1
+-1
+EOF
+";
+        CvrpInstance::from_vrp_str("tiny-bp", vrp, 10).unwrap()
+    }
+
+    #[test]
+    fn broken_pairs_is_symmetric_and_distinguishes_splits() {
+        let inst = tiny_inst();
+        let a = Individual::from_routes(&inst, vec![vec![1, 2, 3]], 10.0);
+        let b = Individual::from_routes(&inst, vec![vec![1], vec![2], vec![3]], 10.0);
+        let c = Individual::from_routes(&inst, vec![vec![3, 2, 1]], 10.0);
+        let d = Individual::from_routes(&inst, vec![vec![1, 2], vec![3]], 10.0);
+
+        // Exact symmetry across all pairs
+        for (x, y) in [(&a, &b), (&a, &d), (&b, &d), (&a, &c), (&c, &d)] {
+            let dxy = x.broken_pairs(y);
+            let dyx = y.broken_pairs(x);
+            assert!(
+                (dxy - dyx).abs() < 1e-12,
+                "broken_pairs asymmetric: {dxy} vs {dyx}"
+            );
+        }
+        // Reversed undirected route is identical (distance 0)
+        assert!((a.broken_pairs(&c)).abs() < 1e-12);
+        // Splitting a route must have strictly positive distance in both directions
+        assert!(a.broken_pairs(&b) > 0.0);
+        assert!(b.broken_pairs(&a) > 0.0);
+    }
+
+    #[test]
+    fn subpopulation_elite_updates_immediately_on_push() {
+        let inst = tiny_inst();
+        let mut pop = SubPopulation::new(16);
+        let worst = Individual::from_routes(&inst, vec![vec![1], vec![2], vec![3]], 10.0);
+        let mid = Individual::from_routes(&inst, vec![vec![1, 2], vec![3]], 10.0);
+        let best = Individual::from_routes(&inst, vec![vec![1, 2, 3]], 10.0);
+        assert!(best.distance < mid.distance && mid.distance < worst.distance);
+
+        pop.push(worst);
+        pop.push(mid);
+        // Push new global best without calling select_survivors: must immediately be elite(0)!
+        pop.push(best.clone());
+        assert_eq!(pop.elite(0).distance, best.distance);
     }
 }

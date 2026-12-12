@@ -259,10 +259,10 @@ impl LocalSearch {
             }
 
             if !moved && use_swap_star {
-                let prev_ss = last_swap_star_clock;
-                last_swap_star_clock = self.clock;
-                if self.try_swap_star(inst, routes, pen_cap, prev_ss) {
+                if self.try_swap_star(inst, routes, pen_cap, last_swap_star_clock) {
                     moved = true;
+                } else {
+                    last_swap_star_clock = self.clock;
                 }
             }
 

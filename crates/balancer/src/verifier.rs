@@ -103,49 +103,51 @@ fn score_for_assignments(
     model: &CompiledModel,
     assignments: &BTreeMap<String, String>,
     split_assignments: &BTreeMap<String, Vec<SplitPart>>,
-    violations: &mut Vec<ConstraintViolation>,
 ) -> TieredScore {
     let mut state = AssignmentState::new(model);
     for (u_name, t_name) in assignments {
-        match (model.unit_index.get(u_name), model.target_index.get(t_name)) {
-            (Some(&u_idx), Some(&t_idx)) => state.place(model, u_idx, t_idx),
-            _ => violations.push(ConstraintViolation {
-                kind: "integrity".to_string(),
-                detail: format!(
-                    "assignment references unknown unit '{u_name}' or target '{t_name}'"
-                ),
-            }),
+        if let (Some(&u_idx), Some(&t_idx)) =
+            (model.unit_index.get(u_name), model.target_index.get(t_name))
+            && state.unit_to_target[u_idx].is_none()
+        {
+            state.place(model, u_idx, t_idx);
         }
     }
     for (u_name, parts) in split_assignments {
         let Some(&u_idx) = model.unit_index.get(u_name) else {
-            violations.push(ConstraintViolation {
-                kind: "integrity".to_string(),
-                detail: format!("split assignment references unknown unit '{u_name}'"),
-            });
             continue;
         };
-        let mut idx_parts = Vec::with_capacity(parts.len());
+        if state.unit_to_target[u_idx].is_some() || state.unit_splits.contains_key(&u_idx) {
+            continue;
+        }
+        let mut idx_parts: Vec<(usize, f64)> = Vec::with_capacity(parts.len());
         let mut ok = true;
         for part in parts {
-            if let Some(&t_idx) = model.target_index.get(&part.target) {
-                idx_parts.push((t_idx, part.fraction));
-            } else {
-                violations.push(ConstraintViolation {
-                    kind: "integrity".to_string(),
-                    detail: format!(
-                        "split assignment for '{u_name}' references unknown target '{}'",
-                        part.target
-                    ),
-                });
+            if !part.fraction.is_finite() || part.fraction <= 0.0 || part.fraction > 1.0 + 1e-6 {
                 ok = false;
+                break;
             }
+            let Some(&t_idx) = model.target_index.get(&part.target) else {
+                ok = false;
+                break;
+            };
+            if idx_parts.iter().any(|&(pt, _)| pt == t_idx) {
+                ok = false;
+                break;
+            }
+            idx_parts.push((t_idx, part.fraction));
         }
         if ok && !idx_parts.is_empty() {
             state.place_split(model, u_idx, idx_parts);
         }
     }
-    state.evaluate_score(model)
+    let mut score = state.evaluate_score(model);
+    for v in score.tiers.values_mut() {
+        if !v.is_finite() {
+            *v = 0.0;
+        }
+    }
+    score
 }
 
 /// Independently verifies an atomic assignment map directly against the original [`Problem`]
@@ -179,14 +181,20 @@ pub fn verify_and_build_solution_with_splits(
     stats: SolveStats,
 ) -> Solution {
     let problem = &model.problem;
-    let mut violations = verify_independent_full(problem, &assignments, &split_assignments);
-    let mut objective =
-        score_for_assignments(model, &assignments, &split_assignments, &mut violations);
+    let violations = verify_independent_full(problem, &assignments, &split_assignments);
+    let mut objective = score_for_assignments(model, &assignments, &split_assignments);
+
+    let mut unassigned = Vec::new();
+    for u_name in problem.units.keys() {
+        if !assignments.contains_key(u_name) && !split_assignments.contains_key(u_name) {
+            unassigned.push(u_name.clone());
+        }
+    }
 
     // Apply hysteresis deadband (`damping.min_improvement`): if the initial assignment was already
-    // complete and feasible, only accept moves if the leading differing tier improves by at least
-    // `min_improvement`.
-    if model.damping_min_improvement > 0.0 && violations.is_empty() {
+    // complete and feasible and the candidate is also complete and feasible, only accept moves if
+    // the leading differing tier improves by at least `min_improvement`.
+    if model.damping_min_improvement > 0.0 && violations.is_empty() && unassigned.is_empty() {
         let initial_map: BTreeMap<String, String> = problem
             .units
             .iter()
@@ -197,10 +205,8 @@ pub fn verify_and_build_solution_with_splits(
             && (initial_map != assignments || !split_assignments.is_empty())
             && verify_independent(problem, &initial_map).is_empty()
         {
-            let mut init_viols = Vec::new();
             let empty_splits = BTreeMap::new();
-            let init_score =
-                score_for_assignments(model, &initial_map, &empty_splits, &mut init_viols);
+            let init_score = score_for_assignments(model, &initial_map, &empty_splits);
             let keep_initial = match objective.improvement_over(&init_score) {
                 None => true,
                 Some((_, delta)) => delta < model.damping_min_improvement - EPSILON,
@@ -219,13 +225,6 @@ pub fn verify_and_build_solution_with_splits(
                 objective = init_score;
                 explanation.damping_note = Some(note);
             }
-        }
-    }
-
-    let mut unassigned = Vec::new();
-    for u_name in problem.units.keys() {
-        if !assignments.contains_key(u_name) && !split_assignments.contains_key(u_name) {
-            unassigned.push(u_name.clone());
         }
     }
 
@@ -304,6 +303,77 @@ pub fn verify_independent_full(
         })
         .flatten()
         .collect();
+
+    // 0a. Unknown unit/target references in assignments and split_assignments.
+    for (u_name, t_name) in assignments {
+        if !problem.units.contains_key(u_name) {
+            violations.push(ConstraintViolation {
+                kind: "unknown_unit".to_string(),
+                detail: format!("assignment references unknown unit '{u_name}'"),
+            });
+        }
+        if !problem.targets.contains_key(t_name) {
+            violations.push(ConstraintViolation {
+                kind: "unknown_target".to_string(),
+                detail: format!(
+                    "assignment for unit '{u_name}' references unknown target '{t_name}'"
+                ),
+            });
+        }
+    }
+    for (u_name, parts) in split_assignments {
+        if !problem.units.contains_key(u_name) {
+            violations.push(ConstraintViolation {
+                kind: "unknown_unit".to_string(),
+                detail: format!("split assignment references unknown unit '{u_name}'"),
+            });
+        }
+        for part in parts {
+            if !problem.targets.contains_key(&part.target) {
+                violations.push(ConstraintViolation {
+                    kind: "unknown_target".to_string(),
+                    detail: format!(
+                        "split assignment for unit '{u_name}' references unknown target '{}'",
+                        part.target
+                    ),
+                });
+            }
+        }
+    }
+
+    // 0b. Non-finite or negative capacities and demands on raw Problem inputs.
+    for (t_name, t_spec) in &problem.targets {
+        for (r_name, &cap) in &t_spec.capacity {
+            if !cap.is_finite() || cap < 0.0 {
+                violations.push(ConstraintViolation {
+                    kind: "capacity".to_string(),
+                    detail: format!("target '{t_name}' has invalid {r_name} capacity {cap}"),
+                });
+            }
+        }
+    }
+    for (u_name, u_spec) in &problem.units {
+        for (r_name, &dem) in &u_spec.demand {
+            if !dem.is_finite() || dem < 0.0 {
+                violations.push(ConstraintViolation {
+                    kind: "demand".to_string(),
+                    detail: format!("unit '{u_name}' has invalid {r_name} demand {dem}"),
+                });
+            }
+        }
+        for (t_name, res_map) in &u_spec.target_demand {
+            for (r_name, &dem) in res_map {
+                if !dem.is_finite() || dem < 0.0 {
+                    violations.push(ConstraintViolation {
+                        kind: "demand".to_string(),
+                        detail: format!(
+                            "unit '{u_name}' has invalid {r_name} target_demand on '{t_name}': {dem}"
+                        ),
+                    });
+                }
+            }
+        }
+    }
 
     // 1. Pinned units, cooldown units & unit `require` predicates.
     for (u_name, u_spec) in &problem.units {
@@ -411,7 +481,7 @@ pub fn verify_independent_full(
                     });
                 }
                 if let Some(mf) = sp.and_then(|s| s.min_fraction)
-                    && part.fraction + 1e-6 < mf
+                    && (!mf.is_finite() || mf <= 0.0 || mf > 1.0 || part.fraction + 1e-6 < mf)
                 {
                     violations.push(ConstraintViolation {
                         kind: "split".to_string(),
@@ -422,16 +492,30 @@ pub fn verify_independent_full(
                     });
                 }
                 if let Some(q) = sp.and_then(|s| s.quantum_denominator) {
-                    let scaled = part.fraction * (q as f64);
-                    let rounded = scaled.round();
-                    if rounded < 1.0 || (scaled - rounded).abs() > 1e-6 {
+                    if q < 2 {
                         violations.push(ConstraintViolation {
                             kind: "split".to_string(),
                             detail: format!(
-                                "unit '{u_name}' part on '{}' has fraction {:.6} which is not an exact multiple of 1/{q}",
-                                part.target, part.fraction
+                                "unit '{u_name}' has invalid quantum_denominator {q} (must be >= 2)"
                             ),
                         });
+                    } else {
+                        let qf = q as f64;
+                        let scaled = part.fraction * qf;
+                        let rounded = scaled.round();
+                        if !scaled.is_finite()
+                            || rounded < 1.0
+                            || rounded >= qf
+                            || (scaled - rounded).abs() > 1e-6
+                        {
+                            violations.push(ConstraintViolation {
+                                kind: "split".to_string(),
+                                detail: format!(
+                                    "unit '{u_name}' part on '{}' has fraction {:.6} which is not an exact multiple k/{q} with 1 <= k < {q}",
+                                    part.target, part.fraction
+                                ),
+                            });
+                        }
                     }
                 }
                 if let Some(min_amts) = sp.and_then(|s| s.min_amount.as_ref()) {
@@ -443,13 +527,17 @@ pub fn verify_independent_full(
                             .or_else(|| u_spec.demand.get(r_name))
                             .copied()
                             .unwrap_or(0.0);
-                        if dem * part.fraction + 1e-6 < min_a {
+                        let amt = dem * part.fraction;
+                        if !min_a.is_finite()
+                            || min_a < 0.0
+                            || !amt.is_finite()
+                            || amt + 1e-6 < min_a
+                        {
                             violations.push(ConstraintViolation {
                                 kind: "split".to_string(),
                                 detail: format!(
                                     "unit '{u_name}' part on '{}' has {r_name} {:.4} < min_amount {min_a:.4}",
-                                    part.target,
-                                    dem * part.fraction
+                                    part.target, amt
                                 ),
                             });
                         }
@@ -502,7 +590,7 @@ pub fn verify_independent_full(
                     }
                 }
             }
-            if (sum_f - 1.0).abs() > 1e-5 {
+            if !sum_f.is_finite() || (sum_f - 1.0).abs() > 1e-5 {
                 violations.push(ConstraintViolation {
                     kind: "split".to_string(),
                     detail: format!(
@@ -551,6 +639,26 @@ pub fn verify_independent_full(
                     (None, None) => Some(1.0),
                     (None, Some(_)) => None,
                 };
+                if let Some(max_u) = effective_util
+                    && (!max_u.is_finite() || max_u <= 0.0)
+                {
+                    violations.push(ConstraintViolation {
+                        kind: "capacity".to_string(),
+                        detail: format!(
+                            "capacity constraint for {resource} has invalid max_utilization {max_u}"
+                        ),
+                    });
+                }
+                if let Some(max_a) = max_absolute
+                    && (!max_a.is_finite() || *max_a < 0.0)
+                {
+                    violations.push(ConstraintViolation {
+                        kind: "capacity".to_string(),
+                        detail: format!(
+                            "capacity constraint for {resource} has invalid max_absolute {max_a}"
+                        ),
+                    });
+                }
                 if let Some(s_key) = scope {
                     let mut scope_used: BTreeMap<String, f64> = BTreeMap::new();
                     let mut scope_cap: BTreeMap<String, f64> = BTreeMap::new();
@@ -595,10 +703,22 @@ pub fn verify_independent_full(
                         }
                     }
                     for (s_val, used) in scope_used {
+                        if !used.is_finite() {
+                            violations.push(ConstraintViolation {
+                                kind: "capacity".to_string(),
+                                detail: format!(
+                                    "scope {s_key}={s_val} has non-finite {resource} usage {used}"
+                                ),
+                            });
+                            continue;
+                        }
                         let cap = scope_cap.get(&s_val).copied().unwrap_or(0.0);
-                        if let Some(max_u) = effective_util {
+                        if let Some(max_u) = effective_util
+                            && max_u.is_finite()
+                            && max_u > 0.0
+                        {
                             let limit = cap * max_u;
-                            if used > limit + EPSILON {
+                            if !limit.is_finite() || used > limit + EPSILON {
                                 violations.push(ConstraintViolation {
                                     kind: "capacity".to_string(),
                                     detail: format!(
@@ -608,6 +728,8 @@ pub fn verify_independent_full(
                             }
                         }
                         if let Some(max_a) = max_absolute
+                            && max_a.is_finite()
+                            && *max_a >= 0.0
                             && used > *max_a + EPSILON
                         {
                             violations.push(ConstraintViolation {
@@ -673,14 +795,26 @@ pub fn verify_independent_full(
                             .get(t_name.as_str())
                             .copied()
                             .unwrap_or(0.0);
+                        if !used.is_finite() || (*transient && !tr.is_finite()) {
+                            violations.push(ConstraintViolation {
+                                kind: "capacity".to_string(),
+                                detail: format!(
+                                    "target '{t_name}' has non-finite {resource} usage (used={used}, transient={tr})"
+                                ),
+                            });
+                            continue;
+                        }
                         let effective_used = if *transient { used.max(tr) } else { used };
                         if effective_used <= 0.0 {
                             continue;
                         }
                         let cap = t_spec.capacity.get(resource).copied().unwrap_or(0.0);
-                        if let Some(max_u) = effective_util {
+                        if let Some(max_u) = effective_util
+                            && max_u.is_finite()
+                            && max_u > 0.0
+                        {
                             let limit = cap * max_u;
-                            if effective_used > limit + EPSILON {
+                            if !limit.is_finite() || effective_used > limit + EPSILON {
                                 violations.push(ConstraintViolation {
                                     kind: "capacity".to_string(),
                                     detail: format!(
@@ -690,6 +824,8 @@ pub fn verify_independent_full(
                             }
                         }
                         if let Some(max_a) = max_absolute
+                            && max_a.is_finite()
+                            && *max_a >= 0.0
                             && effective_used > *max_a + EPSILON
                         {
                             violations.push(ConstraintViolation {
@@ -841,8 +977,11 @@ pub fn verify_independent_full(
                 scope,
                 dependencies,
             } => {
-                let dep_holders: std::collections::BTreeSet<&str> =
-                    dependencies.iter().map(|(a, _)| a.as_str()).collect();
+                let dep_holders: std::collections::BTreeSet<&str> = dependencies
+                    .iter()
+                    .filter(|(a, b)| a != b)
+                    .map(|(a, _)| a.as_str())
+                    .collect();
                 let mut group_scopes: BTreeMap<&str, std::collections::BTreeSet<&str>> =
                     BTreeMap::new();
                 for &(u_name, t_name) in &occupancies {
@@ -866,6 +1005,9 @@ pub fn verify_independent_full(
                     }
                 }
                 for (dep_a, dep_b) in dependencies {
+                    if dep_a == dep_b {
+                        continue;
+                    }
                     if let Some(a_scopes) = group_scopes.get(dep_a.as_str()) {
                         let b_scopes = group_scopes.get(dep_b.as_str());
                         for &s_val in a_scopes {
@@ -1100,7 +1242,10 @@ pub fn verify_independent_full(
                     }
                 }
                 if let Some(lim) = max_moved_resource
-                    && moved_res > lim.max_absolute + EPSILON
+                    && (!lim.max_absolute.is_finite()
+                        || lim.max_absolute < 0.0
+                        || !moved_res.is_finite()
+                        || moved_res > lim.max_absolute + EPSILON)
                 {
                     violations.push(ConstraintViolation {
                         kind: "max_churn".to_string(),
@@ -1304,30 +1449,44 @@ pub fn verify_independent_full(
         }
 
         for (qi, hq) in hard_quotas.iter().enumerate() {
+            let mut invalid_limit = false;
             let mut limit = f64::INFINITY;
             if let Some(a) = hq.max_absolute {
-                limit = limit.min(a);
+                if !a.is_finite() || a < 0.0 {
+                    invalid_limit = true;
+                } else {
+                    limit = limit.min(a);
+                }
             }
             if let Some(s) = hq.max_share {
-                let pool_total: f64 = problem
-                    .targets
-                    .iter()
-                    .filter(|(t_name, t_spec)| {
-                        !drained_targets.contains(t_name.as_str())
-                            && hq.where_target.iter().all(|e| e.matches(&t_spec.labels))
-                    })
-                    .map(|(_, t_spec)| {
-                        if hq.resource == "units" {
-                            1.0
-                        } else {
-                            t_spec.capacity.get(hq.resource).copied().unwrap_or(0.0)
-                        }
-                    })
-                    .sum();
-                limit = limit.min(pool_total * s);
+                if !s.is_finite() || !(0.0..=1.0).contains(&s) {
+                    invalid_limit = true;
+                } else {
+                    let pool_total: f64 = problem
+                        .targets
+                        .iter()
+                        .filter(|(t_name, t_spec)| {
+                            !drained_targets.contains(t_name.as_str())
+                                && hq.where_target.iter().all(|e| e.matches(&t_spec.labels))
+                        })
+                        .map(|(_, t_spec)| {
+                            if hq.resource == "units" {
+                                1.0
+                            } else {
+                                t_spec.capacity.get(hq.resource).copied().unwrap_or(0.0)
+                            }
+                        })
+                        .sum();
+                    let share_lim = pool_total * s;
+                    if !share_lim.is_finite() {
+                        invalid_limit = true;
+                    } else {
+                        limit = limit.min(share_lim);
+                    }
+                }
             }
             let used = quota_used[qi];
-            if used > limit + EPSILON {
+            if invalid_limit || !used.is_finite() || used > limit + EPSILON {
                 violations.push(ConstraintViolation {
                     kind: "quota".to_string(),
                     detail: format!("quota({}) exceeded: {used:.2} > {limit:.2}", hq.resource),

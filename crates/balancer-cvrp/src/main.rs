@@ -2,12 +2,28 @@ use balancer_cvrp::{solve_cvrp, solve_vrptw, CvrpInstance, HgsConfig, VrptwConfi
 use std::path::PathBuf;
 use std::time::Duration;
 
-fn run_vrptw_cli(args: &[String]) {
+fn run_vrptw_cli(args: &[String], seed_flag: Option<u64>) {
     let path = PathBuf::from(&args[0]);
     let timeout_ms: u64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(2000);
     let limit: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(10);
     let threads: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1);
-    let sol_out: Option<PathBuf> = args.get(4).map(PathBuf::from);
+    let (sol_out, pos_seed) = match (args.get(4), args.get(5)) {
+        (Some(a4), Some(a5)) => (
+            if a4 == "-" { None } else { Some(PathBuf::from(a4)) },
+            a5.parse::<u64>().ok(),
+        ),
+        (Some(a4), None) => {
+            if let Ok(s) = a4.parse::<u64>() {
+                (None, Some(s))
+            } else if a4 == "-" {
+                (None, None)
+            } else {
+                (Some(PathBuf::from(a4)), None)
+            }
+        }
+        _ => (None, None),
+    };
+    let seed: u64 = seed_flag.or(pos_seed).unwrap_or(1);
 
     let mut files: Vec<PathBuf> = if path.is_file() {
         vec![path]
@@ -43,7 +59,7 @@ fn run_vrptw_cli(args: &[String]) {
         };
         let cfg = VrptwConfig {
             time_limit: Duration::from_millis(timeout_ms),
-            seed: 1,
+            seed,
             threads,
             ..VrptwConfig::default()
         };
@@ -94,20 +110,53 @@ fn run_vrptw_cli(args: &[String]) {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
+    let raw_args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = Vec::with_capacity(raw_args.len());
+    let mut seed_flag: Option<u64> = None;
+    let mut i = 0usize;
+    while i < raw_args.len() {
+        if raw_args[i] == "--seed"
+            && let Some(val) = raw_args.get(i + 1)
+            && let Ok(parsed) = val.parse::<u64>()
+        {
+            seed_flag = Some(parsed);
+            i += 2;
+            continue;
+        }
+        args.push(raw_args[i].clone());
+        i += 1;
+    }
+
     if args.len() < 2 {
-        eprintln!("Usage: balancer-cvrp [--vrptw] <file-or-dir> [timeout_ms=1000] [limit=25] [prefix=X-] [threads=1]");
+        eprintln!(
+            "Usage: balancer-cvrp [--vrptw] <file-or-dir> [timeout_ms=1000] [limit=25] [prefix=X-] [threads=1] [seed=1] [--seed <N>]"
+        );
         std::process::exit(1);
     }
     if args[1] == "--vrptw" {
-        run_vrptw_cli(&args[2..]);
+        if args.len() < 3 {
+            eprintln!(
+                "Usage: balancer-cvrp --vrptw <file-or-dir> [timeout_ms=2000] [limit=10] [threads=1] [sol_out] [seed=1] [--seed <N>]"
+            );
+            std::process::exit(1);
+        }
+        run_vrptw_cli(&args[2..], seed_flag);
         return;
     }
     let path = PathBuf::from(&args[1]);
     let timeout_ms: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(1000);
     let limit: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(25);
+    let single_file_seed = if path.is_file() && args.len() == 5 {
+        args.get(4).and_then(|s| s.parse::<u64>().ok())
+    } else {
+        None
+    };
     let prefix = args.get(4).map(String::as_str).unwrap_or("X-");
     let threads: usize = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(1);
+    let seed: u64 = seed_flag
+        .or_else(|| args.get(6).and_then(|s| s.parse().ok()))
+        .or(single_file_seed)
+        .unwrap_or(1);
 
     let mut files: Vec<PathBuf> = if path.is_file() {
         vec![path]
@@ -153,7 +202,7 @@ fn main() {
         };
         let cfg = HgsConfig {
             time_limit: Duration::from_millis(timeout_ms),
-            seed: 1,
+            seed,
             threads,
             ..HgsConfig::default()
         };

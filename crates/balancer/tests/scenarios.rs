@@ -3381,6 +3381,953 @@ fn peak_quota_utilization_homotopy_atomic_split_and_quantum() {
     }
 }
 
+#[test]
+fn verifier_rejects_unknown_target_unknown_unit_and_duplicate_atomic_split() {
+    use balancer::verifier::verify_and_build_solution_with_splits;
+    use balancer::{
+        verify_independent, verify_independent_full, CompiledModel, Explanation, GoalSpec,
+        SolveStats, SplitPart,
+    };
+    use std::collections::BTreeMap;
+
+    let prob = Problem::builder()
+        .target("t1")
+        .capacity([("cpu", 10.0)])
+        .done()
+        .target("t2")
+        .capacity([("cpu", 10.0)])
+        .done()
+        .unit("u1")
+        .demand([("cpu", 4.0)])
+        .splittable(true)
+        .done()
+        .capacity_limit("cpu", 1.0)
+        .goal(GoalSpec::balance("cpu", BalanceFormula::Squares).priority(0))
+        .build();
+
+    // Negative 1: unknown target reference.
+    let v_bad_target = verify_independent(
+        &prob,
+        &BTreeMap::from([("u1".to_string(), "NO_SUCH_TARGET".to_string())]),
+    );
+    assert!(
+        v_bad_target.iter().any(|v| v.kind == "unknown_target"),
+        "expected unknown_target violation, got {v_bad_target:?}"
+    );
+
+    // Negative 2: unknown unit reference.
+    let v_bad_unit = verify_independent(
+        &prob,
+        &BTreeMap::from([("NO_SUCH_UNIT".to_string(), "t1".to_string())]),
+    );
+    assert!(
+        v_bad_unit.iter().any(|v| v.kind == "unknown_unit"),
+        "expected unknown_unit violation, got {v_bad_unit:?}"
+    );
+
+    let model = CompiledModel::compile(prob.clone()).unwrap();
+    let dummy_stats = SolveStats {
+        engine: "test".to_string(),
+        elapsed_micros: 0,
+        evaluations: 0,
+    };
+
+    // Negative 3: unit present in BOTH assignments and split_assignments with non-finite fractions.
+    let sol_dup_nan = verify_and_build_solution_with_splits(
+        &model,
+        BTreeMap::from([("u1".to_string(), "t1".to_string())]),
+        BTreeMap::from([(
+            "u1".to_string(),
+            vec![
+                SplitPart {
+                    target: "t1".to_string(),
+                    fraction: f64::NAN,
+                },
+                SplitPart {
+                    target: "t2".to_string(),
+                    fraction: f64::INFINITY,
+                },
+            ],
+        )]),
+        false,
+        Explanation::default(),
+        dummy_stats.clone(),
+    );
+    assert_eq!(sol_dup_nan.status, SolveStatus::Partial);
+    assert!(
+        sol_dup_nan.violations.iter().any(|v| v.kind == "split"),
+        "expected split violation for duplicate atomic+split and non-finite fractions, got {:?}",
+        sol_dup_nan.violations
+    );
+    for (&tier, &val) in &sol_dup_nan.objective.tiers {
+        assert!(
+            val.is_finite(),
+            "objective tier {tier} was poisoned with non-finite value {val}"
+        );
+    }
+
+    // Negative 4: non-finite split alone (not in atomic assignments) must also avoid NaN/panic.
+    let sol_nan_only = verify_and_build_solution_with_splits(
+        &model,
+        BTreeMap::new(),
+        BTreeMap::from([(
+            "u1".to_string(),
+            vec![
+                SplitPart {
+                    target: "t1".to_string(),
+                    fraction: f64::NEG_INFINITY,
+                },
+                SplitPart {
+                    target: "t2".to_string(),
+                    fraction: 0.5,
+                },
+            ],
+        )]),
+        false,
+        Explanation::default(),
+        dummy_stats.clone(),
+    );
+    assert_eq!(sol_nan_only.status, SolveStatus::Partial);
+    assert!(sol_nan_only.violations.iter().any(|v| v.kind == "split"));
+    for (&tier, &val) in &sol_nan_only.objective.tiers {
+        assert!(
+            val.is_finite(),
+            "objective tier {tier} was non-finite: {val}"
+        );
+    }
+
+    // Positive: valid split passes verify_independent_full and produces Feasible + finite objective.
+    let valid_splits = BTreeMap::from([(
+        "u1".to_string(),
+        vec![
+            SplitPart {
+                target: "t1".to_string(),
+                fraction: 0.5,
+            },
+            SplitPart {
+                target: "t2".to_string(),
+                fraction: 0.5,
+            },
+        ],
+    )]);
+    assert!(verify_independent_full(&prob, &BTreeMap::new(), &valid_splits).is_empty());
+    let sol_ok = verify_and_build_solution_with_splits(
+        &model,
+        BTreeMap::new(),
+        valid_splits,
+        false,
+        Explanation::default(),
+        dummy_stats,
+    );
+    assert_eq!(sol_ok.status, SolveStatus::Feasible);
+    assert!(sol_ok.violations.is_empty());
+    assert!(sol_ok.objective.tiers.values().all(|v| v.is_finite()));
+}
+
+#[test]
+fn local_search_repairs_require_violation_and_enforces_outgoing_max_churn() {
+    use balancer::{
+        verify_independent, DampingSpec, GoalSpec, LocalSearchEngine, SolveMode,
+    };
+    use std::collections::BTreeMap;
+
+    // Part A: Rebalance starting with a hard `Require` violation under strong MinimizeMovement +
+    // damping move_penalty. Phase A must repair the Require violation without moving healthy units.
+    let prob_req = Problem::builder()
+        .mode(SolveMode::Rebalance)
+        .target("t0")
+        .capacity([("cpu", 10.0)])
+        .label("zone", "a")
+        .done()
+        .target("t1")
+        .capacity([("cpu", 10.0)])
+        .label("zone", "b")
+        .done()
+        .unit("u_bad")
+        .demand([("cpu", 2.0)])
+        .require(LabelExpr::eq("zone", "b"))
+        .stickiness(10.0)
+        .assigned("t0")
+        .done()
+        .unit("u_healthy")
+        .demand([("cpu", 2.0)])
+        .assigned("t0")
+        .done()
+        .capacity_limit("cpu", 1.0)
+        .goal(GoalSpec::minimize_movement().priority(0))
+        .goal(GoalSpec::balance("cpu", BalanceFormula::Squares).priority(1))
+        .damping(DampingSpec::new().move_penalty(100.0))
+        .build();
+
+    // Negative check: initial assignment violates Require.
+    let init_viols = verify_independent(
+        &prob_req,
+        &BTreeMap::from([
+            ("u_bad".to_string(), "t0".to_string()),
+            ("u_healthy".to_string(), "t0".to_string()),
+        ]),
+    );
+    assert!(
+        init_viols.iter().any(|v| v.kind == "require"),
+        "expected initial require violation, got {init_viols:?}"
+    );
+
+    let sol_req = LocalSearchEngine
+        .solve(&prob_req, Budget::millis(500))
+        .unwrap();
+    assert_eq!(sol_req.status, SolveStatus::Feasible);
+    assert!(sol_req.violations.is_empty());
+    assert_eq!(sol_req.assignments["u_bad"], "t1");
+    assert_eq!(sol_req.assignments["u_healthy"], "t0");
+    assert_eq!(sol_req.moves.len(), 1);
+
+    // Part B: Target `t0` starts overloaded with 2 units (6 + 6 = 12 > cap 10), and
+    // `max_moves_per_target: 1`. Only 1 unit may leave `t0` (sufficient to satisfy cap 10).
+    let prob_churn = Problem::builder()
+        .mode(SolveMode::Rebalance)
+        .target("t0")
+        .capacity([("cpu", 10.0)])
+        .done()
+        .target("t1")
+        .capacity([("cpu", 20.0)])
+        .done()
+        .target("t2")
+        .capacity([("cpu", 20.0)])
+        .done()
+        .unit("u1")
+        .demand([("cpu", 6.0)])
+        .assigned("t0")
+        .done()
+        .unit("u2")
+        .demand([("cpu", 6.0)])
+        .assigned("t0")
+        .done()
+        .capacity_limit("cpu", 1.0)
+        .max_churn(None, Some(1))
+        .goal(GoalSpec::balance("cpu", BalanceFormula::Squares).priority(0))
+        .build();
+
+    // Negative check: moving both units off t0 violates outgoing max_moves_per_target = 1.
+    let bad_churn_viols = verify_independent(
+        &prob_churn,
+        &BTreeMap::from([
+            ("u1".to_string(), "t1".to_string()),
+            ("u2".to_string(), "t2".to_string()),
+        ]),
+    );
+    assert!(
+        bad_churn_viols.iter().any(|v| v.kind == "max_churn"),
+        "expected max_churn violation for 2 outgoing moves from t0, got {bad_churn_viols:?}"
+    );
+
+    let sol_churn = LocalSearchEngine
+        .solve(&prob_churn, Budget::millis(500))
+        .unwrap();
+    assert_eq!(sol_churn.status, SolveStatus::Feasible);
+    assert!(
+        sol_churn.violations.is_empty(),
+        "unexpected violations: {:?}",
+        sol_churn.violations
+    );
+    let outgoing_from_t0 = sol_churn
+        .moves
+        .iter()
+        .filter(|m| m.from.as_deref() == Some("t0") && m.to != "t0")
+        .count();
+    assert_eq!(
+        outgoing_from_t0, 1,
+        "must evacuate exactly 1 unit from t0 to respect max_moves_per_target=1, moves={:?}",
+        sol_churn.moves
+    );
+
+    // Part C: Even when `t0` is doubly overloaded (3 units of 4 CPU on cap 4 -> needs 2 evacuations),
+    // `max_moves_per_target: 1` must never be violated by outgoing churn.
+    let prob_infeas_churn = Problem::builder()
+        .mode(SolveMode::Rebalance)
+        .target("t0")
+        .capacity([("cpu", 4.0)])
+        .done()
+        .target("t1")
+        .capacity([("cpu", 20.0)])
+        .done()
+        .unit("u1")
+        .demand([("cpu", 4.0)])
+        .assigned("t0")
+        .done()
+        .unit("u2")
+        .demand([("cpu", 4.0)])
+        .assigned("t0")
+        .done()
+        .unit("u3")
+        .demand([("cpu", 4.0)])
+        .assigned("t0")
+        .done()
+        .capacity_limit("cpu", 1.0)
+        .max_churn(None, Some(1))
+        .goal(GoalSpec::balance("cpu", BalanceFormula::Squares).priority(0))
+        .build();
+
+    let sol_infeas = LocalSearchEngine
+        .solve(&prob_infeas_churn, Budget::millis(500))
+        .unwrap();
+    assert!(!matches!(
+        sol_infeas.status,
+        SolveStatus::Feasible | SolveStatus::Optimal
+    ));
+    let out_t0 = sol_infeas
+        .moves
+        .iter()
+        .filter(|m| m.from.as_deref() == Some("t0") && m.to != "t0")
+        .count();
+    assert!(
+        out_t0 <= 1,
+        "LocalSearch violated outgoing max_moves_per_target=1 on overloaded target: {out_t0} outgoing moves ({:?})",
+        sol_infeas.moves
+    );
+}
+
+#[test]
+fn exhaustive_depend_rejects_scopeless_target_and_finds_valid_optimum() {
+    use balancer::{verify_independent, GoalSpec, LocalSearchEngine};
+    use std::collections::BTreeMap;
+
+    // `t_cheap` has NO `rack` scope and is strongly preferred by `u_app`;
+    // `t_scoped` has `rack=r1`, hosts `u_db`, and is pricier.
+    // ExhaustiveEngine must reject `t_cheap` for `u_app` and find Optimal on `t_scoped`.
+    let prob = Problem::builder()
+        .target("t_cheap")
+        .capacity([("cpu", 10.0)])
+        .fixed_cost(1.0)
+        .done()
+        .target("t_scoped")
+        .capacity([("cpu", 10.0)])
+        .scope("rack", "r1")
+        .label("db_host", true)
+        .fixed_cost(100.0)
+        .done()
+        .unit("u_db")
+        .demand([("cpu", 2.0)])
+        .group("svc", "db")
+        .require(LabelExpr::eq("db_host", true))
+        .done()
+        .unit("u_app")
+        .demand([("cpu", 2.0)])
+        .group("svc", "app")
+        .prefer_target("t_cheap", 50.0)
+        .done()
+        .capacity_limit("cpu", 1.0)
+        .constraint(ConstraintSpec::Depend {
+            group: "svc".to_string(),
+            scope: "rack".to_string(),
+            dependencies: vec![("app".to_string(), "db".to_string())],
+        })
+        .goal(GoalSpec::affinity().priority(0))
+        .goal(GoalSpec::fixed_cost().priority(1))
+        .build();
+
+    // Negative: placing `u_app` on scopeless `t_cheap` violates Depend.
+    let bad_viols = verify_independent(
+        &prob,
+        &BTreeMap::from([
+            ("u_db".to_string(), "t_scoped".to_string()),
+            ("u_app".to_string(), "t_cheap".to_string()),
+        ]),
+    );
+    assert!(
+        bad_viols.iter().any(|v| v.kind == "depend"),
+        "expected depend violation on scopeless target, got {bad_viols:?}"
+    );
+
+    // Positive: ExhaustiveEngine proves Optimal on `t_scoped`.
+    let exact = ExhaustiveEngine.solve(&prob, Budget::millis(500)).unwrap();
+    assert_eq!(exact.status, SolveStatus::Optimal, "got {exact:?}");
+    assert!(exact.violations.is_empty());
+    assert_eq!(exact.assignments["u_db"], "t_scoped");
+    assert_eq!(exact.assignments["u_app"], "t_scoped");
+    assert!(verify_independent(&prob, &exact.assignments).is_empty());
+
+    // LocalSearch agrees on feasibility and placement.
+    let ls = LocalSearchEngine.solve(&prob, Budget::millis(500)).unwrap();
+    assert_eq!(ls.status, SolveStatus::Feasible);
+    assert!(ls.violations.is_empty());
+    assert_eq!(ls.assignments["u_app"], "t_scoped");
+}
+
+#[test]
+fn spread_min_scopes_allows_scopeless_target_once_scopes_met() {
+    use balancer::{verify_independent, GoalSpec};
+    use std::collections::BTreeMap;
+
+    // 3 units in `svc=api`, `Spread::min_scopes(2)` over scope `"zone"`.
+    // All 3 units strongly prefer scopeless `t_free`.
+    // Optimal placement puts 1 unit on `t_a` (zone=a), 1 unit on `t_b` (zone=b), and the 3rd
+    // on `t_free` (score = -10.0 vs 0.0 if all 3 stayed on scoped targets).
+    let prob = Problem::builder()
+        .target("t_a")
+        .capacity([("cpu", 10.0)])
+        .scope("zone", "a")
+        .done()
+        .target("t_b")
+        .capacity([("cpu", 10.0)])
+        .scope("zone", "b")
+        .done()
+        .target("t_free")
+        .capacity([("cpu", 10.0)])
+        .done()
+        .unit("u1")
+        .demand([("cpu", 2.0)])
+        .group("svc", "api")
+        .prefer_target("t_free", 10.0)
+        .done()
+        .unit("u2")
+        .demand([("cpu", 2.0)])
+        .group("svc", "api")
+        .prefer_target("t_free", 10.0)
+        .done()
+        .unit("u3")
+        .demand([("cpu", 2.0)])
+        .group("svc", "api")
+        .prefer_target("t_free", 10.0)
+        .done()
+        .capacity_limit("cpu", 1.0)
+        .constraint(ConstraintSpec::Spread {
+            group: Some("svc".to_string()),
+            where_unit: vec![],
+            max_per_target: None,
+            scope: Some("zone".to_string()),
+            on_target_label: None,
+            max_per_scope: None,
+            min_scopes: Some(2),
+        })
+        .goal(GoalSpec::affinity().priority(0))
+        .build();
+
+    // Negative: only 1 zone covered (2 on t_free, 1 on t_a) violates Spread min_scopes=2.
+    let bad_viols = verify_independent(
+        &prob,
+        &BTreeMap::from([
+            ("u1".to_string(), "t_a".to_string()),
+            ("u2".to_string(), "t_free".to_string()),
+            ("u3".to_string(), "t_free".to_string()),
+        ]),
+    );
+    assert!(
+        bad_viols.iter().any(|v| v.kind == "spread"),
+        "expected spread min_scopes violation, got {bad_viols:?}"
+    );
+
+    // Positive: ExhaustiveEngine finds the Optimal solution using `t_a`, `t_b`, and `t_free`.
+    let exact = ExhaustiveEngine.solve(&prob, Budget::millis(500)).unwrap();
+    assert_eq!(exact.status, SolveStatus::Optimal, "got {exact:?}");
+    assert!(exact.violations.is_empty());
+    assert!(verify_independent(&prob, &exact.assignments).is_empty());
+
+    let on_a = exact.assignments.values().filter(|t| t.as_str() == "t_a").count();
+    let on_b = exact.assignments.values().filter(|t| t.as_str() == "t_b").count();
+    let on_free = exact
+        .assignments
+        .values()
+        .filter(|t| t.as_str() == "t_free")
+        .count();
+    assert_eq!(
+        (on_a, on_b, on_free),
+        (1, 1, 1),
+        "assignments: {:?}",
+        exact.assignments
+    );
+    let tier0 = exact.objective.tiers[&0];
+    assert!(
+        (tier0 - (-10.0)).abs() < 1e-6,
+        "expected affinity tier0 = -10.0, got {tier0}"
+    );
+}
+
+#[test]
+fn split_resource_space_capacity_and_target_demand_min_amount() {
+    use balancer::{
+        verify_independent_full, GoalSpec, LocalSearchEngine, SplitPart, SplitSpec, UnitSpec,
+    };
+    use std::collections::BTreeMap;
+
+    // Part A: Large-demand (1e6) split right against tight non-dyadic capacity boundaries.
+    // Fraction-space rounding must never overflow resource-space capacity!
+    let prob_big = Problem::builder()
+        .target("t0")
+        .capacity([("cpu", 333_333.33)])
+        .done()
+        .target("t1")
+        .capacity([("cpu", 333_333.34)])
+        .done()
+        .target("t2")
+        .capacity([("cpu", 333_333.34)])
+        .done()
+        .unit("u_big")
+        .demand([("cpu", 1_000_000.0)])
+        .splittable(true)
+        .done()
+        .capacity_limit("cpu", 1.0)
+        .goal(GoalSpec::balance("cpu", BalanceFormula::Squares).priority(0))
+        .build();
+
+    for (name, sol) in [
+        ("greedy", GreedyEngine.solve(&prob_big, Budget::millis(500)).unwrap()),
+        (
+            "local_search",
+            LocalSearchEngine.solve(&prob_big, Budget::millis(500)).unwrap(),
+        ),
+    ] {
+        assert_eq!(
+            sol.status,
+            SolveStatus::Feasible,
+            "{name} failed large-demand boundary split: {sol:?}"
+        );
+        let viols = verify_independent_full(&prob_big, &sol.assignments, &sol.split_assignments);
+        assert!(viols.is_empty(), "{name} had violations: {viols:?}");
+        let parts = sol.split_assignments.get("u_big").expect("expected split");
+        for p in parts {
+            let cap = prob_big.targets[&p.target].capacity["cpu"];
+            let used = 1_000_000.0 * p.fraction;
+            assert!(
+                used <= cap + 1e-9,
+                "{name}: target {} overflowed capacity in resource space: {used} > {cap}",
+                p.target
+            );
+        }
+    }
+
+    // Part B1: `SplitSpec::min_amount` when `demand` is omitted and only `target_demand` is set.
+    let mut prob_td_only = Problem::builder()
+        .target("t0")
+        .capacity([("bw", 100.0)])
+        .done()
+        .target("t1")
+        .capacity([("bw", 100.0)])
+        .done()
+        .capacity_limit("bw", 1.0)
+        .goal(GoalSpec::balance("bw", BalanceFormula::Squares).priority(0))
+        .build();
+    prob_td_only.units.insert(
+        "u_td_only".to_string(),
+        UnitSpec {
+            demand: BTreeMap::new(),
+            target_demand: BTreeMap::from([
+                ("t0".to_string(), BTreeMap::from([("bw".to_string(), 120.0)])),
+                ("t1".to_string(), BTreeMap::from([("bw".to_string(), 120.0)])),
+            ]),
+            splittable: true,
+            split: Some(SplitSpec {
+                min_amount: Some(BTreeMap::from([("bw".to_string(), 40.0)])),
+                ..SplitSpec::default()
+            }),
+            ..UnitSpec::default()
+        },
+    );
+
+    // Negative check: 0.2 * 120 = 24 < 40 must be flagged by verify_independent_full.
+    let bad_td_only = verify_independent_full(
+        &prob_td_only,
+        &BTreeMap::new(),
+        &BTreeMap::from([(
+            "u_td_only".to_string(),
+            vec![
+                SplitPart {
+                    target: "t0".to_string(),
+                    fraction: 0.2,
+                },
+                SplitPart {
+                    target: "t1".to_string(),
+                    fraction: 0.8,
+                },
+            ],
+        )]),
+    );
+    assert!(
+        bad_td_only.iter().any(|v| v.kind == "split"),
+        "expected min_amount split violation, got {bad_td_only:?}"
+    );
+
+    for (name, sol) in [
+        (
+            "greedy",
+            GreedyEngine.solve(&prob_td_only, Budget::millis(500)).unwrap(),
+        ),
+        (
+            "local_search",
+            LocalSearchEngine
+                .solve(&prob_td_only, Budget::millis(500))
+                .unwrap(),
+        ),
+    ] {
+        assert_eq!(sol.status, SolveStatus::Feasible, "{name}: {sol:?}");
+        let viols =
+            verify_independent_full(&prob_td_only, &sol.assignments, &sol.split_assignments);
+        assert!(viols.is_empty(), "{name} violations: {viols:?}");
+        let parts = sol
+            .split_assignments
+            .get("u_td_only")
+            .expect("expected split for u_td_only");
+        for p in parts {
+            assert!(
+                120.0 * p.fraction + 1e-6 >= 40.0,
+                "{name}: part on {} fell below min_amount 40: {}",
+                p.target,
+                120.0 * p.fraction
+            );
+        }
+    }
+
+    // Part B2: `SplitSpec::min_amount` when `target_demand < demand` on `t0`.
+    // `demand["bw"] = 100` with `min_amount = 25` would naively imply min_fraction = 0.25.
+    // On `t0`, `target_demand = 50` and `cap = 20`, so atomic placement fails (50 > 20), and
+    // max fraction 20/50 = 0.40 exceeds naive 0.25 — yet 0.40 * 50 = 20 < min_amount 25!
+    // Thus no valid split part can use `t0`; the solver must split across `t1` and `t2` (cap 60,
+    // target_demand 80 -> cannot fit atomically, 0.5 * 80 = 40 >= 25 and <= 60).
+    let mut prob_td_less = Problem::builder()
+        .target("t0")
+        .capacity([("bw", 20.0)])
+        .done()
+        .target("t1")
+        .capacity([("bw", 60.0)])
+        .done()
+        .target("t2")
+        .capacity([("bw", 60.0)])
+        .done()
+        .capacity_limit("bw", 1.0)
+        .goal(GoalSpec::balance("bw", BalanceFormula::Squares).priority(0))
+        .build();
+    prob_td_less.units.insert(
+        "u_td_less".to_string(),
+        UnitSpec {
+            demand: BTreeMap::from([("bw".to_string(), 100.0)]),
+            target_demand: BTreeMap::from([
+                ("t0".to_string(), BTreeMap::from([("bw".to_string(), 50.0)])),
+                ("t1".to_string(), BTreeMap::from([("bw".to_string(), 80.0)])),
+                ("t2".to_string(), BTreeMap::from([("bw".to_string(), 80.0)])),
+            ]),
+            splittable: true,
+            split: Some(SplitSpec {
+                min_amount: Some(BTreeMap::from([("bw".to_string(), 25.0)])),
+                ..SplitSpec::default()
+            }),
+            ..UnitSpec::default()
+        },
+    );
+
+    // Negative check: splitting onto `t0` at frac=0.40 (0.40 * 50 = 20 < 25) is caught as "split".
+    let bad_td_less = verify_independent_full(
+        &prob_td_less,
+        &BTreeMap::new(),
+        &BTreeMap::from([(
+            "u_td_less".to_string(),
+            vec![
+                SplitPart {
+                    target: "t0".to_string(),
+                    fraction: 0.4,
+                },
+                SplitPart {
+                    target: "t1".to_string(),
+                    fraction: 0.6,
+                },
+            ],
+        )]),
+    );
+    assert!(
+        bad_td_less.iter().any(|v| v.kind == "split"),
+        "expected split min_amount violation on t0, got {bad_td_less:?}"
+    );
+
+    for (name, sol) in [
+        (
+            "greedy",
+            GreedyEngine.solve(&prob_td_less, Budget::millis(500)).unwrap(),
+        ),
+        (
+            "local_search",
+            LocalSearchEngine
+                .solve(&prob_td_less, Budget::millis(500))
+                .unwrap(),
+        ),
+    ] {
+        assert_eq!(sol.status, SolveStatus::Feasible, "{name}: {sol:?}");
+        let viols =
+            verify_independent_full(&prob_td_less, &sol.assignments, &sol.split_assignments);
+        assert!(viols.is_empty(), "{name} violations: {viols:?}");
+        let parts = sol
+            .split_assignments
+            .get("u_td_less")
+            .expect("expected split across t1 and t2");
+        assert!(
+            parts.iter().all(|p| p.target != "t0"),
+            "{name}: t0 has cap 20 < min_amount 25 and must not be used, got {parts:?}"
+        );
+    }
+}
+
+#[test]
+fn elig_groups_do_not_collide_on_escaped_label_values() {
+    use balancer::{
+        verify_independent, CompiledModel, GoalSpec, LabelValue, LocalSearchEngine,
+    };
+    use std::collections::BTreeMap;
+
+    // Display formatting of `["a\", \"b"]` vs `["a", "b"]` would collide if elig-group keys used
+    // unescaped string formatting. They must resolve to distinct eligibility groups!
+    let prob = Problem::builder()
+        .target("t_escaped")
+        .capacity([("cpu", 10.0)])
+        .label("k", "a\", \"b")
+        .done()
+        .target("t_a")
+        .capacity([("cpu", 10.0)])
+        .label("k", "a")
+        .done()
+        .target("t_b")
+        .capacity([("cpu", 10.0)])
+        .label("k", "b")
+        .done()
+        .unit("u_escaped")
+        .demand([("cpu", 1.0)])
+        .require(LabelExpr::one_of("k", vec![LabelValue::from("a\", \"b")]))
+        .done()
+        .unit("u_pair")
+        .demand([("cpu", 1.0)])
+        .require(LabelExpr::one_of(
+            "k",
+            vec![LabelValue::from("a"), LabelValue::from("b")],
+        ))
+        .done()
+        .capacity_limit("cpu", 1.0)
+        .goal(GoalSpec::balance("cpu", BalanceFormula::Squares).priority(0))
+        .build();
+
+    let model = CompiledModel::compile(prob.clone()).unwrap();
+    let u_esc = model.unit_index["u_escaped"];
+    let u_pair = model.unit_index["u_pair"];
+    let t_esc = model.target_index["t_escaped"];
+    let t_a = model.target_index["t_a"];
+    let t_b = model.target_index["t_b"];
+
+    assert_ne!(
+        model.unit_elig_group[u_esc], model.unit_elig_group[u_pair],
+        "escaped label value collided into the same eligibility group!"
+    );
+    assert_eq!(model.eligible_targets_for(u_esc), &[t_esc]);
+    let mut expected_pair = vec![t_a, t_b];
+    expected_pair.sort_unstable();
+    assert_eq!(model.eligible_targets_for(u_pair), expected_pair.as_slice());
+
+    // Negative: swapping their targets violates Require for both units.
+    let bad = verify_independent(
+        &prob,
+        &BTreeMap::from([
+            ("u_escaped".to_string(), "t_a".to_string()),
+            ("u_pair".to_string(), "t_escaped".to_string()),
+        ]),
+    );
+    assert_eq!(
+        bad.iter().filter(|v| v.kind == "require").count(),
+        2,
+        "expected 2 require violations, got {bad:?}"
+    );
+
+    // Positive: Greedy, LocalSearch, and Exhaustive all place each unit on its valid targets.
+    for (name, sol) in [
+        ("greedy", GreedyEngine.solve(&prob, Budget::millis(300)).unwrap()),
+        (
+            "local_search",
+            LocalSearchEngine.solve(&prob, Budget::millis(300)).unwrap(),
+        ),
+        (
+            "exhaustive",
+            ExhaustiveEngine.solve(&prob, Budget::millis(300)).unwrap(),
+        ),
+    ] {
+        assert!(
+            matches!(sol.status, SolveStatus::Feasible | SolveStatus::Optimal),
+            "{name}: {sol:?}"
+        );
+        assert!(sol.violations.is_empty());
+        assert_eq!(sol.assignments["u_escaped"], "t_escaped");
+        assert!(matches!(sol.assignments["u_pair"].as_str(), "t_a" | "t_b"));
+    }
+}
+
+#[test]
+fn tiny_capacity_does_not_poison_objective_with_nan() {
+    use balancer::{GoalSpec, LocalSearchEngine, PopEngine, Session, UnitSpec};
+
+    // `cap = 1e-200` causes `(1.0 / cap)^2` to overflow `f64` (`f64::INFINITY`), which would
+    // produce `0.0 * inf = NaN` if not guarded properly.
+    let prob = Problem::builder()
+        .target("t_tiny")
+        .capacity([("cpu", 1e-200)])
+        .done()
+        .target("t_normal")
+        .capacity([("cpu", 10.0)])
+        .done()
+        .unit("u_zero")
+        .demand([("cpu", 0.0)])
+        .done()
+        .unit("u_small")
+        .demand([("cpu", 1e-201)])
+        .done()
+        .unit("u_normal")
+        .demand([("cpu", 2.0)])
+        .done()
+        .capacity_limit("cpu", 1.0)
+        .goal(GoalSpec::balance("cpu", BalanceFormula::Squares).priority(0))
+        .build();
+
+    for (name, sol) in [
+        ("greedy", GreedyEngine.solve(&prob, Budget::millis(300)).unwrap()),
+        (
+            "local_search",
+            LocalSearchEngine.solve(&prob, Budget::millis(300)).unwrap(),
+        ),
+        (
+            "exhaustive",
+            ExhaustiveEngine.solve(&prob, Budget::millis(300)).unwrap(),
+        ),
+        (
+            "pop_2",
+            PopEngine::with_shards(2)
+                .solve(&prob, Budget::millis(300))
+                .unwrap(),
+        ),
+    ] {
+        assert!(
+            matches!(sol.status, SolveStatus::Feasible | SolveStatus::Optimal),
+            "{name} failed on tiny capacity: {sol:?}"
+        );
+        assert!(
+            sol.violations.is_empty(),
+            "{name} violations: {:?}",
+            sol.violations
+        );
+        for (&tier, &val) in &sol.objective.tiers {
+            assert!(
+                val.is_finite(),
+                "{name}: objective tier {tier} poisoned with {val}"
+            );
+        }
+    }
+
+    // Session online placement must also remain finite and valid on tiny-capacity fleets.
+    let mut session = Session::new(prob, Budget::millis(100)).unwrap();
+    let mut dyn_u = UnitSpec::default();
+    dyn_u.demand.insert("cpu".to_string(), 1.0);
+    assert_eq!(
+        session.place_unit("dyn-1", &dyn_u).as_deref(),
+        Some("t_normal")
+    );
+}
+
+#[test]
+fn hysteresis_does_not_accept_incomplete_partial_over_complete_initial() {
+    use balancer::verifier::verify_and_build_solution_with_splits;
+    use balancer::{CompiledModel, DampingSpec, Explanation, GoalSpec, SolveMode, SolveStats};
+    use std::collections::BTreeMap;
+
+    // Initial assignment is complete and feasible: u1 (6 CPU) + u2 (2 CPU) on t0 (cap 10).
+    // Initial Squares score = (8/10)^2 = 0.64.
+    let prob = Problem::builder()
+        .mode(SolveMode::Rebalance)
+        .target("t0")
+        .capacity([("cpu", 10.0)])
+        .done()
+        .target("t1")
+        .capacity([("cpu", 10.0)])
+        .done()
+        .unit("u1")
+        .demand([("cpu", 6.0)])
+        .assigned("t0")
+        .done()
+        .unit("u2")
+        .demand([("cpu", 2.0)])
+        .assigned("t0")
+        .done()
+        .capacity_limit("cpu", 1.0)
+        .goal(GoalSpec::balance("cpu", BalanceFormula::Squares).priority(0))
+        .damping(DampingSpec::new().min_improvement(0.5))
+        .build();
+
+    let model = CompiledModel::compile(prob.clone()).unwrap();
+    let stats = SolveStats {
+        engine: "test".to_string(),
+        elapsed_micros: 0,
+        evaluations: 0,
+    };
+
+    // Negative 1: Incomplete partial candidate that drops `u1` (leaving only `u2` on `t1`:
+    // apparent score 0.04, apparent delta 0.60 >= 0.5) must NEVER be accepted as Feasible!
+    let sol_partial_big_delta = verify_and_build_solution_with_splits(
+        &model,
+        BTreeMap::from([("u2".to_string(), "t1".to_string())]),
+        BTreeMap::new(),
+        false,
+        Explanation::default(),
+        stats.clone(),
+    );
+    assert_eq!(sol_partial_big_delta.status, SolveStatus::Partial);
+    assert_eq!(sol_partial_big_delta.unassigned, vec!["u1".to_string()]);
+    assert!(sol_partial_big_delta.explanation.damping_note.is_none());
+
+    // Negative 2: Incomplete partial candidate that drops `u2` (leaving only `u1` on `t0`:
+    // apparent score 0.36, apparent delta 0.28 < 0.5) must ALSO stay Partial and NOT be
+    // silently overwritten with initial via hysteresis!
+    let sol_partial_small_delta = verify_and_build_solution_with_splits(
+        &model,
+        BTreeMap::from([("u1".to_string(), "t0".to_string())]),
+        BTreeMap::new(),
+        false,
+        Explanation::default(),
+        stats.clone(),
+    );
+    assert_eq!(sol_partial_small_delta.status, SolveStatus::Partial);
+    assert_eq!(sol_partial_small_delta.unassigned, vec!["u2".to_string()]);
+    assert!(sol_partial_small_delta.explanation.damping_note.is_none());
+
+    // Positive 1: Complete feasible candidate with small improvement (0.64 -> 0.40, delta 0.24 < 0.5)
+    // triggers hysteresis and keeps the initial complete feasible assignment (0 moves).
+    let sol_kept = verify_and_build_solution_with_splits(
+        &model,
+        BTreeMap::from([
+            ("u1".to_string(), "t0".to_string()),
+            ("u2".to_string(), "t1".to_string()),
+        ]),
+        BTreeMap::new(),
+        false,
+        Explanation::default(),
+        stats.clone(),
+    );
+    assert_eq!(sol_kept.status, SolveStatus::Feasible);
+    assert!(sol_kept.unassigned.is_empty());
+    assert!(sol_kept.moves.is_empty());
+    assert!(sol_kept.explanation.damping_note.is_some());
+    assert_eq!(sol_kept.assignments["u1"], "t0");
+    assert_eq!(sol_kept.assignments["u2"], "t0");
+
+    // Positive 2: Complete feasible candidate with improvement >= min_improvement is accepted.
+    let mut prob_low_thresh = prob;
+    prob_low_thresh.damping = Some(DampingSpec::new().min_improvement(0.1));
+    let model_low = CompiledModel::compile(prob_low_thresh).unwrap();
+    let sol_accepted = verify_and_build_solution_with_splits(
+        &model_low,
+        BTreeMap::from([
+            ("u1".to_string(), "t0".to_string()),
+            ("u2".to_string(), "t1".to_string()),
+        ]),
+        BTreeMap::new(),
+        false,
+        Explanation::default(),
+        stats,
+    );
+    assert_eq!(sol_accepted.status, SolveStatus::Feasible);
+    assert!(sol_accepted.explanation.damping_note.is_none());
+    assert_eq!(sol_accepted.assignments["u2"], "t1");
+    assert_eq!(sol_accepted.moves.len(), 1);
+}
+
 
 
 

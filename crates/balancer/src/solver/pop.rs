@@ -21,8 +21,11 @@ use std::time::Instant;
 ///
 /// For separable fleets (the 10k–500k scale path), shards operate **zero-copy** directly over
 /// `&CompiledModel` index slices (no `Problem` cloning or recompilation). Falls back to
-/// sub-problem compilation when cross-unit constraints (`Spread`/`Colocate`/`Depend`/`MaxChurn`)
-/// are present, and directly to [`LocalSearchEngine`] on small problems (`targets < shards * 4`).
+/// per-shard sub-problem compilation for shard-safe non-separable goals, `target_demand`,
+/// `splittable` units, soft `Quota`, transient `Capacity`, or target-level `MaxDistinctGroups`,
+/// and directly to [`LocalSearchEngine`] on small problems (`targets < shards * 4`) or
+/// cross-shard constraints (`Spread`/`Colocate`/`Depend`/scoped `Capacity`/hard `Quota` with
+/// pre-placed units).
 #[derive(Clone, Debug)]
 pub struct PopEngine {
     pub shards: usize,
@@ -79,6 +82,12 @@ fn can_use_zero_copy(model: &CompiledModel) -> bool {
 }
 
 fn has_cross_shard_constraints(model: &CompiledModel, k: usize) -> bool {
+    // Hard global quotas with pre-placed/pinned units cannot be safely split by `limit / k`:
+    // uneven pre-placed usage across shards lets empty shards spend `limit / k` each and exceed
+    // the global limit.
+    if model.has_hard_quotas && model.initial_assignment.iter().any(Option::is_some) {
+        return true;
+    }
     for c in &model.constraints {
         match c {
             CompiledConstraint::Capacity { scope_key, .. } if scope_key.is_some() => return true,
@@ -444,6 +453,63 @@ fn solve_shard_zero_copy(
             }
         }
 
+        // If random sampling over a large shard missed open slots, linearly scan shard-eligible
+        // targets so POP never drops a unit when a feasible target exists in the shard.
+        if best_lt.is_none() && elig.len() > sample_cap {
+            for (scan_i, &lt) in elig.iter().enumerate() {
+                if scan_i & 255 == 0
+                    && let Some(dl) = deadline
+                    && Instant::now() >= dl
+                {
+                    break;
+                }
+                let gt = shard_targets[lt];
+                evals += 1;
+                let mut fits = true;
+                for r in 0..nr {
+                    let dem = model.unit_demand[u * nr + r];
+                    if dem > 0.0
+                        && local_used[lt * nr + r] + dem > local_limits[lt * nr + r] + EPSILON
+                    {
+                        fits = false;
+                        break;
+                    }
+                }
+                if !fits {
+                    continue;
+                }
+                if model.num_quotas > 0 {
+                    let mut q_ok = true;
+                    for c in &model.constraints {
+                        if let CompiledConstraint::Quota {
+                            quota_idx,
+                            unit_mask,
+                            target_mask,
+                            resource_idx,
+                            ..
+                        } = c
+                            && unit_mask[u]
+                            && target_mask[gt]
+                        {
+                            let inc = match resource_idx {
+                                Some(ri) => model.unit_demand[u * nr + *ri],
+                                None => 1.0,
+                            };
+                            if quota_used[*quota_idx] + inc > quota_limits[*quota_idx] + EPSILON {
+                                q_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !q_ok {
+                        continue;
+                    }
+                }
+                best_lt = Some(lt);
+                break;
+            }
+        }
+
         if let Some(lt) = best_lt {
             let gt = shard_targets[lt];
             for r in 0..nr {
@@ -519,13 +585,24 @@ impl Solver for PopEngine {
         }
 
         // 2. Partition units across shards:
-        // - Already-assigned units stay in the shard owning their assigned target.
-        // - Unassigned units are stratified by (priority, elig_group) and round-robined.
+        // - Already-assigned units stay in the shard owning their assigned target (falling back to
+        //   LocalSearchEngine if a non-pinned unit on a drained target has no eligible targets left
+        //   in its own shard while other shards do).
+        // - Unassigned units are stratified by (priority, elig_group) and routed ONLY to shards
+        //   that contain at least one eligible target for their `elig_group`, in proportion to
+        //   eligible target counts.
         let mut shard_units: Vec<Vec<usize>> = vec![Vec::new(); k];
         let mut unassigned_groups: BTreeMap<(i32, usize), Vec<usize>> = BTreeMap::new();
         for u_idx in 0..model.num_units() {
             if let Some(t_idx) = model.initial_assignment[u_idx] {
-                shard_units[target_to_shard[t_idx]].push(u_idx);
+                let s = target_to_shard[t_idx];
+                if model.drained[t_idx] && !model.pinned[u_idx] {
+                    let elig = model.eligible_targets_for(u_idx);
+                    if !elig.is_empty() && !elig.iter().any(|&gt| target_to_shard[gt] == s) {
+                        return LocalSearchEngine.solve_compiled(model, budget);
+                    }
+                }
+                shard_units[s].push(u_idx);
             } else {
                 unassigned_groups
                     .entry((model.unit_priority[u_idx], model.unit_elig_group[u_idx]))
@@ -534,10 +611,35 @@ impl Solver for PopEngine {
             }
         }
         let mut urr = 0usize;
-        for group in unassigned_groups.values() {
-            for &u_idx in group {
-                shard_units[urr % k].push(u_idx);
-                urr += 1;
+        for (&(_, eg_idx), group) in &unassigned_groups {
+            let elig_targets = &model.elig_groups[eg_idx];
+            if elig_targets.is_empty() {
+                for &u_idx in group {
+                    shard_units[urr % k].push(u_idx);
+                    urr += 1;
+                }
+            } else {
+                // If hard quotas are active and this group's eligible targets span fewer than `k`
+                // shards, dividing global quotas by `k` would starve the active shards; fall back
+                // to LocalSearchEngine for exact global quota accounting.
+                if model.has_hard_quotas {
+                    let mut seen = vec![false; k];
+                    let mut unique_shards = 0usize;
+                    for &gt in elig_targets {
+                        let s = target_to_shard[gt];
+                        if !seen[s] {
+                            seen[s] = true;
+                            unique_shards += 1;
+                        }
+                    }
+                    if unique_shards < k {
+                        return LocalSearchEngine.solve_compiled(model, budget);
+                    }
+                }
+                for (local_rr, &u_idx) in group.iter().enumerate() {
+                    let gt = elig_targets[local_rr % elig_targets.len()];
+                    shard_units[target_to_shard[gt]].push(u_idx);
+                }
             }
         }
 
@@ -607,7 +709,9 @@ impl Solver for PopEngine {
             BTreeMap<String, Vec<crate::verifier::SplitPart>>,
             u64,
         );
-        // General fallback path for problems with cross-unit constraints (Spread/Colocate/Depend).
+        // Sub-problem compilation path for shard-safe features outside zero-copy (non-separable
+        // goals, `target_demand`, `splittable` units, soft `Quota`, transient `Capacity`,
+        // target-level `MaxDistinctGroups`, or `MaxChurn` with `max_total_moves >= k`).
         let shard_results: Result<Vec<ShardOutput>, SolveError> = (0..k)
             .into_par_iter()
             .map(|s| {
@@ -676,6 +780,15 @@ impl Solver for PopEngine {
                     }
                 }
 
+                // Clear per-shard `min_improvement` (keeping `move_penalty` and `penalty_priority`)
+                // so individual shards don't distort hysteresis; `verify_and_build_solution_with_splits`
+                // applies global `model.damping_min_improvement` once to the merged solution.
+                let sub_damping = problem.damping.as_ref().map(|d| {
+                    let mut sub = d.clone();
+                    sub.min_improvement = 0.0;
+                    sub
+                });
+
                 let sub_problem = Problem {
                     version: problem.version,
                     mode: problem.mode,
@@ -683,7 +796,7 @@ impl Solver for PopEngine {
                     units: sub_units,
                     constraints: sub_constraints,
                     goals: problem.goals.clone(),
-                    damping: problem.damping.clone(),
+                    damping: sub_damping,
                 };
 
                 let mut sub_budget = budget.clone();
@@ -719,5 +832,155 @@ impl Solver for PopEngine {
             Explanation::default(),
             stats,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{DampingSpec, GoalSpec, LabelExpr, UnitExpr};
+    use crate::verifier::SolveStatus;
+
+    fn cpu_cap_spec() -> ConstraintSpec {
+        ConstraintSpec::Capacity {
+            resource: "cpu".to_string(),
+            max_utilization: Some(1.0),
+            max_absolute: None,
+            scope: None,
+            transient: false,
+        }
+    }
+
+    #[test]
+    fn pop_routes_scarce_require_pool_without_dropping_units() {
+        // 32 targets across 8 shards; only 2 targets carry gpu=true, and 4 unassigned GPU units.
+        let mut b = Problem::builder().mode(SolveMode::PlacePending);
+        for t in 0..32 {
+            let mut tb = b.target(format!("t{t:02}")).capacity([("cpu", 10.0)]);
+            if t < 2 {
+                tb = tb.label("gpu", true);
+            }
+            b = tb.done();
+        }
+        for u in 0..4 {
+            b = b
+                .unit(format!("gpu_u{u}"))
+                .demand([("cpu", 4.0)])
+                .require(LabelExpr::eq("gpu", true))
+                .done();
+        }
+        for u in 0..32 {
+            b = b.unit(format!("cpu_u{u}")).demand([("cpu", 1.0)]).done();
+        }
+        let problem = b
+            .constraint(cpu_cap_spec())
+            .goal(GoalSpec::balance("cpu", BalanceFormula::Squares))
+            .build();
+
+        let sol = PopEngine::with_shards(8)
+            .solve(&problem, Budget::millis(1000))
+            .expect("solve");
+        assert_eq!(sol.status, SolveStatus::Feasible);
+        assert!(
+            sol.unassigned.is_empty(),
+            "scarce Require units must not be dropped: {:?}",
+            sol.unassigned
+        );
+        assert!(sol.violations.is_empty(), "violations: {:?}", sol.violations);
+    }
+
+    #[test]
+    fn pop_hard_quota_with_pinned_units_respects_global_limit() {
+        // 32 targets, 4 shards, hard Quota max_absolute = 4.0 for tenant=alpha,
+        // with 3 pinned alpha units already consuming 3.0.
+        let mut b = Problem::builder().mode(SolveMode::PlacePending);
+        for t in 0..32 {
+            b = b.target(format!("t{t:02}")).capacity([("cpu", 10.0)]).done();
+        }
+        for u in 0..3 {
+            b = b
+                .unit(format!("pin_{u}"))
+                .demand([("cpu", 1.0)])
+                .label("tenant", "alpha")
+                .assigned("t00")
+                .pinned(true)
+                .done();
+        }
+        for u in 0..30 {
+            b = b
+                .unit(format!("u_{u}"))
+                .demand([("cpu", 1.0)])
+                .label("tenant", "alpha")
+                .done();
+        }
+        let problem = b
+            .constraint(cpu_cap_spec())
+            .constraint(ConstraintSpec::Quota {
+                where_unit: vec![UnitExpr::label_eq("tenant", "alpha")],
+                where_target: Vec::new(),
+                resource: "cpu".to_string(),
+                max_absolute: Some(4.0),
+                max_share: None,
+                soft: false,
+            })
+            .goal(GoalSpec::balance("cpu", BalanceFormula::Squares))
+            .build();
+
+        let sol = PopEngine::with_shards(4)
+            .solve(&problem, Budget::millis(1000))
+            .expect("solve");
+        assert!(
+            sol.violations.is_empty(),
+            "POP must never violate hard Quota with pinned units: {:?}",
+            sol.violations
+        );
+        assert_eq!(sol.assignments.len(), 4);
+    }
+
+    #[test]
+    fn pop_damping_min_improvement_applied_globally_not_per_shard() {
+        // 16 targets across 4 shards, sub-problem path via soft Quota while optimizing Affinity
+        // in tier 0: each shard improves by 1.0 (< 3.0) while global improvement is 4.0 (>= 3.0).
+        let mut b = Problem::builder().mode(SolveMode::Rebalance);
+        for t in 0..16 {
+            b = b.target(format!("t{t:02}")).capacity([("cpu", 10.0)]).done();
+        }
+        for u in 0..16 {
+            let init_t = format!("t{:02}", u);
+            let better_t = format!("t{:02}", (u + 4) % 16);
+            b = b
+                .unit(format!("u{u:02}"))
+                .demand([("cpu", 1.0)])
+                .assigned(&init_t)
+                .prefer_target(&better_t, 0.25)
+                .done();
+        }
+        let problem = b
+            .constraint(cpu_cap_spec())
+            .constraint(ConstraintSpec::Quota {
+                where_unit: Vec::new(),
+                where_target: Vec::new(),
+                resource: "cpu".to_string(),
+                max_absolute: Some(100.0),
+                max_share: None,
+                soft: true,
+            })
+            .goal(GoalSpec {
+                priority: 0,
+                weight: 1.0,
+                kind: crate::model::GoalKind::Affinity,
+            })
+            .damping(DampingSpec::new().min_improvement(3.0))
+            .build();
+
+        let sol = PopEngine::with_shards(4)
+            .solve(&problem, Budget::millis(1000))
+            .expect("solve");
+        assert_eq!(sol.status, SolveStatus::Feasible);
+        assert!(sol.violations.is_empty());
+        assert!(
+            !sol.moves.is_empty(),
+            "global improvement (4.0 >= 3.0) must not be suppressed by per-shard min_improvement"
+        );
     }
 }

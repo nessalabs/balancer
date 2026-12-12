@@ -1,6 +1,6 @@
 # How `balancer` Solves Placement Problems So Fast
 
-A high-level guide for CS majors and engineers on why `balancer` can place 500,000 units across 5,000 targets in under a second — and place live streaming arrivals in ~7 microseconds.
+A high-level guide for CS majors and engineers on how `balancer` places 500,000 units across 5,000 targets in ~2.56 s of solver time (~5.05 s wall including independent verification, plus ~1.98 s compilation on a 2-core VM) — and places live streaming arrivals in ~8 µs median latency.
 
 ---
 
@@ -75,18 +75,18 @@ A branch-and-bound exact solver for tiny problems ($\le 12$ units). Not used in 
 
 ## 4. Divide-and-Conquer Sharding at Scale (`POP` — [`pop.rs`](../crates/balancer/src/solver/pop.rs))
 
-At 500,000 units $\times$ 5,000 targets, even a single greedy pass checks up to $N \times M = 2.5 \times 10^9$ pairs (~43 seconds).
+At 500,000 units $\times$ 5,000 targets, even a single-threaded sampled greedy pass exceeds a 5-second budget before placing all units.
 
 `PopEngine` implements **POP (Partitioned Optimization Problems)**:
-1. Randomly partition the $N$ units and $M$ targets into $K$ shards (e.g., $K = 4$ or $16$).
-2. Each shard now has only $N/K$ units and $M/K$ targets.
-3. Solve each shard independently, then merge the assignments.
+1. Capability-stratify and partition the $N$ units and $M$ targets into $K$ shards (e.g., $K = 4$ or $8$), routing units only to shards that contain eligible targets (and falling back to `LocalSearchEngine` when cross-shard constraints such as `Spread`, `Colocate`, `Depend`, scoped `Capacity`, or pre-placed hard `Quota` are active).
+2. Each shard now has roughly $N/K$ units and $M/K$ targets.
+3. Solve each shard in parallel (`rayon`), merge the assignments, and run `verify_independent_full` on the global solution.
 
 Why this works so well:
-* **Total work shrinks by $K\times$:** $K \times \frac{N}{K} \times \frac{M}{K} = \frac{NM}{K}$. (With parallel threads, wall time shrinks even further.)
-* **Statistical balance:** Because units and targets are assigned to shards uniformly at random, each shard looks like a miniature version of the full fleet (by concentration of measure), so solution quality stays very close to solving the whole cluster at once.
+* **Smaller per-shard working sets & parallelism:** Target load arrays fit cleanly in L1/L2 cache per shard, and shards execute concurrently across cores.
+* **Statistical balance:** Because targets and units are stratified across shards, each shard resembles a miniature version of the full fleet, so solution quality stays close to single-pass greedy on unconstrained fleets.
 
-In our release benchmark on `500,000 × 5,000`, `Greedy` takes ~43.7 s while 4-shard `POP` takes **~0.78 s** (~56× faster, with 26× fewer evaluations).
+In our `--release` benchmark on `500,000 × 5,000` (2-core VM, 5 s budget), single-threaded `Greedy` hits the 5 s cap at ~302k/500k placed, while 4-shard `POP` places all 500,000 units in **~2.56 s** solver time (**~5.05 s** wall including independent verification, plus ~1.98 s upfront compilation).
 
 ---
 
@@ -94,9 +94,9 @@ In our release benchmark on `500,000 × 5,000`, `Greedy` takes ~43.7 s while 4-s
 
 In real systems (scheduling jobs, routing connections), requests arrive one by one. Re-compiling the entire fleet state on every arrival would cost milliseconds.
 
-`BalancingSession` keeps the compiled `AssignmentState` **resident in memory**. When a new unit arrives or leaves:
+`Session` keeps the compiled `AssignmentState` **resident in memory**. When a new unit arrives or leaves:
 * It runs a single incremental placement or removal against the live arrays — no re-compilation, no full re-solve.
-* Result: **~7 µs median latency** (~125,000+ placements/sec across 500 targets).
+* Result: **~8.2 µs median latency** (~104,000 placements/sec across 500 targets on an unconstrained ~50% utilized fleet).
 
 ---
 

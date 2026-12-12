@@ -409,6 +409,11 @@ impl RoadefInstance {
 
     /// Translates this ROADEF 2012 instance into a generic [`Problem`] using `balancer`'s
     /// existing constraints and goals (without any ROADEF-specific solver hooks).
+    ///
+    /// Note: ROADEF's `service_move_cost` term (minimax per-service move count:
+    /// `service_move_cost_weight * max_s moves(s)`) is not modeled as a `balancer` goal.
+    /// Always use [`RoadefInstance::evaluate`] to obtain the true ROADEF 2012 objective
+    /// including `service_move_cost`.
     pub fn to_balancer_problem(&self) -> Problem {
         let r_count = self.resources.len();
         let m_count = self.machines.len();

@@ -128,6 +128,74 @@ fn can_unit_leave_home(
     true
 }
 
+/// Counts how many currently-unsatisfied `(depend_constraint, holder_group, scope)` requirements
+/// placing `u` on `t` would newly satisfy. Only called when `!model.depend_table_sizes.is_empty()`.
+#[inline]
+fn depend_rescued_count(
+    model: &CompiledModel,
+    state: &AssignmentState,
+    u: usize,
+    t: usize,
+) -> usize {
+    let mut rescued = 0usize;
+    for &ci in &model.non_quota_constraints {
+        if let CompiledConstraint::Depend {
+            depend_idx,
+            unit_group_id,
+            target_scope_id,
+            num_scopes,
+            rev_deps_of,
+            ..
+        } = &model.constraints[ci]
+            && let Some(g) = unit_group_id[u]
+            && !rev_deps_of[g].is_empty()
+            && let Some(s) = target_scope_id[t]
+        {
+            let counts = &state.depend_counts[*depend_idx];
+            if counts[g * *num_scopes + s] == 0 {
+                for &dep_holder in &rev_deps_of[g] {
+                    if counts[dep_holder * *num_scopes + s] > 0 {
+                        rescued += 1;
+                    }
+                }
+            }
+        }
+    }
+    rescued
+}
+
+/// Counts total currently-unsatisfied `(depend_constraint, holder_group, provider_group, scope)`
+/// requirements across the entire state. Only called when `!model.depend_table_sizes.is_empty()`.
+fn unsatisfied_depend_count(model: &CompiledModel, state: &AssignmentState) -> usize {
+    let mut missing = 0usize;
+    for &ci in &model.non_quota_constraints {
+        if let CompiledConstraint::Depend {
+            depend_idx,
+            num_scopes,
+            deps_of,
+            ..
+        } = &model.constraints[ci]
+        {
+            let counts = &state.depend_counts[*depend_idx];
+            for (g, deps) in deps_of.iter().enumerate() {
+                if deps.is_empty() {
+                    continue;
+                }
+                for s in 0..*num_scopes {
+                    if counts[g * *num_scopes + s] > 0 {
+                        for &dep_g in deps {
+                            if counts[dep_g * *num_scopes + s] == 0 {
+                                missing += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    missing
+}
+
 /// Fast greedy placement engine with Priority-first + Minimum Remaining Values (MRV) ordering
 /// and zero-allocation $O(D)$ incremental scoring.
 ///
@@ -140,23 +208,28 @@ impl GreedyEngine {
     /// Runs the core greedy placement pass directly on an [`AssignmentState`] and returns
     /// `(evaluations, decisions)` so other engines (like [`crate::LocalSearchEngine`]) can reuse it
     /// as a fast feasible seed.
+    #[allow(dead_code)]
     pub(crate) fn seed_state(
         model: &CompiledModel,
         state: &mut AssignmentState,
         units: Vec<usize>,
         explain: bool,
     ) -> (u64, Vec<UnitDecision>) {
-        Self::seed_state_with_budget(model, state, units, explain, None, None)
+        let (evals, decisions, _) =
+            Self::seed_state_with_budget(model, state, units, explain, None, None);
+        (evals, decisions)
     }
 
-    fn seed_state_with_budget(
+    /// Runs the core greedy placement pass with optional [`Budget`] enforcement and returns
+    /// `(evaluations, decisions, hit_budget)`.
+    pub(crate) fn seed_state_with_budget(
         model: &CompiledModel,
         state: &mut AssignmentState,
         mut units: Vec<usize>,
         explain: bool,
         budget: Option<&Budget>,
         start: Option<Instant>,
-    ) -> (u64, Vec<UnitDecision>) {
+    ) -> (u64, Vec<UnitDecision>, bool) {
         // Priority descending -> MRV (fewest eligible targets) ascending -> total demand descending -> name.
         units.sort_by(|&a, &b| {
             model.unit_priority[b]
@@ -185,8 +258,16 @@ impl GreedyEngine {
             return Self::seed_state_churn_rebalance(model, state, units, explain, budget, start);
         }
 
+        let max_evals = budget.and_then(|b| b.max_evaluations);
+        let max_dur = budget.and_then(|b| b.max_duration);
+        let time_expired = || -> bool {
+            matches!((max_dur, start), (Some(max_d), Some(t0)) if t0.elapsed() >= max_d)
+        };
+        let has_depend = !model.depend_table_sizes.is_empty();
+
         let num_tiers = model.num_tiers();
         let mut evaluations: u64 = 0;
+        let mut hit_budget = false;
         let mut decisions = if explain {
             Vec::with_capacity(units.len())
         } else {
@@ -197,11 +278,22 @@ impl GreedyEngine {
         let mut cur_score = vec![0.0; num_tiers];
 
         for (step, u) in units.into_iter().enumerate() {
+            if max_evals.is_some_and(|me| evaluations >= me)
+                || ((step == 0 || (step & 255) == 0) && time_expired())
+            {
+                hit_budget = true;
+                break;
+            }
             let mut best_target: Option<usize> = None;
+            let mut best_rescued: usize = 0;
 
             if explain {
                 let mut candidates = Vec::with_capacity(model.num_targets());
                 for t in 0..model.num_targets() {
+                    if max_evals.is_some_and(|me| evaluations >= me) {
+                        hit_budget = true;
+                        break;
+                    }
                     evaluations += 1;
                     let reasons = state.check_place(model, u, t);
                     if !reasons.is_empty() {
@@ -225,16 +317,26 @@ impl GreedyEngine {
                         }
                     }
 
+                    let rescued = if has_depend {
+                        depend_rescued_count(model, state, u, t)
+                    } else {
+                        0
+                    };
                     let is_better = match best_target {
                         None => true,
-                        Some(bt) => match cmp_dense_lex(&cur_score, &best_score) {
-                            Ordering::Less => true,
-                            Ordering::Greater => false,
-                            Ordering::Equal => model.target_names[t] < model.target_names[bt],
+                        Some(bt) => match rescued.cmp(&best_rescued) {
+                            Ordering::Greater => true,
+                            Ordering::Less => false,
+                            Ordering::Equal => match cmp_dense_lex(&cur_score, &best_score) {
+                                Ordering::Less => true,
+                                Ordering::Greater => false,
+                                Ordering::Equal => model.target_names[t] < model.target_names[bt],
+                            },
                         },
                     };
                     if is_better {
                         best_target = Some(t);
+                        best_rescued = rescued;
                         best_score.copy_from_slice(&cur_score);
                     }
 
@@ -257,14 +359,38 @@ impl GreedyEngine {
                     let split_opt = state.find_best_split(model, u);
                     let pick_split = match (best_target, &split_opt) {
                         (None, Some(_)) => true,
-                        (Some(_), Some((_, split_delta))) => {
-                            let split_score: Vec<f64> = state
-                                .separable_scores
-                                .iter()
-                                .zip(split_delta.iter())
-                                .map(|(&s, &d)| s + d)
-                                .collect();
-                            cmp_dense_lex(&split_score, &best_score) == Ordering::Less
+                        (Some(bt), Some((parts, split_delta))) => {
+                            let dep_cmp = if has_depend {
+                                state.place(model, u, bt);
+                                let miss_atom = unsatisfied_depend_count(model, state);
+                                state.unplace(model, u);
+                                state.place_split(model, u, parts.clone());
+                                let miss_split = unsatisfied_depend_count(model, state);
+                                if model.has_non_separable_goals {
+                                    state.evaluate_dense(model, &mut cur_score);
+                                }
+                                state.unplace_split(model, u);
+                                miss_split.cmp(&miss_atom)
+                            } else {
+                                if model.has_non_separable_goals {
+                                    state.place_split(model, u, parts.clone());
+                                    state.evaluate_dense(model, &mut cur_score);
+                                    state.unplace_split(model, u);
+                                }
+                                Ordering::Equal
+                            };
+                            if !model.has_non_separable_goals {
+                                for k in 0..num_tiers {
+                                    cur_score[k] = state.separable_scores[k] + split_delta[k];
+                                }
+                            }
+                            match dep_cmp {
+                                Ordering::Less => true,
+                                Ordering::Greater => false,
+                                Ordering::Equal => {
+                                    cmp_dense_lex(&cur_score, &best_score) == Ordering::Less
+                                }
+                            }
                         }
                         _ => false,
                     };
@@ -314,10 +440,17 @@ impl GreedyEngine {
                 let mut eval_target = |t: usize,
                                        state: &mut AssignmentState,
                                        best_target: &mut Option<usize>,
-                                       best_score: &mut [f64]| {
+                                       best_rescued: &mut usize,
+                                       best_score: &mut [f64],
+                                       hit_budget: &mut bool|
+                 -> bool {
+                    if max_evals.is_some_and(|me| evaluations >= me) {
+                        *hit_budget = true;
+                        return false;
+                    }
                     evaluations += 1;
                     if !state.fast_can_place(model, u, t) {
-                        return;
+                        return true;
                     }
                     if model.has_non_separable_goals {
                         state.place(model, u, t);
@@ -330,18 +463,29 @@ impl GreedyEngine {
                         }
                     }
 
+                    let rescued = if has_depend {
+                        depend_rescued_count(model, state, u, t)
+                    } else {
+                        0
+                    };
                     let is_better = match *best_target {
                         None => true,
-                        Some(bt) => match cmp_dense_lex(&cur_score, best_score) {
-                            Ordering::Less => true,
-                            Ordering::Greater => false,
-                            Ordering::Equal => t < bt,
+                        Some(bt) => match rescued.cmp(best_rescued) {
+                            Ordering::Greater => true,
+                            Ordering::Less => false,
+                            Ordering::Equal => match cmp_dense_lex(&cur_score, best_score) {
+                                Ordering::Less => true,
+                                Ordering::Greater => false,
+                                Ordering::Equal => t < bt,
+                            },
                         },
                     };
                     if is_better {
                         *best_target = Some(t);
+                        *best_rescued = rescued;
                         best_score.copy_from_slice(&cur_score);
                     }
+                    true
                 };
 
                 if use_window {
@@ -349,30 +493,80 @@ impl GreedyEngine {
                     if let Some(init_t) = model.initial_assignment[u]
                         && model.is_statically_eligible(u, init_t)
                     {
-                        eval_target(init_t, state, &mut best_target, &mut best_score);
+                        eval_target(
+                            init_t,
+                            state,
+                            &mut best_target,
+                            &mut best_rescued,
+                            &mut best_score,
+                            &mut hit_budget,
+                        );
                     }
                     for &(aff_t, _) in &model.unit_affinity_sparse[u] {
+                        if hit_budget {
+                            break;
+                        }
                         if model.is_statically_eligible(u, aff_t) {
-                            eval_target(aff_t, state, &mut best_target, &mut best_score);
+                            eval_target(
+                                aff_t,
+                                state,
+                                &mut best_target,
+                                &mut best_rescued,
+                                &mut best_score,
+                                &mut hit_budget,
+                            );
                         }
                     }
                     for k in 0..window_len {
+                        if hit_budget {
+                            break;
+                        }
                         let t = elig[(offset + k * stride) % elig.len()];
-                        eval_target(t, state, &mut best_target, &mut best_score);
+                        eval_target(
+                            t,
+                            state,
+                            &mut best_target,
+                            &mut best_rescued,
+                            &mut best_score,
+                            &mut hit_budget,
+                        );
                     }
-                    // If the sampled window was saturated, fall back to a linear scan to guarantee
-                    // Greedy never drops a unit when a feasible target exists.
-                    if best_target.is_none() {
+                    // If the sampled window was saturated (or missed a needed Depend provider
+                    // target), fall back to a linear scan to guarantee Greedy never drops a unit
+                    // or strands a pinned dependent when a feasible target exists.
+                    let need_depend_scan =
+                        has_depend && best_rescued == 0 && !state.depend_all_ok(model);
+                    if !hit_budget && (best_target.is_none() || need_depend_scan) {
                         for &t in elig {
-                            eval_target(t, state, &mut best_target, &mut best_score);
-                            if best_target.is_some() {
+                            if !eval_target(
+                                t,
+                                state,
+                                &mut best_target,
+                                &mut best_rescued,
+                                &mut best_score,
+                                &mut hit_budget,
+                            ) {
+                                break;
+                            }
+                            if (!need_depend_scan && best_target.is_some())
+                                || (need_depend_scan && best_rescued > 0)
+                            {
                                 break;
                             }
                         }
                     }
                 } else {
                     for &t in elig {
-                        eval_target(t, state, &mut best_target, &mut best_score);
+                        if !eval_target(
+                            t,
+                            state,
+                            &mut best_target,
+                            &mut best_rescued,
+                            &mut best_score,
+                            &mut hit_budget,
+                        ) {
+                            break;
+                        }
                     }
                 }
 
@@ -380,11 +574,38 @@ impl GreedyEngine {
                     let split_opt = state.find_best_split(model, u);
                     let pick_split = match (best_target, &split_opt) {
                         (None, Some(_)) => true,
-                        (Some(_), Some((_, split_delta))) => {
-                            for k in 0..num_tiers {
-                                cur_score[k] = state.separable_scores[k] + split_delta[k];
+                        (Some(bt), Some((parts, split_delta))) => {
+                            let dep_cmp = if has_depend {
+                                state.place(model, u, bt);
+                                let miss_atom = unsatisfied_depend_count(model, state);
+                                state.unplace(model, u);
+                                state.place_split(model, u, parts.clone());
+                                let miss_split = unsatisfied_depend_count(model, state);
+                                if model.has_non_separable_goals {
+                                    state.evaluate_dense(model, &mut cur_score);
+                                }
+                                state.unplace_split(model, u);
+                                miss_split.cmp(&miss_atom)
+                            } else {
+                                if model.has_non_separable_goals {
+                                    state.place_split(model, u, parts.clone());
+                                    state.evaluate_dense(model, &mut cur_score);
+                                    state.unplace_split(model, u);
+                                }
+                                Ordering::Equal
+                            };
+                            if !model.has_non_separable_goals {
+                                for k in 0..num_tiers {
+                                    cur_score[k] = state.separable_scores[k] + split_delta[k];
+                                }
                             }
-                            cmp_dense_lex(&cur_score, &best_score) == Ordering::Less
+                            match dep_cmp {
+                                Ordering::Less => true,
+                                Ordering::Greater => false,
+                                Ordering::Equal => {
+                                    cmp_dense_lex(&cur_score, &best_score) == Ordering::Less
+                                }
+                            }
                         }
                         _ => false,
                     };
@@ -397,9 +618,12 @@ impl GreedyEngine {
                     state.place(model, u, t);
                 }
             }
+            if hit_budget {
+                break;
+            }
         }
 
-        (evaluations, decisions)
+        (evaluations, decisions, hit_budget)
     }
 
     /// Three-phase churn-aware rebalance:
@@ -418,16 +642,35 @@ impl GreedyEngine {
         explain: bool,
         budget: Option<&Budget>,
         start: Option<Instant>,
-    ) -> (u64, Vec<UnitDecision>) {
+    ) -> (u64, Vec<UnitDecision>, bool) {
         let num_tiers = model.num_tiers();
         let mut evaluations: u64 = 0;
+        let mut hit_budget = false;
+        let max_evals = budget.and_then(|b| b.max_evaluations);
+        let max_dur = budget.and_then(|b| b.max_duration);
+        let time_expired = || -> bool {
+            matches!((max_dur, start), (Some(max_d), Some(t0)) if t0.elapsed() >= max_d)
+        };
+        let budget_exceeded = |evals: u64| -> bool {
+            if max_evals.is_some_and(|me| evals >= me) {
+                return true;
+            }
+            time_expired()
+        };
+        let has_depend = !model.depend_table_sizes.is_empty();
 
         let mut anchored: Vec<usize> = Vec::with_capacity(units.len());
         let mut repair: Vec<usize> = Vec::new();
         let mut pending: Vec<usize> = Vec::new();
 
         // Phase 1: Home-Anchor (0 moves spent).
-        for &u in &units {
+        for (idx, &u) in units.iter().enumerate() {
+            if max_evals.is_some_and(|me| evaluations >= me)
+                || ((idx == 0 || (idx & 255) == 0) && time_expired())
+            {
+                hit_budget = true;
+                break;
+            }
             if let Some(init_t) = model.initial_assignment[u] {
                 evaluations += 1;
                 if !model.drained[init_t]
@@ -446,9 +689,16 @@ impl GreedyEngine {
 
         // If Depend constraints exist, retry deferred home-anchors once now that providers placed
         // later in `units` are present on their home scopes (still 0 moves).
-        if !model.depend_table_sizes.is_empty() && !repair.is_empty() {
+        if !hit_budget && has_depend && !repair.is_empty() {
             let mut still_repair = Vec::with_capacity(repair.len());
-            for u in repair {
+            for (idx, u) in repair.into_iter().enumerate() {
+                if max_evals.is_some_and(|me| evaluations >= me)
+                    || ((idx & 255) == 0 && time_expired())
+                {
+                    hit_budget = true;
+                    still_repair.push(u);
+                    break;
+                }
                 if let Some(init_t) = model.initial_assignment[u]
                     && !model.drained[init_t]
                     && model.is_statically_eligible(u, init_t)
@@ -469,132 +719,203 @@ impl GreedyEngine {
         let mut cur_score = vec![0.0; num_tiers];
 
         // Phase 2: Feasibility Repair (`repair` first, then `pending`).
-        for (step, u) in repair.into_iter().chain(pending).enumerate() {
-            let mut best_target: Option<usize> = None;
-            let elig = model.eligible_targets_for(u);
-            let use_window = elig.len() > 512;
-            let window_len = if use_window { 128 } else { elig.len() };
-            let stride = if use_window {
-                (elig.len() / window_len).max(1)
-            } else {
-                1
-            };
-            let offset = if use_window {
-                (step * 17) % elig.len()
-            } else {
-                0
-            };
-
-            let mut eval_target = |t: usize,
-                                   state: &mut AssignmentState,
-                                   best_target: &mut Option<usize>,
-                                   best_score: &mut [f64]| {
-                evaluations += 1;
-                if !state.fast_can_place(model, u, t) {
-                    return;
-                }
-                if model.has_non_separable_goals {
-                    state.place(model, u, t);
-                    state.evaluate_dense(model, &mut cur_score);
-                    state.unplace(model, u);
-                } else {
-                    state.delta_place_separable(model, u, t, &mut cand_delta);
-                    for k in 0..num_tiers {
-                        cur_score[k] = state.separable_scores[k] + cand_delta[k];
-                    }
-                }
-                let is_better = match *best_target {
-                    None => true,
-                    Some(bt) => match cmp_dense_lex(&cur_score, best_score) {
-                        Ordering::Less => true,
-                        Ordering::Greater => false,
-                        Ordering::Equal => t < bt,
-                    },
-                };
-                if is_better {
-                    *best_target = Some(t);
-                    best_score.copy_from_slice(&cur_score);
-                }
-            };
-
-            if use_window {
-                if let Some(init_t) = model.initial_assignment[u]
-                    && model.is_statically_eligible(u, init_t)
+        if !hit_budget {
+            for (step, u) in repair.into_iter().chain(pending).enumerate() {
+                if max_evals.is_some_and(|me| evaluations >= me)
+                    || ((step == 0 || (step & 255) == 0) && time_expired())
                 {
-                    eval_target(init_t, state, &mut best_target, &mut best_score);
+                    hit_budget = true;
+                    break;
                 }
-                for &(aff_t, _) in &model.unit_affinity_sparse[u] {
-                    if model.is_statically_eligible(u, aff_t) {
-                        eval_target(aff_t, state, &mut best_target, &mut best_score);
+                let mut best_target: Option<usize> = None;
+                let mut best_rescued: usize = 0;
+                let elig = model.eligible_targets_for(u);
+                let use_window = elig.len() > 512;
+                let window_len = if use_window { 128 } else { elig.len() };
+                let stride = if use_window {
+                    (elig.len() / window_len).max(1)
+                } else {
+                    1
+                };
+                let offset = if use_window {
+                    (step * 17) % elig.len()
+                } else {
+                    0
+                };
+
+                let mut eval_target = |t: usize,
+                                       state: &mut AssignmentState,
+                                       best_target: &mut Option<usize>,
+                                       best_rescued: &mut usize,
+                                       best_score: &mut [f64],
+                                       hit_budget: &mut bool|
+                 -> bool {
+                    if max_evals.is_some_and(|me| evaluations >= me) {
+                        *hit_budget = true;
+                        return false;
                     }
-                }
-                for k in 0..window_len {
-                    let t = elig[(offset + k * stride) % elig.len()];
-                    eval_target(t, state, &mut best_target, &mut best_score);
-                }
-                if best_target.is_none() {
+                    evaluations += 1;
+                    if !state.fast_can_place(model, u, t) {
+                        return true;
+                    }
+                    if model.has_non_separable_goals {
+                        state.place(model, u, t);
+                        state.evaluate_dense(model, &mut cur_score);
+                        state.unplace(model, u);
+                    } else {
+                        state.delta_place_separable(model, u, t, &mut cand_delta);
+                        for k in 0..num_tiers {
+                            cur_score[k] = state.separable_scores[k] + cand_delta[k];
+                        }
+                    }
+                    let rescued = if has_depend {
+                        depend_rescued_count(model, state, u, t)
+                    } else {
+                        0
+                    };
+                    let is_better = match *best_target {
+                        None => true,
+                        Some(bt) => match rescued.cmp(best_rescued) {
+                            Ordering::Greater => true,
+                            Ordering::Less => false,
+                            Ordering::Equal => match cmp_dense_lex(&cur_score, best_score) {
+                                Ordering::Less => true,
+                                Ordering::Greater => false,
+                                Ordering::Equal => t < bt,
+                            },
+                        },
+                    };
+                    if is_better {
+                        *best_target = Some(t);
+                        *best_rescued = rescued;
+                        best_score.copy_from_slice(&cur_score);
+                    }
+                    true
+                };
+
+                if use_window {
+                    if let Some(init_t) = model.initial_assignment[u]
+                        && model.is_statically_eligible(u, init_t)
+                    {
+                        eval_target(
+                            init_t,
+                            state,
+                            &mut best_target,
+                            &mut best_rescued,
+                            &mut best_score,
+                            &mut hit_budget,
+                        );
+                    }
+                    for &(aff_t, _) in &model.unit_affinity_sparse[u] {
+                        if hit_budget {
+                            break;
+                        }
+                        if model.is_statically_eligible(u, aff_t) {
+                            eval_target(
+                                aff_t,
+                                state,
+                                &mut best_target,
+                                &mut best_rescued,
+                                &mut best_score,
+                                &mut hit_budget,
+                            );
+                        }
+                    }
+                    for k in 0..window_len {
+                        if hit_budget {
+                            break;
+                        }
+                        let t = elig[(offset + k * stride) % elig.len()];
+                        eval_target(
+                            t,
+                            state,
+                            &mut best_target,
+                            &mut best_rescued,
+                            &mut best_score,
+                            &mut hit_budget,
+                        );
+                    }
+                    let need_depend_scan =
+                        has_depend && best_rescued == 0 && !state.depend_all_ok(model);
+                    if !hit_budget && (best_target.is_none() || need_depend_scan) {
+                        for &t in elig {
+                            if !eval_target(
+                                t,
+                                state,
+                                &mut best_target,
+                                &mut best_rescued,
+                                &mut best_score,
+                                &mut hit_budget,
+                            ) {
+                                break;
+                            }
+                            if (!need_depend_scan && best_target.is_some())
+                                || (need_depend_scan && best_rescued > 0)
+                            {
+                                break;
+                            }
+                        }
+                    }
+                } else {
                     for &t in elig {
-                        eval_target(t, state, &mut best_target, &mut best_score);
-                        if best_target.is_some() {
+                        if !eval_target(
+                            t,
+                            state,
+                            &mut best_target,
+                            &mut best_rescued,
+                            &mut best_score,
+                            &mut hit_budget,
+                        ) {
                             break;
                         }
                     }
                 }
-            } else {
-                for &t in elig {
-                    eval_target(t, state, &mut best_target, &mut best_score);
-                }
-            }
 
-            if model.splittable[u] {
-                evaluations += 1;
-                let split_opt = state.find_best_split(model, u);
-                let pick_split = match (best_target, &split_opt) {
-                    (None, Some(_)) => true,
-                    (Some(_), Some((parts, split_delta))) => {
-                        if model.has_non_separable_goals {
-                            state.place_split(model, u, parts.clone());
-                            state.evaluate_dense(model, &mut cur_score);
-                            state.unplace_split(model, u);
-                        } else {
-                            for k in 0..num_tiers {
-                                cur_score[k] = state.separable_scores[k] + split_delta[k];
+                if model.splittable[u] {
+                    evaluations += 1;
+                    let split_opt = state.find_best_split(model, u);
+                    let pick_split = match (best_target, &split_opt) {
+                        (None, Some(_)) => true,
+                        (Some(_), Some((parts, split_delta))) => {
+                            if model.has_non_separable_goals {
+                                state.place_split(model, u, parts.clone());
+                                state.evaluate_dense(model, &mut cur_score);
+                                state.unplace_split(model, u);
+                            } else {
+                                for k in 0..num_tiers {
+                                    cur_score[k] = state.separable_scores[k] + split_delta[k];
+                                }
                             }
+                            cmp_dense_lex(&cur_score, &best_score) == Ordering::Less
                         }
-                        cmp_dense_lex(&cur_score, &best_score) == Ordering::Less
+                        _ => false,
+                    };
+                    if pick_split && let Some((parts, _)) = split_opt {
+                        state.place_split(model, u, parts);
+                    } else if let Some(t) = best_target {
+                        state.place(model, u, t);
                     }
-                    _ => false,
-                };
-                if pick_split && let Some((parts, _)) = split_opt {
-                    state.place_split(model, u, parts);
                 } else if let Some(t) = best_target {
                     state.place(model, u, t);
                 }
-            } else if let Some(t) = best_target {
-                state.place(model, u, t);
+
+                if hit_budget {
+                    break;
+                }
             }
         }
 
         // Phase 3: Global Benefit-Ranked Move Selection via Lazy Max-Heap.
-        let budget_exceeded = |evals: u64| -> bool {
-            if let Some(b) = budget {
-                if let Some(max_e) = b.max_evaluations
-                    && evals >= max_e
-                {
-                    return true;
-                }
-                if let (Some(max_d), Some(t0)) = (b.max_duration, start)
-                    && t0.elapsed() >= max_d
-                {
-                    return true;
-                }
-            }
-            false
-        };
-
-        if !anchored.is_empty()
+        if !hit_budget
+            && !anchored.is_empty()
             && !churn_globally_exhausted(model, state)
-            && !budget_exceeded(evaluations)
+            && budget_exceeded(evaluations)
+        {
+            hit_budget = true;
+        }
+        if !hit_budget
+            && !anchored.is_empty()
+            && !churn_globally_exhausted(model, state)
         {
             let mut before_score = vec![0.0; num_tiers];
             let mut move_delta = vec![0.0; num_tiers];
@@ -767,7 +1088,10 @@ impl GreedyEngine {
 
             // Initial global ranking pass over all anchored units.
             for (idx, &u) in anchored.iter().enumerate() {
-                if (idx & 63) == 0 && budget_exceeded(evaluations) {
+                if (idx == 0 || (idx & 63) == 0 || max_evals.is_some())
+                    && budget_exceeded(evaluations)
+                {
+                    hit_budget = true;
                     break;
                 }
                 let Some(cur_t) = state.unit_to_target[u] else {
@@ -790,10 +1114,11 @@ impl GreedyEngine {
             // re-evaluations when many identical units share a hot target.
             let max_revals_per_commit: usize = if model.has_splittable_units { 8 } else { 24 };
 
-            while !churn_globally_exhausted(model, state)
-                && !heap.is_empty()
-                && !budget_exceeded(evaluations)
-            {
+            while !churn_globally_exhausted(model, state) && !heap.is_empty() {
+                if budget_exceeded(evaluations) {
+                    hit_budget = true;
+                    break;
+                }
                 let mut best_fresh: Option<RankedMove> = None;
                 let mut revals = 0usize;
 
@@ -834,6 +1159,7 @@ impl GreedyEngine {
                     }
 
                     if budget_exceeded(evaluations) {
+                        hit_budget = true;
                         heap.push(entry);
                         break;
                     }
@@ -918,7 +1244,7 @@ impl GreedyEngine {
             Vec::new()
         };
 
-        (evaluations, decisions)
+        (evaluations, decisions, hit_budget)
     }
 }
 
@@ -935,8 +1261,14 @@ impl Solver for GreedyEngine {
         let first_u = units.first().copied();
         let explain = budget.should_explain(model);
 
-        let (evaluations, decisions) =
-            Self::seed_state_with_budget(model, &mut state, units, explain, Some(&budget), Some(start));
+        let (evaluations, decisions, hit_budget) = Self::seed_state_with_budget(
+            model,
+            &mut state,
+            units,
+            explain,
+            Some(&budget),
+            Some(start),
+        );
 
         let mut assignments = BTreeMap::new();
         for (u, assigned) in state.unit_to_target.iter().enumerate() {
@@ -958,14 +1290,16 @@ impl Solver for GreedyEngine {
             );
         }
 
-        let proved_optimal = match first_u {
-            None => true,
-            Some(u) => {
-                unit_count == 1
-                    && !model.splittable[u]
-                    && model.eligible_targets_for(u).len() <= 256
-            }
-        };
+        let proved_optimal = !hit_budget
+            && match first_u {
+                None => true,
+                Some(u) => {
+                    unit_count == 1
+                        && !model.splittable[u]
+                        && model.eligible_targets_for(u).len() <= 512
+                        && !(model.damping_min_improvement > 0.0 && model.num_tiers() > 1)
+                }
+            };
 
         let stats = SolveStats {
             engine: self.name().to_string(),
@@ -1362,6 +1696,134 @@ mod tests {
                 sol.objective.tiers.get(&1).copied().unwrap_or(0.0),
             );
             prev_score = Some(sol.objective.clone());
+        }
+    }
+
+    fn cpu_cap_spec() -> ConstraintSpec {
+        ConstraintSpec::Capacity {
+            resource: "cpu".to_string(),
+            max_utilization: Some(1.0),
+            max_absolute: None,
+            scope: None,
+            transient: false,
+        }
+    }
+
+    #[test]
+    fn greedy_budget_expiry_never_reports_optimal_on_single_unit_max_churn() {
+        let problem = Problem::builder()
+            .mode(SolveMode::Rebalance)
+            .target("t0")
+            .capacity([("cpu", 10.0)])
+            .done()
+            .target("t1")
+            .capacity([("cpu", 10.0)])
+            .done()
+            .unit("u0")
+            .demand([("cpu", 2.0)])
+            .assigned("t0")
+            .prefer_target("t1", 50.0)
+            .done()
+            .constraint(cpu_cap_spec())
+            .constraint(ConstraintSpec::MaxChurn {
+                max_total_moves: Some(1),
+                max_moves_per_target: None,
+                max_moved_resource: None,
+            })
+            .goal(GoalSpec {
+                priority: 0,
+                weight: 1.0,
+                kind: GoalKind::Affinity,
+            })
+            .build();
+
+        let tight = Budget {
+            max_evaluations: Some(1),
+            ..Budget::default()
+        };
+        let sol = GreedyEngine.solve(&problem, tight).expect("solve");
+        assert_ne!(
+            sol.status,
+            SolveStatus::Optimal,
+            "budget-expired 1-unit MaxChurn run must NOT claim Optimal"
+        );
+    }
+
+    #[test]
+    fn greedy_rescues_pinned_depend_provider() {
+        let problem = Problem::builder()
+            .mode(SolveMode::PlacePending)
+            .target("t_a")
+            .capacity([("cpu", 10.0)])
+            .scope("zone", "a")
+            .done()
+            .target("t_b")
+            .capacity([("cpu", 10.0)])
+            .scope("zone", "b")
+            .done()
+            .unit("app_pinned")
+            .demand([("cpu", 2.0)])
+            .group("role", "app")
+            .assigned("t_a")
+            .pinned(true)
+            .done()
+            .unit("db_movable")
+            .demand([("cpu", 2.0)])
+            .group("role", "db")
+            .prefer_target("t_b", 100.0)
+            .done()
+            .constraint(cpu_cap_spec())
+            .constraint(ConstraintSpec::Depend {
+                group: "role".to_string(),
+                scope: "zone".to_string(),
+                dependencies: vec![("app".to_string(), "db".to_string())],
+            })
+            .goal(GoalSpec {
+                priority: 0,
+                weight: 1.0,
+                kind: GoalKind::Affinity,
+            })
+            .build();
+
+        let sol = GreedyEngine.solve(&problem, Budget::default()).expect("solve");
+        assert!(
+            sol.violations.is_empty(),
+            "Greedy must rescue pinned Depend provider: violations={:?}",
+            sol.violations
+        );
+        assert_eq!(sol.assignments.get("db_movable").map(String::as_str), Some("t_a"));
+    }
+
+    #[test]
+    fn greedy_splittable_non_separable_compares_full_objective() {
+        // Non-separable goal `Balance::Max`: splitting a unit across two empty 10-cpu targets
+        // yields max util 0.4 instead of atomic 0.8 (whereas separable score is 0.0 for both).
+        let problem = Problem::builder()
+            .mode(SolveMode::PlacePending)
+            .target("t0")
+            .capacity([("cpu", 10.0)])
+            .done()
+            .target("t1")
+            .capacity([("cpu", 10.0)])
+            .done()
+            .unit("u0")
+            .demand([("cpu", 8.0)])
+            .splittable(true)
+            .done()
+            .constraint(cpu_cap_spec())
+            .goal(GoalSpec::balance("cpu", BalanceFormula::Max).priority(0))
+            .build();
+
+        for explain in [false, true] {
+            let sol = GreedyEngine
+                .solve(&problem, Budget::default().with_explanations(explain))
+                .expect("solve");
+            assert!(sol.violations.is_empty(), "violations={:?}", sol.violations);
+            assert!(
+                sol.objective.tiers.get(&0).copied().unwrap_or(1.0) <= 0.55,
+                "explain={explain}: expected split to reduce Balance::Max peak, got {:?}",
+                sol.objective
+            );
         }
     }
 }

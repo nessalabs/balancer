@@ -39,6 +39,7 @@ enum ScenarioArg {
     DeviceDrain,
     ConsistentDamped,
     Random,
+    Constrained,
 }
 
 impl From<ScenarioArg> for ScenarioKind {
@@ -51,6 +52,7 @@ impl From<ScenarioArg> for ScenarioKind {
             ScenarioArg::DeviceDrain => ScenarioKind::DeviceDrain,
             ScenarioArg::ConsistentDamped => ScenarioKind::ConsistentDamped,
             ScenarioArg::Random => ScenarioKind::Random,
+            ScenarioArg::Constrained => ScenarioKind::Constrained,
         }
     }
 }
@@ -84,13 +86,13 @@ enum Commands {
         /// Scenario preset to generate.
         #[arg(value_enum)]
         scenario: ScenarioArg,
-        /// PRNG seed (used by `random`).
+        /// PRNG seed (used by `random` and `constrained`).
         #[arg(long, default_value_t = 42)]
         seed: u64,
-        /// Number of targets (used by `random`).
+        /// Number of targets (used by `random` and `constrained`).
         #[arg(long, default_value_t = 5)]
         targets: usize,
-        /// Number of units (used by `random`).
+        /// Number of units (used by `random` and `constrained`).
         #[arg(long, default_value_t = 8)]
         units: usize,
         /// Solve the generated scenario immediately instead of printing YAML.
@@ -111,6 +113,9 @@ enum Commands {
         /// Include 500,000 units x 5,000 targets + continual Session arrival benchmark.
         #[arg(long)]
         large: bool,
+        /// Run all scales using the constrained 2D non-collinear generator (Affinity + Quota + Spread at ~90% util).
+        #[arg(long)]
+        constrained: bool,
         /// Number of POP shards for parallel solving.
         #[arg(long, default_value_t = 8)]
         shards: usize,
@@ -390,18 +395,61 @@ fn main() -> ExitCode {
         Commands::Bench {
             seed,
             large,
+            constrained,
             shards,
         } => {
             println!(
-                "{:<16} {:<14} {:>10} {:>10} {:>10} {:>10} {:>8}",
-                "scale (N x M)", "engine", "compile_ms", "solve_ms", "placed", "evals", "status"
+                "{:<22} {:<14} {:>10} {:>10} {:>10} {:>8} {:>10} {:>8}  obj",
+                "scale (N x M)",
+                "engine",
+                "compile_ms",
+                "solver_ms",
+                "wall_ms",
+                "placed",
+                "evals",
+                "status"
             );
-            let mut scales = vec![(500, 64), (10_000, 500), (100_000, 2_000)];
-            if large {
-                scales.push((500_000, 5_000));
-            }
-            for (n_units, n_targets) in scales {
-                let problem = scenarios::random_fleet(seed, n_targets, n_units);
+            let mut runs: Vec<(String, usize, usize, bool)> = if constrained {
+                let mut v = vec![
+                    ("500 x 64 [2d]".to_string(), 500, 64, true),
+                    ("10000 x 500 [2d]".to_string(), 10_000, 500, true),
+                    ("100000 x 2000 [2d]".to_string(), 100_000, 2_000, true),
+                ];
+                if large {
+                    v.push(("500000 x 5000 [2d]".to_string(), 500_000, 5_000, true));
+                }
+                v
+            } else {
+                let mut v = vec![
+                    ("500 x 64".to_string(), 500, 64, false),
+                    ("500 x 64 [2d]".to_string(), 500, 64, true),
+                    ("10000 x 500".to_string(), 10_000, 500, false),
+                    ("100000 x 2000".to_string(), 100_000, 2_000, false),
+                ];
+                if large {
+                    v.push(("500000 x 5000".to_string(), 500_000, 5_000, false));
+                }
+                v
+            };
+
+            let format_obj = |obj: &balancer::TieredScore| -> String {
+                if obj.tiers.is_empty() {
+                    "-".to_string()
+                } else {
+                    obj.tiers
+                        .iter()
+                        .map(|(p, v)| format!("t{p}={v:.1}"))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                }
+            };
+
+            for (label, n_units, n_targets, is_constrained) in runs.drain(..) {
+                let problem = if is_constrained {
+                    scenarios::constrained_fleet(seed, n_targets, n_units)
+                } else {
+                    scenarios::random_fleet(seed, n_targets, n_units)
+                };
                 let t0 = Instant::now();
                 let model = match CompiledModel::compile(problem) {
                     Ok(m) => m,
@@ -419,6 +467,7 @@ fn main() -> ExitCode {
                     ("pop", EngineArg::Pop),
                 ] {
                     let budget = Budget::millis(5000).with_explanations(false);
+                    let t_wall = Instant::now();
                     let sol = match engine {
                         EngineArg::Greedy => GreedyEngine.solve_compiled(&model, budget).unwrap(),
                         EngineArg::LocalSearch => {
@@ -432,15 +481,18 @@ fn main() -> ExitCode {
                             .unwrap(),
                         EngineArg::Exhaustive => unreachable!(),
                     };
+                    let wall_ms = t_wall.elapsed().as_secs_f64() * 1000.0;
                     println!(
-                        "{:<16} {:<14} {:>10.2} {:>10.2} {:>10} {:>10} {:>8}",
-                        format!("{n_units} x {n_targets}"),
+                        "{:<22} {:<14} {:>10.2} {:>10.2} {:>10.2} {:>8} {:>10} {:>8}  {}",
+                        label,
                         name,
                         compile_ms,
                         sol.stats.elapsed_micros as f64 / 1000.0,
+                        wall_ms,
                         sol.assignments.len(),
                         sol.stats.evaluations,
                         format!("{:?}", sol.status),
+                        format_obj(&sol.objective),
                     );
                     if name == "greedy" {
                         last_assignments = sol.assignments;
@@ -453,6 +505,7 @@ fn main() -> ExitCode {
                 let mut arrival_spec = UnitSpec::default();
                 arrival_spec.demand.insert("cpu".to_string(), 1.0);
                 arrival_spec.demand.insert("ram_gb".to_string(), 2.0);
+                let evals_before = session.total_evaluations();
                 let t_live = Instant::now();
                 let mut placed_live = 0usize;
                 for i in 0..100 {
@@ -464,15 +517,17 @@ fn main() -> ExitCode {
                     }
                 }
                 let live_us = t_live.elapsed().as_micros();
+                let live_evals = session.total_evaluations() - evals_before;
                 println!(
-                    "{:<16} {:<14} {:>10} {:>10.3} {:>10} {:>10} {:>8}",
-                    format!("{n_units} x {n_targets}"),
+                    "{:<22} {:<14} {:>10} {:>10} {:>10.3} {:>8} {:>10} {:>8}  -",
+                    label,
                     "session(+100)",
+                    "-",
                     "-",
                     live_us as f64 / 1000.0,
                     placed_live,
-                    100 * 128,
-                    "Live"
+                    live_evals,
+                    "Live",
                 );
             }
             ExitCode::SUCCESS
@@ -544,6 +599,8 @@ fn main() -> ExitCode {
             );
             let mut total_inst = 0usize;
             let mut feasible_count = 0usize;
+            let mut known_bks_count = 0usize;
+            let mut known_bks_feas = 0usize;
             let mut exact_hits = 0usize;
             let mut gap_sum = 0.0_f64;
             let mut total_ms = 0.0_f64;
@@ -580,25 +637,38 @@ fn main() -> ExitCode {
                     let ms = t0.elapsed().as_secs_f64() * 1000.0;
                     total_ms += ms;
                     let (feas, placed, obj) = inst.evaluate_solution(&sol);
-                    let opt = inst.exact_optimum.unwrap_or(obj);
-                    let gap_pct = if feas && opt > 0 {
-                        if maximize {
-                            ((opt - obj) as f64 / opt as f64) * 100.0
-                        } else {
-                            ((obj - opt) as f64 / opt as f64) * 100.0
-                        }
-                    } else {
-                        100.0
-                    };
                     if feas {
                         feasible_count += 1;
-                        gap_sum += gap_pct;
-                        if (maximize && obj >= opt) || (!maximize && obj <= opt) {
-                            exact_hits += 1;
-                        }
                     }
+                    let (bks_str, gap_str) = match inst.exact_optimum {
+                        Some(opt) => {
+                            known_bks_count += 1;
+                            if feas {
+                                let gap_pct = if opt != 0 {
+                                    if maximize {
+                                        ((opt - obj) as f64 / opt.abs() as f64) * 100.0
+                                    } else {
+                                        ((obj - opt) as f64 / opt.abs() as f64) * 100.0
+                                    }
+                                } else if obj == 0 {
+                                    0.0
+                                } else {
+                                    100.0
+                                };
+                                known_bks_feas += 1;
+                                gap_sum += gap_pct;
+                                if (maximize && obj >= opt) || (!maximize && obj <= opt) {
+                                    exact_hits += 1;
+                                }
+                                (opt.to_string(), format!("{gap_pct:.2}%"))
+                            } else {
+                                (opt.to_string(), "infeas".to_string())
+                            }
+                        }
+                        None => ("n/a".to_string(), "n/a".to_string()),
+                    };
                     println!(
-                        "{:<10} {:>3}x{:<3} {:>7} {:>7} {:>8} {:>8.2}% {:>9.2}",
+                        "{:<10} {:>3}x{:<3} {:>7} {:>7} {:>8} {:>9} {:>9.2}",
                         inst.name,
                         inst.num_agents,
                         inst.num_jobs,
@@ -608,20 +678,26 @@ fn main() -> ExitCode {
                             format!("{placed}/{}", inst.num_jobs)
                         },
                         obj,
-                        opt,
-                        gap_pct,
+                        bks_str,
+                        gap_str,
                         ms
                     );
                 }
             }
-            let avg_gap = if feasible_count > 0 {
-                gap_sum / feasible_count as f64
+            if known_bks_count > 0 {
+                let avg_gap_str = if known_bks_feas > 0 {
+                    format!("{:.3}%", gap_sum / known_bks_feas as f64)
+                } else {
+                    "n/a".to_string()
+                };
+                println!(
+                    "\nSUMMARY: {feasible_count}/{total_inst} feasible | {exact_hits}/{known_bks_count} MATCHED/BEAT BKS | avg gap (feasible w/ BKS) = {avg_gap_str} | total time = {total_ms:.1} ms"
+                );
             } else {
-                100.0
-            };
-            println!(
-                "\nSUMMARY: {feasible_count}/{total_inst} feasible | {exact_hits}/{total_inst} MATCHED/BEAT BKS | avg gap (feasible) = {avg_gap:.3}% | total time = {total_ms:.1} ms"
-            );
+                println!(
+                    "\nSUMMARY: {feasible_count}/{total_inst} feasible | BKS = n/a | avg gap = n/a | total time = {total_ms:.1} ms"
+                );
+            }
             ExitCode::SUCCESS
         }
         Commands::Binpack {
@@ -630,28 +706,65 @@ fn main() -> ExitCode {
             engine,
             timeout_ms,
         } => {
-            let files: Vec<&str> = match suite.as_str() {
-                "uniform" => vec!["binpack1", "binpack2", "binpack3", "binpack4"],
-                "triplets" => vec!["binpack5", "binpack6", "binpack7", "binpack8"],
-                _ => vec![
-                    "binpack1", "binpack2", "binpack3", "binpack4", "binpack5", "binpack6",
-                    "binpack7", "binpack8",
-                ],
+            let mut file_paths: Vec<(String, PathBuf)> = match suite.as_str() {
+                "uniform" => ["binpack1", "binpack2", "binpack3", "binpack4"]
+                    .iter()
+                    .map(|s| ((*s).to_string(), dir.join(format!("{s}.txt"))))
+                    .collect(),
+                "triplets" => ["binpack5", "binpack6", "binpack7", "binpack8"]
+                    .iter()
+                    .map(|s| ((*s).to_string(), dir.join(format!("{s}.txt"))))
+                    .collect(),
+                _ => {
+                    let standard: Vec<(String, PathBuf)> = [
+                        "binpack1", "binpack2", "binpack3", "binpack4", "binpack5", "binpack6",
+                        "binpack7", "binpack8",
+                    ]
+                    .iter()
+                    .map(|s| ((*s).to_string(), dir.join(format!("{s}.txt"))))
+                    .collect();
+                    if standard.iter().any(|(_, p)| p.exists()) {
+                        standard
+                    } else {
+                        let mut scanned: Vec<PathBuf> = match fs::read_dir(&dir) {
+                            Ok(entries) => entries
+                                .filter_map(|e| e.ok().map(|x| x.path()))
+                                .filter(|p| p.is_file())
+                                .collect(),
+                            Err(e) => {
+                                eprintln!("failed to read {}: {e}", dir.display());
+                                return ExitCode::FAILURE;
+                            }
+                        };
+                        scanned.sort();
+                        scanned
+                            .into_iter()
+                            .map(|p| {
+                                let stem = p
+                                    .file_stem()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("bpp")
+                                    .to_string();
+                                (stem, p)
+                            })
+                            .collect()
+                    }
+                }
             };
             println!(
-                "{:<10} {:>6} {:>7} {:>6} {:>6} {:>7} {:>9}",
-                "File", "Insts", "Feas", "Exact", "Avg+B", "Gap%", "Time(ms)"
+                "{:<16} {:>6} {:>7} {:>7} {:>6} {:>7} {:>9}",
+                "File", "Insts", "Feas", "<=BKS", "Avg+B", "Gap%", "Time(ms)"
             );
             let mut grand_total = 0usize;
             let mut grand_feas = 0usize;
-            let mut grand_exact = 0usize;
+            let mut grand_with_bks = 0usize;
+            let mut grand_bks_hits = 0usize;
             let mut grand_extra_bins = 0usize;
             let mut grand_opt_bins = 0usize;
             let mut grand_ms = 0.0_f64;
 
-            for stem in files {
-                let path = dir.join(format!("{stem}.txt"));
-                let instances = match balancer::binpack::parse_orlib_binpack_file(&path) {
+            for (stem, path) in file_paths.drain(..) {
+                let instances = match balancer::binpack::parse_binpack_file(&path) {
                     Ok(v) => v,
                     Err(e) => {
                         eprintln!("skipping {}: {e}", path.display());
@@ -659,7 +772,8 @@ fn main() -> ExitCode {
                     }
                 };
                 let mut f_feas = 0usize;
-                let mut f_exact = 0usize;
+                let mut f_with_bks = 0usize;
+                let mut f_bks_hits = 0usize;
                 let mut f_extra = 0usize;
                 let mut f_opt = 0usize;
                 let mut f_ms = 0.0_f64;
@@ -679,44 +793,51 @@ fn main() -> ExitCode {
                     let (ok, bins) = inst.evaluate_solution(&sol);
                     if ok {
                         f_feas += 1;
-                        f_opt += inst.best_known_bins;
-                        if bins <= inst.best_known_bins {
-                            f_exact += 1;
-                        } else {
-                            f_extra += bins - inst.best_known_bins;
+                        if inst.best_known_bins > 0 {
+                            f_with_bks += 1;
+                            f_opt += inst.best_known_bins;
+                            if bins <= inst.best_known_bins {
+                                f_bks_hits += 1;
+                            } else {
+                                f_extra += bins - inst.best_known_bins;
+                            }
                         }
                     }
                 }
                 let n = instances.len();
                 grand_total += n;
                 grand_feas += f_feas;
-                grand_exact += f_exact;
+                grand_with_bks += f_with_bks;
+                grand_bks_hits += f_bks_hits;
                 grand_extra_bins += f_extra;
                 grand_opt_bins += f_opt;
                 grand_ms += f_ms;
-                let avg_extra = if f_feas > 0 {
-                    f_extra as f64 / f_feas as f64
+                let (bks_col, avg_col, gap_col) = if f_with_bks > 0 {
+                    let avg_extra = f_extra as f64 / f_with_bks as f64;
+                    let gap_pct = 100.0 * (f_extra as f64) / (f_opt as f64);
+                    (
+                        format!("{f_bks_hits}/{f_with_bks}"),
+                        format!("{avg_extra:.2}"),
+                        format!("{gap_pct:.2}%"),
+                    )
                 } else {
-                    0.0
-                };
-                let gap_pct = if f_opt > 0 {
-                    100.0 * (f_extra as f64) / (f_opt as f64)
-                } else {
-                    0.0
+                    ("n/a".to_string(), "n/a".to_string(), "n/a".to_string())
                 };
                 println!(
-                    "{:<10} {:>6} {:>4}/{:<2} {:>3}/{:<2} {:>6.2} {:>6.2}% {:>9.1}",
-                    stem, n, f_feas, n, f_exact, n, avg_extra, gap_pct, f_ms
+                    "{:<16} {:>6} {:>4}/{:<2} {:>7} {:>6} {:>7} {:>9.1}",
+                    stem, n, f_feas, n, bks_col, avg_col, gap_col, f_ms
                 );
             }
-            let grand_gap = if grand_opt_bins > 0 {
-                100.0 * (grand_extra_bins as f64) / (grand_opt_bins as f64)
+            if grand_with_bks > 0 {
+                let grand_gap = 100.0 * (grand_extra_bins as f64) / (grand_opt_bins as f64);
+                println!(
+                    "\nSUMMARY: {grand_feas}/{grand_total} feasible | {grand_bks_hits}/{grand_with_bks} MATCHED/BEAT BKS | total extra bins = +{grand_extra_bins} ({grand_gap:.3}% gap) | total time = {grand_ms:.1} ms"
+                );
             } else {
-                0.0
-            };
-            println!(
-                "\nSUMMARY: {grand_feas}/{grand_total} feasible | {grand_exact}/{grand_total} EXACT OPTIMA | total extra bins = +{grand_extra_bins} ({grand_gap:.3}% gap) | total time = {grand_ms:.1} ms"
-            );
+                println!(
+                    "\nSUMMARY: {grand_feas}/{grand_total} feasible | BKS = n/a | total time = {grand_ms:.1} ms"
+                );
+            }
             ExitCode::SUCCESS
         }
         Commands::Sscflp {
@@ -741,6 +862,7 @@ fn main() -> ExitCode {
             );
             let mut total = 0usize;
             let mut feasible = 0usize;
+            let mut total_cost = 0.0_f64;
             let mut total_ms = 0.0_f64;
             for path in files {
                 let inst = match balancer::sscflp::parse_sscflp_file(&path) {
@@ -765,6 +887,7 @@ fn main() -> ExitCode {
                 match inst.verify_and_cost(&sol) {
                     Ok((cost, open)) => {
                         feasible += 1;
+                        total_cost += cost;
                         println!(
                             "{:<16} {:>4} {:>5} {:>12.2} {:>6} {:>9.1} {:>8}",
                             inst.name,
@@ -792,7 +915,7 @@ fn main() -> ExitCode {
                 }
             }
             println!(
-                "\nSUMMARY: {feasible}/{total} VALID | total time = {total_ms:.1} ms"
+                "\nSUMMARY: {feasible}/{total} VALID | total_cost = {total_cost:.2} | total time = {total_ms:.1} ms"
             );
             ExitCode::SUCCESS
         }

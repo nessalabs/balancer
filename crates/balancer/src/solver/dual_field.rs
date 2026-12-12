@@ -28,12 +28,18 @@ pub(crate) struct DualField {
     pub target_marginal: Vec<f64>,
     /// Per-target capacity shadow price $\lambda_i^* \ge 0$ (length `model.num_targets()`).
     pub target_shadow_price: Vec<f64>,
+    /// Tier weight applied to `Affinity` in the dual subproblem.
+    pub aff_weight: f64,
+    /// Per-resource surrogate weights $\alpha_k$ matching `target_shadow_price`'s denominator.
+    pub resource_weights: Vec<f64>,
     /// Per-movable-unit dual price $\pi_j^*$ (indexed by `0..movable.len()`).
     #[allow(dead_code)]
     pub unit_dual: Vec<f64>,
     /// Certified unsmoothed fractional-knapsack Lagrangian lower bound.
+    /// `Some(lb)` only for 1D capacity (`nr == 1`) where the 1-pass fractional knapsack is an
+    /// exact LP relaxation upper bound; `None` for multi-dimensional (`nr > 1`) problems.
     #[allow(dead_code)]
-    pub certified_lb: f64,
+    pub certified_lb: Option<f64>,
 }
 
 /// A single 0-1 feasible column $(i, S_r, C_r)$ in the restricted facility-simplex master.
@@ -54,19 +60,20 @@ pub(crate) fn is_eligible_for_dual_field(model: &CompiledModel, movable: &[usize
     if model.has_splittable_units {
         return false;
     }
-    if model.has_fixed_cost_goal {
-        return true;
-    }
-    // Pure-capacity Affinity (e.g. GAP): Affinity is in tier 0, no Balance/Spread/PeakQuota/Pack
-    // goals competing, and only simple non-scoped Capacity/Drain constraints.
-    let has_tier0_affinity = model
-        .goals
-        .iter()
-        .any(|g| g.tier_idx == 0 && g.weight > 0.0 && matches!(g.kind, CompiledGoalKind::Affinity));
-    if !has_tier0_affinity {
+    // Tier 0 must contain at least one positive-weight FixedCost or Affinity goal, and no other
+    // competing goal kinds in tier 0.
+    let has_tier0_fc_or_aff = model.goals.iter().any(|g| {
+        g.tier_idx == 0
+            && g.weight > 0.0
+            && matches!(
+                g.kind,
+                CompiledGoalKind::FixedCost | CompiledGoalKind::Affinity
+            )
+    });
+    if !has_tier0_fc_or_aff {
         return false;
     }
-    let only_affinity_tier0 = model.goals.iter().all(|g| {
+    let only_fc_aff_tier0 = model.goals.iter().all(|g| {
         g.tier_idx != 0
             || g.weight <= 0.0
             || matches!(
@@ -74,18 +81,30 @@ pub(crate) fn is_eligible_for_dual_field(model: &CompiledModel, movable: &[usize
                 CompiledGoalKind::Affinity | CompiledGoalKind::FixedCost
             )
     });
-    let simple_constraints = !model.has_hard_quotas
+    if !only_fc_aff_tier0 {
+        return false;
+    }
+    if model.has_fixed_cost_goal
+        && (0..t).any(|i| !model.drained[i] && model.target_fixed_cost[i] < 0.0)
+    {
+        return false;
+    }
+    // Require simple unscoped, non-transient Capacity / Drain constraints only.
+    !model.has_hard_quotas
         && !model.has_scoped_capacity
         && model.depend_table_sizes.is_empty()
         && model.distinct_group_table_sizes.is_empty()
         && model.colocate_table_sizes.is_empty()
         && model.churn_constraints.is_empty()
         && model.constraints.iter().all(|c| match c {
-            CompiledConstraint::Capacity { scope_key, .. } => scope_key.is_none(),
+            CompiledConstraint::Capacity {
+                scope_key,
+                transient,
+                ..
+            } => scope_key.is_none() && !transient,
             CompiledConstraint::Drain { .. } => true,
             _ => false,
-        });
-    only_affinity_tier0 && simple_constraints
+        })
 }
 
 /// Computes the online Proximal-Entropic Dual Field in a few milliseconds (hard-capped by
@@ -166,12 +185,22 @@ pub(crate) fn compute_dual_field(
             }
         }
     }
-    // Subtract non-movable placed units from residual capacity.
+    // Subtract non-movable placed units from residual capacity and mark targets already opened
+    // by non-movable/pinned units (their fixed cost is already sunk).
+    let mut target_already_open = vec![false; num_t];
+    let mut sunk_cost = 0.0_f64;
     for u in 0..model.num_units() {
         if is_movable[u] {
             continue;
         }
         if let Some(t) = state.unit_to_target[u] {
+            if !target_already_open[t] {
+                target_already_open[t] = true;
+                if !model.drained[t] {
+                    sunk_cost += (model.target_fixed_cost[t] * fc_weight).max(0.0);
+                }
+            }
+            sunk_cost += -model.affinity_for(u, t) * aff_weight;
             for r in 0..nr {
                 let slot = t * nr + r;
                 eff_cap[slot] = (eff_cap[slot] - model.demand_on(u, t, r)).max(0.0);
@@ -216,10 +245,11 @@ pub(crate) fn compute_dual_field(
         }
     }
 
-    // 3. Build flat cost matrix c[t * num_u + j] and fixed costs f[t].
+    // 3. Build flat cost matrix c[t * num_u + j] and incremental fixed costs f[t]
+    //    (0.0 for targets already opened by non-movable units).
     let mut fixed_cost = vec![0.0_f64; num_t];
     for t in 0..num_t {
-        if !model.drained[t] {
+        if !model.drained[t] && !target_already_open[t] {
             fixed_cost[t] = (model.target_fixed_cost[t] * fc_weight).max(0.0);
         }
     }
@@ -343,10 +373,8 @@ pub(crate) fn compute_dual_field(
             &mut lambda_cur,
         );
 
-        if glb > best_lb + 1e-4 * cost_scale.min(1.0) || it == 1 {
-            if glb > best_lb {
-                best_lb = glb;
-            }
+        if glb.is_finite() && glb > best_lb + 1e-4 * cost_scale.max(1.0) {
+            best_lb = glb;
             pi_center.copy_from_slice(&pi);
             y_best.copy_from_slice(&y_marg);
             lambda_best.copy_from_slice(&lambda_cur);
@@ -361,7 +389,7 @@ pub(crate) fn compute_dual_field(
         }
     }
 
-    // Ensure y_best is populated even if time_cap tripped on iteration 1.
+    // Ensure y_best is populated even if time_cap tripped on iteration 1 or initial pi_center was optimal.
     if y_best.iter().all(|&y| y == 0.0) && !pool.is_empty() {
         eval_prox_entropic_grad(
             &pool,
@@ -378,8 +406,10 @@ pub(crate) fn compute_dual_field(
     Some(DualField {
         target_marginal: y_best,
         target_shadow_price: lambda_best,
+        aff_weight,
+        resource_weights: alpha,
         unit_dual: pi_center,
-        certified_lb: best_lb,
+        certified_lb: (nr == 1 && best_lb.is_finite()).then_some(sunk_cost + best_lb),
     })
 }
 
@@ -418,6 +448,14 @@ fn price_knapsack_oracle(
         let cost_base = t * num_u;
 
         cand_items.clear();
+        rem_cap[..nr].copy_from_slice(&eff_cap[cap_base..(cap_base + nr)]);
+
+        let mut frac_val = 0.0_f64;
+        let mut frac_done = false;
+        let mut int_val = 0.0_f64;
+        let mut int_sel: Vec<u32> = Vec::new();
+        let mut break_ratio = 0.0_f64;
+
         for (j, &u) in movable.iter().enumerate() {
             let cij = costs[cost_base + j];
             if !cij.is_finite() {
@@ -430,75 +468,78 @@ fn price_knapsack_oracle(
             // Check individual feasibility across all resource dimensions.
             let mut fits = true;
             let mut w_agg = 0.0_f64;
+            let mut max_d = 0.0_f64;
             for r in 0..nr {
                 let d = model.demand_on(u, t, r);
                 if d > eff_cap[cap_base + r] + 1e-9 {
                     fits = false;
                     break;
                 }
-                w_agg += alpha[r] * d.max(0.0);
+                let d_pos = d.max(0.0);
+                if d_pos > max_d {
+                    max_d = d_pos;
+                }
+                w_agg += alpha[r] * d_pos;
             }
             if !fits {
                 continue;
             }
-            let ratio = if w_agg > 1e-12 {
-                profit / w_agg
-            } else {
-                profit * 1e9
-            };
+            if w_agg <= 1e-12 && max_d <= 1e-12 {
+                // Zero-weight positive-profit items always enter both the LP relaxation and the
+                // 0-1 column unconditionally before any ratio-ordered capacity items.
+                frac_val += profit;
+                int_val += profit;
+                int_sel.push(j as u32);
+                continue;
+            }
+            let ratio = profit / w_agg.max(1e-12);
             cand_items.push((ratio, j, profit, w_agg));
         }
 
-        if cand_items.is_empty() {
+        if cand_items.is_empty() && int_sel.is_empty() {
             continue;
         }
 
-        cand_items.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal));
+        if !cand_items.is_empty() {
+            cand_items.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal));
 
-        rem_cap[..nr].copy_from_slice(&eff_cap[cap_base..(cap_base + nr)]);
-
-        let mut frac_val = 0.0_f64;
-        let mut frac_done = false;
-        let mut int_val = 0.0_f64;
-        let mut int_sel: Vec<u32> = Vec::new();
-        let mut break_ratio = 0.0_f64;
-
-        for &(ratio, j, profit, _w_agg) in cand_items.iter() {
-            let u = movable[j];
-            let mut fits_all = true;
-            for (r, &rc) in rem_cap.iter().enumerate().take(nr) {
-                let d = model.demand_on(u, t, r);
-                if d > rc + 1e-9 {
-                    fits_all = false;
-                    break;
-                }
-            }
-            if fits_all {
-                for (r, rc) in rem_cap.iter_mut().enumerate().take(nr) {
-                    *rc = (*rc - model.demand_on(u, t, r)).max(0.0);
-                }
-                if !frac_done {
-                    frac_val += profit;
-                }
-                int_val += profit;
-                int_sel.push(j as u32);
-            } else if !frac_done {
-                // First break item: add fractional relaxation value and record capacity shadow price.
-                let mut frac_mult = 1.0_f64;
+            for &(ratio, j, profit, _w_agg) in cand_items.iter() {
+                let u = movable[j];
+                let mut fits_all = true;
                 for (r, &rc) in rem_cap.iter().enumerate().take(nr) {
                     let d = model.demand_on(u, t, r);
-                    if d > 1e-12 {
-                        frac_mult = frac_mult.min((rc / d).clamp(0.0, 1.0));
+                    if d > rc + 1e-9 {
+                        fits_all = false;
+                        break;
                     }
                 }
-                if frac_mult > 0.0 {
-                    frac_val += profit * frac_mult;
+                if fits_all {
+                    for (r, rc) in rem_cap.iter_mut().enumerate().take(nr) {
+                        *rc = (*rc - model.demand_on(u, t, r)).max(0.0);
+                    }
+                    if !frac_done {
+                        frac_val += profit;
+                    }
+                    int_val += profit;
+                    int_sel.push(j as u32);
+                } else if !frac_done {
+                    // First break item: add fractional relaxation value and record capacity shadow price.
+                    let mut frac_mult = 1.0_f64;
+                    for (r, &rc) in rem_cap.iter().enumerate().take(nr) {
+                        let d = model.demand_on(u, t, r);
+                        if d > 1e-12 {
+                            frac_mult = frac_mult.min((rc / d).clamp(0.0, 1.0));
+                        }
+                    }
+                    if frac_mult > 0.0 {
+                        frac_val += profit * frac_mult;
+                    }
+                    // For 1D capacity, ratio == profit / demand is exact capacity shadow price;
+                    // for multi-D, ratio is profit / w_agg in the surrogate resource scale.
+                    break_ratio = ratio.max(0.0);
+                    frac_done = true;
+                    // Continue scanning to pack smaller positive-profit items into residual capacity.
                 }
-                // For 1D capacity, ratio == profit / demand is exact capacity shadow price;
-                // for multi-D, scale by alpha_0/w_agg cleanly.
-                break_ratio = ratio.max(0.0);
-                frac_done = true;
-                // Continue scanning to pack smaller positive-profit items into residual capacity.
             }
         }
 
@@ -661,10 +702,12 @@ fn solve_prox_entropic_bb(
         pi_prev.copy_from_slice(pi);
         grad_prev.copy_from_slice(grad);
 
+        // We are MAXIMIZING L_{tau,mu}(pi), so the GLL non-monotone reference is the minimum
+        // value over the recent window (never max).
         let ref_val = recent_vals
             .iter()
             .copied()
-            .fold(f64::NEG_INFINITY, f64::max);
+            .fold(f64::INFINITY, f64::min);
 
         // Non-monotone line-search safeguard (Grippo-Lampariello-Lucidi style).
         let mut trial_step = step;
@@ -675,7 +718,7 @@ fn solve_prox_entropic_bb(
             }
             let cand_val =
                 eval_prox_entropic_grad(pool, fac_cols, pi, pi_center, mu, tau, grad, y_marg);
-            if cand_val >= ref_val - 1e-6 * cost_scale || _bt == 3 {
+            if cand_val.is_finite() && cand_val >= ref_val - 1e-6 * cost_scale.max(1.0) {
                 cur_val = cand_val;
                 accepted = true;
                 break;
@@ -685,6 +728,7 @@ fn solve_prox_entropic_bb(
         if !accepted {
             pi.copy_from_slice(pi_prev);
             grad.copy_from_slice(grad_prev);
+            eval_prox_entropic_grad(pool, fac_cols, pi, pi_center, mu, tau, grad, y_marg);
             break;
         }
         recent_vals[it % 4] = cur_val;
@@ -796,16 +840,14 @@ mod tests {
             .expect("dual field");
 
         // Optimal cost is f0(100) + f2(100) + 6 * 10 = 260.0
+        let lb = df
+            .certified_lb
+            .expect("1D capacity problem must produce certified_lb");
         assert!(
-            df.certified_lb <= 260.0 + 1e-6,
-            "certified LB {} must not exceed optimal 260.0",
-            df.certified_lb
+            lb <= 260.0 + 1e-6,
+            "certified LB {lb} must not exceed optimal 260.0"
         );
-        assert!(
-            df.certified_lb >= 200.0,
-            "certified LB {} should be reasonably tight",
-            df.certified_lb
-        );
+        assert!(lb >= 200.0, "certified LB {lb} should be reasonably tight");
         assert!(
             df.target_marginal[0] > df.target_marginal[1]
                 && df.target_marginal[2] > df.target_marginal[3],
@@ -841,5 +883,91 @@ mod tests {
                 df2.target_marginal[i]
             );
         }
+    }
+
+    #[test]
+    fn dual_field_multi_resource_sets_certified_lb_none_and_checks_eligibility() {
+        let mut prob = tiny_sscflp_problem(1.0);
+        for t in prob.targets.values_mut() {
+            t.capacity.insert("mem".to_string(), 10.0);
+        }
+        for u in prob.units.values_mut() {
+            u.demand.insert("mem".to_string(), 2.0);
+        }
+        let model = CompiledModel::compile(prob.clone()).expect("compile 2D");
+        let df = compute_dual_field(
+            &model,
+            &AssignmentState::new(&model),
+            &model.units_to_place(),
+            Duration::from_millis(50),
+        )
+        .expect("2D dual field");
+        assert!(
+            df.certified_lb.is_none(),
+            "nr > 1 must not claim a certified_lb"
+        );
+
+        // FixedCost + Spread must be rejected by is_eligible_for_dual_field.
+        let mut prob_spread = tiny_sscflp_problem(1.0);
+        prob_spread.constraints.push(ConstraintSpec::Spread {
+            group: Some("app".to_string()),
+            where_unit: Vec::new(),
+            max_per_target: Some(1),
+            max_per_scope: None,
+            min_scopes: None,
+            scope: None,
+            on_target_label: None,
+        });
+        let m_spread = CompiledModel::compile(prob_spread).expect("compile spread");
+        assert!(!is_eligible_for_dual_field(
+            &m_spread,
+            &m_spread.units_to_place()
+        ));
+
+        // Negative fixed cost must be rejected by is_eligible_for_dual_field.
+        let mut prob_neg = tiny_sscflp_problem(1.0);
+        prob_neg.targets.get_mut("f0").unwrap().fixed_cost = -10.0;
+        let m_neg = CompiledModel::compile(prob_neg).expect("compile neg");
+        assert!(!is_eligible_for_dual_field(
+            &m_neg,
+            &m_neg.units_to_place()
+        ));
+    }
+
+    #[test]
+    fn dual_field_handles_zero_weight_items_and_sunk_pinned_fixed_cost() {
+        let mut prob = tiny_sscflp_problem(1.0);
+        // Zero-weight customer c0 alongside tiny-weight customer c1.
+        prob.units
+            .get_mut("c0")
+            .unwrap()
+            .demand
+            .insert("demand".to_string(), 0.0);
+        prob.units
+            .get_mut("c1")
+            .unwrap()
+            .demand
+            .insert("demand".to_string(), 1e-11);
+        // Pin c2 on f1 (fixed_cost 400 -> already sunk).
+        let c2 = prob.units.get_mut("c2").unwrap();
+        c2.assigned = Some("f1".to_string());
+        c2.pinned = true;
+
+        let model = CompiledModel::compile(prob).expect("compile");
+        let state = model.initial_state_for_solving();
+        let movable = model.units_to_place();
+        let df = compute_dual_field(&model, &state, &movable, Duration::from_millis(50))
+            .expect("dual field");
+        let lb = df.certified_lb.expect("1D certified_lb");
+        // Feasible primal solution: keep c2 on f1 (400 + 20 = 420), put c0,c1 on f1 (20+20=40)
+        // and c3,c4,c5 on f2 (100 + 30 = 130) => total 590. Or all on f1 (cap 10, used 3+0+1e-11+9=12 -> no).
+        // Put c0,c1,c3,c4 on f1 (used 3+0+1e-11+6=9 <= 10, cost 400 + 20*5 = 500) and c5 on f2 (100+10=110) => 610;
+        // or c0,c1 on f1 (400+60=460), c3,c4,c5 on f2 (100+30=130) => 590;
+        // or c0,c1 on f0 (100+20=120), c2 on f1 (420), c3,c4,c5 on f2 (130) => 670.
+        // Best primal is 590.0 (using f1's already-sunk fixed cost!).
+        assert!(
+            lb <= 590.0 + 1e-6,
+            "certified LB {lb} must not exceed primal optimum 590.0"
+        );
     }
 }
