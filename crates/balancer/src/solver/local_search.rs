@@ -1456,68 +1456,66 @@ impl LocalSearchEngine {
 
                                 if let Some((opt_a, opt_b)) = best_cand {
                                     evaluations += 1;
+                                    if let Some(a) = opt_a {
+                                        state.unplace(model, a);
+                                    }
+                                    if let Some(b) = opt_b {
+                                        state.unplace(model, b);
+                                    }
                                     let leave_ok = opt_a
                                         .is_none_or(|a| state.can_leave_scope(model, a, t1, t2))
                                         && opt_b
                                             .is_none_or(|b| state.can_leave_scope(model, b, t2, t1));
-                                    if leave_ok {
+                                    let mut ok = leave_ok;
+                                    if ok && let Some(a) = opt_a {
+                                        if state.fast_can_place(model, a, t2) {
+                                            state.place(model, a, t2);
+                                        } else {
+                                            ok = false;
+                                        }
+                                    }
+                                    if ok && let Some(b) = opt_b {
+                                        if state.fast_can_place(model, b, t1) {
+                                            state.place(model, b, t1);
+                                        } else {
+                                            ok = false;
+                                            if let Some(a) = opt_a {
+                                                state.unplace(model, a);
+                                            }
+                                        }
+                                    }
+                                    if ok
+                                        && !model.depend_table_sizes.is_empty()
+                                        && !state.depend_all_ok(model)
+                                    {
+                                        ok = false;
                                         if let Some(a) = opt_a {
                                             state.unplace(model, a);
                                         }
                                         if let Some(b) = opt_b {
                                             state.unplace(model, b);
                                         }
-                                        let mut ok = true;
+                                    }
+                                    if ok {
                                         if let Some(a) = opt_a {
-                                            if state.fast_can_place(model, a, t2) {
-                                                state.place(model, a, t2);
-                                            } else {
-                                                ok = false;
+                                            move_in_index(&mut target_units, a, t1, t2);
+                                        }
+                                        if let Some(b) = opt_b {
+                                            move_in_index(&mut target_units, b, t2, t1);
+                                        }
+                                        swaps_this_round += 1;
+                                        for t_mark in [t1, t2] {
+                                            if touched_stamp[t_mark] != stamp {
+                                                touched_stamp[t_mark] = stamp;
+                                                touched_list.push(t_mark);
                                             }
                                         }
-                                        if ok && let Some(b) = opt_b {
-                                            if state.fast_can_place(model, b, t1) {
-                                                state.place(model, b, t1);
-                                            } else {
-                                                ok = false;
-                                                if let Some(a) = opt_a {
-                                                    state.unplace(model, a);
-                                                }
-                                            }
+                                    } else {
+                                        if let Some(a) = opt_a {
+                                            state.place(model, a, t1);
                                         }
-                                        if ok
-                                            && !model.depend_table_sizes.is_empty()
-                                            && !state.depend_all_ok(model)
-                                        {
-                                            ok = false;
-                                            if let Some(a) = opt_a {
-                                                state.unplace(model, a);
-                                            }
-                                            if let Some(b) = opt_b {
-                                                state.unplace(model, b);
-                                            }
-                                        }
-                                        if ok {
-                                            if let Some(a) = opt_a {
-                                                move_in_index(&mut target_units, a, t1, t2);
-                                            }
-                                            if let Some(b) = opt_b {
-                                                move_in_index(&mut target_units, b, t2, t1);
-                                            }
-                                            swaps_this_round += 1;
-                                            for t_mark in [t1, t2] {
-                                                if touched_stamp[t_mark] != stamp {
-                                                    touched_stamp[t_mark] = stamp;
-                                                    touched_list.push(t_mark);
-                                                }
-                                            }
-                                        } else {
-                                            if let Some(a) = opt_a {
-                                                state.place(model, a, t1);
-                                            }
-                                            if let Some(b) = opt_b {
-                                                state.place(model, b, t2);
-                                            }
+                                        if let Some(b) = opt_b {
+                                            state.place(model, b, t2);
                                         }
                                     }
                                 }
@@ -2135,6 +2133,596 @@ impl LocalSearchEngine {
                     still_unplaced = remaining;
                 }
                 state.evaluate_dense(model, &mut cur_score);
+            }
+        }
+
+        // Phase A1b: Tier-0 `LastResort` spillover admission repair — when units spilled onto a
+        // `last_resort` target while primary targets exist, consolidate/align primary-host free
+        // capacity via complementary shape-swaps and 1-out/k-in trades to pull spillover units
+        // onto primary hosts (strictly honoring `unit_priority`, hard constraints, and monotonic
+        // lexicographic improvement).
+        if cur_viol <= EPSILON
+            && !movable.is_empty()
+            && model.unit_target_demand.is_none()
+            && !inner_exceeded(evaluations)
+            && let Some(lr_pen) = model.goals.iter().find_map(|g| match &g.kind {
+                CompiledGoalKind::LastResort { target_penalties }
+                    if g.tier_idx == 0 && g.weight > 0.0 =>
+                {
+                    Some(target_penalties.as_slice())
+                }
+                _ => None,
+            })
+        {
+            let nt = model.num_targets();
+            let nr = model.num_resources();
+            let mut primary_targets: Vec<usize> = (0..nt)
+                .filter(|&t| !model.drained[t] && lr_pen[t] <= EPSILON)
+                .collect();
+            let mut spillover: Vec<usize> = movable
+                .iter()
+                .copied()
+                .filter(|&u| state.unit_to_target[u].is_some_and(|t| lr_pen[t] > EPSILON))
+                .collect();
+
+            if !primary_targets.is_empty() && !spillover.is_empty() && nr > 0 {
+                let mut eff_lim = vec![f64::INFINITY; nt * nr];
+                let mut res_con = vec![false; nr];
+                for c in &model.constraints {
+                    if let CompiledConstraint::Capacity {
+                        resource_idx,
+                        target_limits,
+                        scope_key: None,
+                        ..
+                    } = c
+                    {
+                        res_con[*resource_idx] = true;
+                        for (t, &lim) in target_limits.iter().enumerate() {
+                            let slot = &mut eff_lim[t * nr + *resource_idx];
+                            *slot = slot.min(lim);
+                        }
+                    }
+                }
+                let con_res: Vec<usize> = (0..nr).filter(|&r| res_con[r]).collect();
+                if !con_res.is_empty() {
+                    let snapshot = state.clone();
+                    spillover.sort_by(|&a, &b| {
+                        let pa = state.unit_to_target[a].map_or(0.0, |t| lr_pen[t]);
+                        let pb = state.unit_to_target[b].map_or(0.0, |t| lr_pen[t]);
+                        model.unit_priority[b]
+                            .cmp(&model.unit_priority[a])
+                            .then_with(|| pb.total_cmp(&pa))
+                            .then_with(|| model.sort_demand(a).total_cmp(&model.sort_demand(b)))
+                            .then_with(|| a.cmp(&b))
+                    });
+
+                    let mut target_units: Vec<Vec<usize>> = vec![Vec::new(); nt];
+                    for &u in &movable {
+                        if let Some(t) = state.unit_to_target[u]
+                            && lr_pen[t] <= EPSILON
+                        {
+                            target_units[t].push(u);
+                        }
+                    }
+                    let move_in_primary =
+                        |tu: &mut [Vec<usize>], unit: usize, old_t: usize, new_t: usize| {
+                            if let Some(pos) = tu[old_t].iter().position(|&x| x == unit) {
+                                tu[old_t].swap_remove(pos);
+                            }
+                            tu[new_t].push(unit);
+                        };
+
+                    let mut inv_mean_cap = vec![1.0_f64; nr];
+                    let pt_f = primary_targets.len() as f64;
+                    for &r in &con_res {
+                        let sum_c: f64 = primary_targets
+                            .iter()
+                            .map(|&t| {
+                                let lim = eff_lim[t * nr + r];
+                                if lim.is_finite() {
+                                    lim
+                                } else {
+                                    model.target_capacity[t * nr + r]
+                                }
+                            })
+                            .sum();
+                        let mean_c = sum_c / pt_f;
+                        if mean_c > EPSILON {
+                            inv_mean_cap[r] = 1.0 / mean_c;
+                        }
+                    }
+
+                    let mut touched_stamp = vec![0u32; nt];
+                    let mut touched_list: Vec<usize> = Vec::with_capacity(nt);
+                    let mut stamp: u32 = 0;
+
+                    let slack_phi = |t: usize, used: &[f64]| -> (f64, usize) {
+                        let mut min_s = f64::INFINITY;
+                        let mut min_r = con_res[0];
+                        for &r in &con_res {
+                            let lim = eff_lim[t * nr + r];
+                            if !lim.is_finite() {
+                                continue;
+                            }
+                            let s = (lim - used[t * nr + r]).max(0.0) * inv_mean_cap[r];
+                            if s < min_s {
+                                min_s = s;
+                                min_r = r;
+                            }
+                        }
+                        if !min_s.is_finite() {
+                            min_s = 0.0;
+                        }
+                        (min_s * (1.0 + 0.1 * min_s), min_r)
+                    };
+
+                    let num_pairs_res = if con_res.len() >= 2 {
+                        con_res.len() * (con_res.len() - 1) / 2
+                    } else {
+                        0
+                    };
+                    let mut total_admitted = 0usize;
+
+                    for round in 0..24usize {
+                        if spillover.is_empty() || inner_exceeded(evaluations) {
+                            break;
+                        }
+                        stamp = stamp.wrapping_add(1);
+                        if stamp == 0 {
+                            touched_stamp.fill(0);
+                            stamp = 1;
+                        }
+                        touched_list.clear();
+                        let mut swaps_this_round = 0usize;
+                        let mut admitted_this_round = 0usize;
+
+                        // 1. Complementary primary-host shape-swaps to concentrate & align slack.
+                        if con_res.len() >= 2 && primary_targets.len() >= 2 {
+                            if round % 3 == 0 {
+                                primary_targets.sort_unstable_by(|&a, &b| {
+                                    let (pa, ra) = slack_phi(a, &state.target_used);
+                                    let (pb, rb) = slack_phi(b, &state.target_used);
+                                    ra.cmp(&rb).then_with(|| pa.total_cmp(&pb))
+                                });
+                            } else if round % 3 == 1 {
+                                let pair_idx = (round / 3) % num_pairs_res.max(1);
+                                let mut ra = con_res[0];
+                                let mut rb = con_res[1];
+                                let mut idx_p = 0usize;
+                                'find_lr_pair: for i in 0..con_res.len() {
+                                    for j in (i + 1)..con_res.len() {
+                                        if idx_p == pair_idx {
+                                            ra = con_res[i];
+                                            rb = con_res[j];
+                                            break 'find_lr_pair;
+                                        }
+                                        idx_p += 1;
+                                    }
+                                }
+                                primary_targets.sort_unstable_by(|&a, &b| {
+                                    let da = (eff_lim[a * nr + ra] - state.target_used[a * nr + ra])
+                                        .max(0.0)
+                                        * inv_mean_cap[ra]
+                                        - (eff_lim[a * nr + rb] - state.target_used[a * nr + rb])
+                                            .max(0.0)
+                                            * inv_mean_cap[rb];
+                                    let db = (eff_lim[b * nr + ra] - state.target_used[b * nr + ra])
+                                        .max(0.0)
+                                        * inv_mean_cap[ra]
+                                        - (eff_lim[b * nr + rb] - state.target_used[b * nr + rb])
+                                            .max(0.0)
+                                            * inv_mean_cap[rb];
+                                    da.total_cmp(&db)
+                                });
+                            } else {
+                                primary_targets.sort_unstable_by(|&a, &b| {
+                                    let (pa, _) = slack_phi(a, &state.target_used);
+                                    let (pb, _) = slack_phi(b, &state.target_used);
+                                    pa.total_cmp(&pb)
+                                });
+                            }
+
+                            let m_act = primary_targets.len();
+                            for p in 0..(m_act / 2) {
+                                if inner_exceeded(evaluations) {
+                                    break;
+                                }
+                                let t1 = primary_targets[p];
+                                let t2 = primary_targets[m_act - 1 - p];
+                                if t1 == t2 {
+                                    continue;
+                                }
+                                let (phi1, _) = slack_phi(t1, &state.target_used);
+                                let (phi2, _) = slack_phi(t2, &state.target_used);
+                                let mut best_phi = phi1 + phi2 + 1e-9;
+                                let mut best_cand: Option<(Option<usize>, Option<usize>)> = None;
+
+                                let n1 = target_units[t1].len().min(32);
+                                let n2 = target_units[t2].len().min(32);
+                                let off1 = if target_units[t1].len() > n1 {
+                                    (round * 13 + p) % target_units[t1].len()
+                                } else {
+                                    0
+                                };
+                                let off2 = if target_units[t2].len() > n2 {
+                                    (round * 17 + p) % target_units[t2].len()
+                                } else {
+                                    0
+                                };
+
+                                for i1 in 0..=n1 {
+                                    let opt_a = if i1 < n1 {
+                                        let u =
+                                            target_units[t1][(off1 + i1) % target_units[t1].len()];
+                                        if !model.is_statically_eligible(u, t2) {
+                                            continue;
+                                        }
+                                        Some(u)
+                                    } else {
+                                        None
+                                    };
+                                    for i2 in 0..=n2 {
+                                        if i1 == n1 && i2 == n2 {
+                                            continue;
+                                        }
+                                        let opt_b = if i2 < n2 {
+                                            let v = target_units[t2]
+                                                [(off2 + i2) % target_units[t2].len()];
+                                            if !model.is_statically_eligible(v, t1) {
+                                                continue;
+                                            }
+                                            Some(v)
+                                        } else {
+                                            None
+                                        };
+                                        let mut min1 = f64::INFINITY;
+                                        let mut min2 = f64::INFINITY;
+                                        let mut fits_arith = true;
+                                        for &r in &con_res {
+                                            let l1 = eff_lim[t1 * nr + r];
+                                            let l2 = eff_lim[t2 * nr + r];
+                                            let da =
+                                                opt_a.map_or(0.0, |u| model.unit_demand[u * nr + r]);
+                                            let db =
+                                                opt_b.map_or(0.0, |v| model.unit_demand[v * nr + r]);
+                                            let f1 =
+                                                l1 - (state.target_used[t1 * nr + r] - da + db);
+                                            let f2 =
+                                                l2 - (state.target_used[t2 * nr + r] - db + da);
+                                            if f1 < -EPSILON || f2 < -EPSILON {
+                                                fits_arith = false;
+                                                break;
+                                            }
+                                            if l1.is_finite() {
+                                                min1 = min1.min(f1.max(0.0) * inv_mean_cap[r]);
+                                            }
+                                            if l2.is_finite() {
+                                                min2 = min2.min(f2.max(0.0) * inv_mean_cap[r]);
+                                            }
+                                        }
+                                        if !fits_arith {
+                                            continue;
+                                        }
+                                        let np1 = if min1.is_finite() {
+                                            min1 * (1.0 + 0.1 * min1)
+                                        } else {
+                                            0.0
+                                        };
+                                        let np2 = if min2.is_finite() {
+                                            min2 * (1.0 + 0.1 * min2)
+                                        } else {
+                                            0.0
+                                        };
+                                        if np1 + np2 > best_phi {
+                                            best_phi = np1 + np2;
+                                            best_cand = Some((opt_a, opt_b));
+                                        }
+                                    }
+                                }
+
+                                if let Some((opt_a, opt_b)) = best_cand {
+                                    evaluations += 1;
+                                    if let Some(a) = opt_a {
+                                        state.unplace(model, a);
+                                    }
+                                    if let Some(b) = opt_b {
+                                        state.unplace(model, b);
+                                    }
+                                    let leave_ok = opt_a
+                                        .is_none_or(|a| state.can_leave_scope(model, a, t1, t2))
+                                        && opt_b
+                                            .is_none_or(|b| state.can_leave_scope(model, b, t2, t1));
+                                    let mut ok = leave_ok;
+                                    if ok && let Some(a) = opt_a {
+                                        if state.fast_can_place(model, a, t2) {
+                                            state.place(model, a, t2);
+                                        } else {
+                                            ok = false;
+                                        }
+                                    }
+                                    if ok && let Some(b) = opt_b {
+                                        if state.fast_can_place(model, b, t1) {
+                                            state.place(model, b, t1);
+                                        } else {
+                                            ok = false;
+                                            if let Some(a) = opt_a {
+                                                state.unplace(model, a);
+                                            }
+                                        }
+                                    }
+                                    if ok
+                                        && !model.depend_table_sizes.is_empty()
+                                        && !state.depend_all_ok(model)
+                                    {
+                                        ok = false;
+                                        if let Some(a) = opt_a {
+                                            state.unplace(model, a);
+                                        }
+                                        if let Some(b) = opt_b {
+                                            state.unplace(model, b);
+                                        }
+                                    }
+                                    if ok {
+                                        if let Some(a) = opt_a {
+                                            move_in_primary(&mut target_units, a, t1, t2);
+                                        }
+                                        if let Some(b) = opt_b {
+                                            move_in_primary(&mut target_units, b, t2, t1);
+                                        }
+                                        swaps_this_round += 1;
+                                        for t_mark in [t1, t2] {
+                                            if touched_stamp[t_mark] != stamp {
+                                                touched_stamp[t_mark] = stamp;
+                                                touched_list.push(t_mark);
+                                            }
+                                        }
+                                    } else {
+                                        if let Some(a) = opt_a {
+                                            state.place(model, a, t1);
+                                        }
+                                        if let Some(b) = opt_b {
+                                            state.place(model, b, t2);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // 2. Direct spillover pull onto touched primary targets (all primary on round 0).
+                        let scan_targets: &[usize] = if round == 0 {
+                            &primary_targets
+                        } else {
+                            &touched_list
+                        };
+                        if !scan_targets.is_empty() {
+                            let mut next_spill = Vec::with_capacity(spillover.len());
+                            for &u in &spillover {
+                                if inner_exceeded(evaluations) {
+                                    next_spill.push(u);
+                                    continue;
+                                }
+                                let Some(from_lr) = state.unit_to_target[u] else {
+                                    continue;
+                                };
+                                let mut best_t: Option<(usize, f64)> = None;
+                                for &t in scan_targets {
+                                    if !model.is_statically_eligible(u, t) {
+                                        continue;
+                                    }
+                                    let mut fits_cap = true;
+                                    let mut min_after = f64::INFINITY;
+                                    for &r in &con_res {
+                                        let lim = eff_lim[t * nr + r];
+                                        let rem = lim
+                                            - (state.target_used[t * nr + r]
+                                                + model.unit_demand[u * nr + r]);
+                                        if rem < -EPSILON {
+                                            fits_cap = false;
+                                            break;
+                                        }
+                                        if lim.is_finite() {
+                                            min_after = min_after.min(rem.max(0.0) * inv_mean_cap[r]);
+                                        }
+                                    }
+                                    if !fits_cap {
+                                        continue;
+                                    }
+                                    let (phi_before, _) = slack_phi(t, &state.target_used);
+                                    let loss = phi_before
+                                        - if min_after.is_finite() {
+                                            min_after * (1.0 + 0.1 * min_after)
+                                        } else {
+                                            0.0
+                                        };
+                                    if best_t.is_none_or(|(_, bl)| loss < bl) {
+                                        best_t = Some((t, loss));
+                                    }
+                                }
+                                let mut moved = false;
+                                if let Some((t, _)) = best_t {
+                                    evaluations += 1;
+                                    state.unplace(model, u);
+                                    if state.can_leave_scope(model, u, from_lr, t)
+                                        && state.fast_can_place(model, u, t)
+                                    {
+                                        state.place(model, u, t);
+                                        if model.depend_table_sizes.is_empty()
+                                            || state.depend_all_ok(model)
+                                        {
+                                            target_units[t].push(u);
+                                            admitted_this_round += 1;
+                                            total_admitted += 1;
+                                            moved = true;
+                                        } else {
+                                            state.unplace(model, u);
+                                            state.place(model, u, from_lr);
+                                        }
+                                    } else {
+                                        state.place(model, u, from_lr);
+                                    }
+                                }
+                                if !moved {
+                                    next_spill.push(u);
+                                }
+                            }
+                            spillover = next_spill;
+                        }
+
+                        // 3. 1-out / k-in trade: evict 1 large resident from a primary host to
+                        //    last_resort whenever >= 2 spillover units of >= priority fit in its
+                        //    place and strictly reduce total Tier-0 LastResort penalty.
+                        if spillover.len() >= 2 && !inner_exceeded(evaluations) {
+                            let min_spill_dem = model.sort_demand(spillover[0]);
+                            let mut traded_any = false;
+                            for &t in &primary_targets {
+                                if spillover.len() < 2 || inner_exceeded(evaluations) {
+                                    break;
+                                }
+                                // Find the largest resident on `t` that could be displaced to last_resort.
+                                let Some((v_pos, &v)) = target_units[t]
+                                    .iter()
+                                    .enumerate()
+                                    .max_by(|(_, a), (_, b)| {
+                                        model.sort_demand(**a).total_cmp(&model.sort_demand(**b))
+                                    })
+                                else {
+                                    continue;
+                                };
+                                if model.sort_demand(v) <= 1.25 * min_spill_dem {
+                                    continue;
+                                }
+                                let Some(t_lr) = state.unit_to_target[spillover[0]] else {
+                                    continue;
+                                };
+                                if !model.is_statically_eligible(v, t_lr) {
+                                    continue;
+                                }
+                                // Quick check: collect up to 4 candidate spillover units of >= priority
+                                // that fit arithmetically into `t` once `v` is removed.
+                                let mut cand_admit: Vec<(usize, usize)> = Vec::new();
+                                let mut added_dem = vec![0.0_f64; nr];
+                                let mut saved_pen = 0.0_f64;
+                                for (si, &u) in spillover.iter().take(64).enumerate() {
+                                    if model.unit_priority[u] < model.unit_priority[v]
+                                        || !model.is_statically_eligible(u, t)
+                                    {
+                                        continue;
+                                    }
+                                    let mut fits = true;
+                                    for &r in &con_res {
+                                        if state.target_used[t * nr + r]
+                                            - model.unit_demand[v * nr + r]
+                                            + added_dem[r]
+                                            + model.unit_demand[u * nr + r]
+                                            > eff_lim[t * nr + r] + EPSILON
+                                        {
+                                            fits = false;
+                                            break;
+                                        }
+                                    }
+                                    if fits {
+                                        for &r in &con_res {
+                                            added_dem[r] += model.unit_demand[u * nr + r];
+                                        }
+                                        saved_pen +=
+                                            state.unit_to_target[u].map_or(0.0, |lt| lr_pen[lt]);
+                                        cand_admit.push((si, u));
+                                        if cand_admit.len() >= 4 {
+                                            break;
+                                        }
+                                    }
+                                }
+                                if cand_admit.len() < 2 || saved_pen <= lr_pen[t_lr] + EPSILON {
+                                    continue;
+                                }
+
+                                // Attempt exact hard-feasible commit of v -> t_lr and cand_admit -> t.
+                                evaluations += 1;
+                                state.unplace(model, v);
+                                if !state.can_leave_scope(model, v, t, t_lr)
+                                    || !state.fast_can_place(model, v, t_lr)
+                                {
+                                    state.place(model, v, t);
+                                    continue;
+                                }
+                                state.place(model, v, t_lr);
+
+                                let mut placed_cands: Vec<(usize, usize, usize)> = Vec::new();
+                                let mut actual_saved = 0.0_f64;
+                                for &(si, u) in &cand_admit {
+                                    let Some(from_lr) = state.unit_to_target[u] else {
+                                        continue;
+                                    };
+                                    state.unplace(model, u);
+                                    if state.can_leave_scope(model, u, from_lr, t)
+                                        && state.fast_can_place(model, u, t)
+                                    {
+                                        state.place(model, u, t);
+                                        actual_saved += lr_pen[from_lr];
+                                        placed_cands.push((si, u, from_lr));
+                                    } else {
+                                        state.place(model, u, from_lr);
+                                    }
+                                }
+
+                                let trade_ok = placed_cands.len() >= 2
+                                    && actual_saved > lr_pen[t_lr] + EPSILON
+                                    && (model.depend_table_sizes.is_empty()
+                                        || state.depend_all_ok(model));
+                                if trade_ok {
+                                    target_units[t].swap_remove(v_pos);
+                                    for &(_, u, _) in &placed_cands {
+                                        target_units[t].push(u);
+                                    }
+                                    // Remove admitted units from `spillover` (reverse index order) and append `v`.
+                                    for &(si, _, _) in placed_cands.iter().rev() {
+                                        spillover.swap_remove(si);
+                                    }
+                                    spillover.push(v);
+                                    spillover.sort_by(|&a, &b| {
+                                        let pa = state.unit_to_target[a].map_or(0.0, |lt| lr_pen[lt]);
+                                        let pb = state.unit_to_target[b].map_or(0.0, |lt| lr_pen[lt]);
+                                        model.unit_priority[b]
+                                            .cmp(&model.unit_priority[a])
+                                            .then_with(|| pb.total_cmp(&pa))
+                                            .then_with(|| {
+                                                model.sort_demand(a).total_cmp(&model.sort_demand(b))
+                                            })
+                                            .then_with(|| a.cmp(&b))
+                                    });
+                                    admitted_this_round += placed_cands.len() - 1;
+                                    total_admitted += placed_cands.len() - 1;
+                                    traded_any = true;
+                                } else {
+                                    for &(_, u, from_lr) in placed_cands.iter().rev() {
+                                        state.unplace(model, u);
+                                        state.place(model, u, from_lr);
+                                    }
+                                    state.unplace(model, v);
+                                    state.place(model, v, t);
+                                }
+                            }
+                            if traded_any {
+                                swaps_this_round += 1;
+                            }
+                        }
+
+                        if swaps_this_round == 0 && admitted_this_round == 0 {
+                            break;
+                        }
+                    }
+
+                    if total_admitted > 0 {
+                        state.evaluate_dense(model, &mut cand_score);
+                        if cmp_dense_lex(&cand_score, &cur_score) == Ordering::Less {
+                            cur_score.copy_from_slice(&cand_score);
+                        } else {
+                            state = snapshot;
+                        }
+                    } else {
+                        state = snapshot;
+                    }
+                }
             }
         }
 
@@ -7626,6 +8214,67 @@ mod tests {
         assert_eq!(sol.status, SolveStatus::Feasible);
         assert_eq!(sol.assignments.len(), 4);
         assert!(crate::verify_independent(&prob, &sol.assignments).is_empty());
+    }
+
+    #[test]
+    fn last_resort_overload_maximizes_count_and_preserves_priority_tiers() {
+        // Equal priority: 1 primary target of cap 10, 1 big unit (8) + 4 small units (2 each),
+        // plus virtual `unplaced` last_resort target. Should place all 4 small units on primary
+        // (leaving 1 on `unplaced`) instead of placing the 1 big unit + 1 small unit (3 on `unplaced`).
+        let mut b = Problem::builder()
+            .capacity_limit("cpu", 1.0)
+            .goal(GoalSpec::last_resort().priority(0))
+            .target("p0")
+            .capacity([("cpu", 10.0)])
+            .done()
+            .target("unplaced")
+            .capacity([("cpu", 1000.0)])
+            .last_resort()
+            .done()
+            .unit("big")
+            .demand([("cpu", 8.0)])
+            .done();
+        for i in 0..4 {
+            b = b.unit(format!("s{i}")).demand([("cpu", 2.0)]).done();
+        }
+        let prob_eq = b.build();
+        let sol_eq = LocalSearchEngine
+            .solve(&prob_eq, Budget::millis(300).with_explanations(false))
+            .expect("solve eq");
+        assert_eq!(sol_eq.status, SolveStatus::Feasible);
+        assert!(crate::verify_independent(&prob_eq, &sol_eq.assignments).is_empty());
+        let primary_eq = sol_eq
+            .assignments
+            .values()
+            .filter(|t| t.as_str() == "p0")
+            .count();
+        assert_eq!(primary_eq, 4, "should place 4 small units on primary");
+
+        // Priority-tiered: give `big` priority 10 > small units priority 0.
+        // `big` MUST stay on `p0`, and at most 1 small unit fits alongside it.
+        let mut b2 = Problem::builder()
+            .capacity_limit("cpu", 1.0)
+            .goal(GoalSpec::last_resort().priority(0))
+            .target("p0")
+            .capacity([("cpu", 10.0)])
+            .done()
+            .target("unplaced")
+            .capacity([("cpu", 1000.0)])
+            .last_resort()
+            .done()
+            .unit("big")
+            .demand([("cpu", 8.0)])
+            .priority(10)
+            .done();
+        for i in 0..4 {
+            b2 = b2.unit(format!("s{i}")).demand([("cpu", 2.0)]).done();
+        }
+        let prob_prio = b2.build();
+        let sol_prio = GreedyEngine
+            .solve(&prob_prio, Budget::millis(300).with_explanations(false))
+            .expect("solve prio");
+        assert_eq!(sol_prio.assignments["big"], "p0");
+        assert!(crate::verify_independent(&prob_prio, &sol_prio.assignments).is_empty());
     }
 }
 

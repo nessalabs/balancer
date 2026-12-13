@@ -307,6 +307,119 @@ fn last_resort_penalties(model: &CompiledModel) -> Option<&[f64]> {
     })
 }
 
+/// Returns `true` when `LastResort` is active at Tier 0 with both primary (`penalty <= 0`) and
+/// spillover (`penalty > 0`) targets, and total demand of `units` exceeds primary capacity either
+/// on a single constrained resource or jointly via the superadditive `min_r` normalized mass test.
+fn is_last_resort_overloaded(model: &CompiledModel, units: &[usize]) -> bool {
+    if model.unit_target_demand.is_some() || model.num_resources() == 0 || units.is_empty() {
+        return false;
+    }
+    let Some(lr_pen) = model.goals.iter().find_map(|g| match &g.kind {
+        CompiledGoalKind::LastResort { target_penalties } if g.tier_idx == 0 && g.weight > 0.0 => {
+            Some(target_penalties.as_slice())
+        }
+        _ => None,
+    }) else {
+        return false;
+    };
+    let nt = model.num_targets();
+    let nr = model.num_resources();
+    let mut primary_targets = Vec::new();
+    let mut has_spillover = false;
+    for t in 0..nt {
+        if model.drained[t] {
+            continue;
+        }
+        if lr_pen[t] > EPSILON {
+            has_spillover = true;
+        } else {
+            primary_targets.push(t);
+        }
+    }
+    if primary_targets.is_empty() || !has_spillover {
+        return false;
+    }
+
+    let mut eff_lim = vec![f64::INFINITY; nt * nr];
+    let mut res_con = vec![false; nr];
+    for c in &model.constraints {
+        if let CompiledConstraint::Capacity {
+            resource_idx,
+            target_limits,
+            scope_key: None,
+            ..
+        } = c
+        {
+            res_con[*resource_idx] = true;
+            for (t, &lim) in target_limits.iter().enumerate() {
+                let slot = &mut eff_lim[t * nr + *resource_idx];
+                *slot = slot.min(lim);
+            }
+        }
+    }
+    let con_res: Vec<usize> = (0..nr).filter(|&r| res_con[r]).collect();
+    if con_res.is_empty() {
+        return false;
+    }
+
+    let mut inv_mean_cap = vec![1.0_f64; nr];
+    let pt_f = primary_targets.len() as f64;
+    for &r in &con_res {
+        let mut cap_sum = 0.0_f64;
+        let mut all_finite = true;
+        for &t in &primary_targets {
+            let lim = eff_lim[t * nr + r];
+            if lim.is_finite() {
+                cap_sum += lim;
+            } else {
+                all_finite = false;
+                break;
+            }
+        }
+        if !all_finite {
+            continue;
+        }
+        let dem_sum: f64 = units.iter().map(|&u| model.unit_demand[u * nr + r]).sum();
+        if dem_sum > cap_sum + EPSILON {
+            return true;
+        }
+        let mean_c = cap_sum / pt_f;
+        if mean_c > EPSILON {
+            inv_mean_cap[r] = 1.0 / mean_c;
+        }
+    }
+
+    if con_res.len() >= 2 {
+        let mut cap_min_sum = 0.0_f64;
+        for &t in &primary_targets {
+            let mut m = f64::INFINITY;
+            for &r in &con_res {
+                let lim = eff_lim[t * nr + r];
+                if lim.is_finite() {
+                    m = m.min(lim * inv_mean_cap[r]);
+                }
+            }
+            if m.is_finite() {
+                cap_min_sum += m;
+            }
+        }
+        let mut dem_min_sum = 0.0_f64;
+        for &u in units {
+            let mut m = f64::INFINITY;
+            for &r in &con_res {
+                m = m.min(model.unit_demand[u * nr + r] * inv_mean_cap[r]);
+            }
+            if m.is_finite() {
+                dem_min_sum += m;
+            }
+        }
+        if dem_min_sum > cap_min_sum + EPSILON {
+            return true;
+        }
+    }
+    false
+}
+
 fn format_split_label(model: &CompiledModel, parts: &[(usize, f64)]) -> String {
     parts
         .iter()
@@ -316,10 +429,12 @@ fn format_split_label(model: &CompiledModel, parts: &[(usize, f64)]) -> String {
 }
 
 /// Orders units for greedy placement:
-/// - Without `Depend` constraints: priority desc -> MRV asc -> demand desc -> name asc.
+/// - Without `Depend` constraints: priority desc -> MRV asc -> demand desc (or asc under Tier-0
+///   `LastResort` primary-capacity overload to maximize admitted count per priority tier) -> name asc.
 /// - With `Depend` constraints: propagates dependent priority to providers and places providers
 ///   before dependents (`dep_depth` asc) so dependency chains place in topological order.
 fn sort_units_for_greedy(model: &CompiledModel, units: &mut [usize]) {
+    let smallest_first = is_last_resort_overloaded(model, units);
     if model.depend_table_sizes.is_empty() {
         units.sort_by(|&a, &b| {
             model.unit_priority[b]
@@ -333,7 +448,11 @@ fn sort_units_for_greedy(model: &CompiledModel, units: &mut [usize]) {
                 .then_with(|| {
                     let dem_a = model.sort_demand(a);
                     let dem_b = model.sort_demand(b);
-                    dem_b.partial_cmp(&dem_a).unwrap_or(Ordering::Equal)
+                    if smallest_first {
+                        dem_a.partial_cmp(&dem_b).unwrap_or(Ordering::Equal)
+                    } else {
+                        dem_b.partial_cmp(&dem_a).unwrap_or(Ordering::Equal)
+                    }
                 })
                 .then_with(|| model.unit_names[a].cmp(&model.unit_names[b]))
         });
@@ -422,7 +541,11 @@ fn sort_units_for_greedy(model: &CompiledModel, units: &mut [usize]) {
             .then_with(|| {
                 let dem_a = model.sort_demand(a);
                 let dem_b = model.sort_demand(b);
-                dem_b.partial_cmp(&dem_a).unwrap_or(Ordering::Equal)
+                if smallest_first {
+                    dem_a.partial_cmp(&dem_b).unwrap_or(Ordering::Equal)
+                } else {
+                    dem_b.partial_cmp(&dem_a).unwrap_or(Ordering::Equal)
+                }
             })
             .then_with(|| model.unit_names[a].cmp(&model.unit_names[b]))
     });
