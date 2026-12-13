@@ -1105,6 +1105,7 @@ pub struct Session {
     scratch_affinity: Vec<f64>,
     scratch_affinity_touched: Vec<usize>,
     scratch_affinity_pos: Vec<usize>,
+    scratch_scope_prefs: Vec<(u32, u32, f64)>,
     scratch_ch_keys: Vec<String>,
     scratch_ch_ranks: Vec<Vec<u32>>,
     scratch_ch_sort: Vec<(u64, usize)>,
@@ -1165,6 +1166,7 @@ impl Session {
             scratch_affinity: if has_affinity { vec![0.0; m] } else { Vec::new() },
             scratch_affinity_touched: Vec::new(),
             scratch_affinity_pos: Vec::new(),
+            scratch_scope_prefs: Vec::new(),
             scratch_ch_keys: vec![String::new(); num_ch],
             scratch_ch_ranks: if use_ch_ranks {
                 vec![vec![0u32; m]; num_ch]
@@ -1474,6 +1476,7 @@ impl Session {
         let has_prefer = self.has_affinity && !spec.prefer.is_empty();
         let mut has_scope_prefer = false;
         self.scratch_affinity_pos.clear();
+        self.scratch_scope_prefs.clear();
         if has_prefer {
             if self.affinity_dirty_all {
                 self.scratch_affinity.fill(0.0);
@@ -1494,10 +1497,16 @@ impl Session {
                     }
                     (None, Some(s_key), Some(s_val)) => {
                         has_scope_prefer = true;
-                        self.affinity_dirty_all = true;
-                        for (t_idx, scopes) in self.model.target_scopes.iter().enumerate() {
-                            if scopes.get(s_key).is_some_and(|v| v == s_val) {
-                                self.scratch_affinity[t_idx] += pref.score;
+                        if let Some(&kid) = self.model.scope_pref_key_index.get(s_key) {
+                            if let Some(&vid) = self.model.scope_pref_val_index[kid].get(s_val) {
+                                self.scratch_scope_prefs.push((kid as u32, vid, pref.score));
+                            }
+                        } else {
+                            self.affinity_dirty_all = true;
+                            for (t_idx, scopes) in self.model.target_scopes.iter().enumerate() {
+                                if scopes.get(s_key).is_some_and(|v| v == s_val) {
+                                    self.scratch_affinity[t_idx] += pref.score;
+                                }
                             }
                         }
                     }
@@ -1579,6 +1588,7 @@ impl Session {
         let reserve_exempt = &self.scratch_reserve_exempt;
         let affinity = &self.scratch_affinity;
         let affinity_pos = &self.scratch_affinity_pos;
+        let scope_prefs = &self.scratch_scope_prefs;
         let matching_soft_quotas = &self.scratch_matching_soft_quotas;
         let goal_to_ch_slot = &self.goal_to_ch_slot;
         let ch_keys = &self.scratch_ch_keys;
@@ -1679,7 +1689,16 @@ impl Session {
                     }
                     CompiledGoalKind::Affinity => {
                         if has_prefer {
-                            -affinity[t]
+                            let mut a = affinity[t];
+                            if !scope_prefs.is_empty() {
+                                let base = t * model.scope_pref_key_count;
+                                for &(kid, vid, score) in scope_prefs {
+                                    if model.target_scope_pref_val[base + kid as usize] == vid {
+                                        a += score;
+                                    }
+                                }
+                            }
+                            -a
                         } else {
                             0.0
                         }

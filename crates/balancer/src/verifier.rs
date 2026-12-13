@@ -1,5 +1,5 @@
-use crate::compiled::{AssignmentState, CompiledModel, TieredScore, EPSILON};
-use crate::model::{ConstraintSpec, GoalKind, LabelOp, LabelValue, Problem};
+use crate::compiled::{AssignmentState, CompiledConstraint, CompiledModel, TieredScore, EPSILON};
+use crate::model::{ConstraintSpec, GoalKind, LabelOp, LabelValue, Problem, SolveMode};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -59,6 +59,55 @@ pub struct SolveStats {
     pub evaluations: u64,
 }
 
+/// Scope of a mathematical bound reported on [`Solution::bounds`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoundScope {
+    /// Bound applies to the full lexicographic objective vector.
+    FullLexicographic,
+    /// Bound applies to tier 0 of the objective.
+    Tier0,
+    /// Bound certifies a ceiling on the number of feasibly placeable units.
+    PlacementCountOnly,
+}
+
+/// First-class mathematical bound summary attached to a [`Solution`] when available.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct BoundsReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement_ceiling: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub objective_lower_bound: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof_scope: Option<BoundScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+}
+
+/// Root-cause classification for an unassigned unit in a partial/infeasible [`Solution`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OmissionReason {
+    /// Unit has zero statically eligible targets (failed `require` predicates or all drained).
+    NoEligibleTarget,
+    /// Unit's demand exceeds the empty capacity limit of every statically eligible target.
+    ExceedsTargetCapacity,
+    /// Unit fits on at least one empty eligible target, but was blocked at the final snapshot.
+    BlockedAtSnapshot,
+}
+
+/// Structured diagnostic for a single unassigned unit in [`Solution::omissions`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OmissionReport {
+    pub unit: String,
+    pub priority: i32,
+    pub reason: OmissionReason,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closest_eligible_target: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub resource_shortfall: BTreeMap<String, f64>,
+}
+
 /// One weighted slice of a splittable unit placed onto a target.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SplitPart {
@@ -79,6 +128,12 @@ pub struct Solution {
     pub objective: TieredScore,
     pub violations: Vec<ConstraintViolation>,
     pub explanation: Explanation,
+    /// Sound mathematical bounds (e.g. aggregate capacity placement ceiling on partial solves).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<BoundsReport>,
+    /// Per-unit diagnostics for every unit in `unassigned` (empty when all units are placed).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omissions: Vec<OmissionReport>,
     pub stats: SolveStats,
 }
 
@@ -104,7 +159,7 @@ fn score_for_assignments(
     assignments: &BTreeMap<String, String>,
     split_assignments: &BTreeMap<String, Vec<SplitPart>>,
     violations: &mut Vec<ConstraintViolation>,
-) -> TieredScore {
+) -> (TieredScore, AssignmentState) {
     let mut state = AssignmentState::new(model);
     for (u_name, t_name) in assignments {
         match (model.unit_index.get(u_name), model.target_index.get(t_name)) {
@@ -153,7 +208,285 @@ fn score_for_assignments(
             state.place_split(model, u_idx, idx_parts);
         }
     }
-    state.evaluate_score(model)
+    let score = state.evaluate_score(model);
+    (score, state)
+}
+
+/// Computes tightest unscoped `Capacity` limits `[t * nr + r]` and per-resource constrained flags.
+fn unscoped_capacity_limits(model: &CompiledModel) -> (Vec<f64>, Vec<bool>) {
+    let num_t = model.num_targets();
+    let nr = model.num_resources();
+    let mut eff_lim = vec![f64::INFINITY; num_t * nr];
+    let mut res_constrained = vec![false; nr];
+    for c in &model.constraints {
+        if let CompiledConstraint::Capacity {
+            resource_idx,
+            scope_key: None,
+            target_limits,
+            ..
+        } = c
+        {
+            let r = *resource_idx;
+            res_constrained[r] = true;
+            for (t, &lim) in target_limits.iter().enumerate() {
+                if lim.is_finite() {
+                    let slot = t * nr + r;
+                    eff_lim[slot] = eff_lim[slot].min(lim.max(0.0));
+                }
+            }
+        }
+    }
+    (eff_lim, res_constrained)
+}
+
+/// Classifies every unassigned unit using the verified `AssignmentState` snapshot.
+fn build_omission_reports(
+    model: &CompiledModel,
+    state: &AssignmentState,
+    unassigned: &[String],
+    eff_lim: &[f64],
+    res_constrained: &[bool],
+) -> Vec<OmissionReport> {
+    let nr = model.num_resources();
+    let mut omissions = Vec::with_capacity(unassigned.len());
+
+    for u_name in unassigned {
+        let Some(&u_idx) = model.unit_index.get(u_name) else {
+            continue;
+        };
+        let priority = model.unit_priority[u_idx];
+        let elig = model.eligible_targets_for(u_idx);
+        if elig.is_empty() {
+            omissions.push(OmissionReport {
+                unit: u_name.clone(),
+                priority,
+                reason: OmissionReason::NoEligibleTarget,
+                closest_eligible_target: None,
+                resource_shortfall: BTreeMap::new(),
+            });
+            continue;
+        }
+
+        // Check whether `u_idx` fits on at least one eligible target when empty.
+        let mut any_fits_empty = false;
+        for &t in elig {
+            let mut fits = true;
+            for r in 0..nr {
+                if !res_constrained[r] {
+                    continue;
+                }
+                let lim = eff_lim[t * nr + r];
+                if !lim.is_finite() {
+                    continue;
+                }
+                if model.demand_on(u_idx, t, r) > lim + EPSILON {
+                    fits = false;
+                    break;
+                }
+            }
+            if fits {
+                any_fits_empty = true;
+                break;
+            }
+        }
+
+        let reason = if any_fits_empty {
+            OmissionReason::BlockedAtSnapshot
+        } else {
+            OmissionReason::ExceedsTargetCapacity
+        };
+
+        // Pick the closest eligible target minimizing (worst relative shortfall, total absolute
+        // shortfall, target index), with an explicit `cap == 0` guard to prevent NaN / div-by-zero.
+        // For huge partial solves (`|unassigned| * |elig| > 2_000_000`), stride-sample up to 32
+        // eligible targets so post-solve reporting stays bounded in milliseconds.
+        let mut best_t: Option<(usize, f64, f64)> = None;
+        let sample_stride = if unassigned.len().saturating_mul(elig.len()) > 2_000_000
+            && elig.len() > 32
+        {
+            (elig.len() / 32).max(1)
+        } else {
+            1
+        };
+        let mut idx = 0usize;
+        while idx < elig.len() {
+            let t = elig[idx];
+            idx += sample_stride;
+            let mut max_rel = 0.0_f64;
+            let mut sum_short = 0.0_f64;
+            for r in 0..nr {
+                if !res_constrained[r] {
+                    continue;
+                }
+                let lim = eff_lim[t * nr + r];
+                if !lim.is_finite() {
+                    continue;
+                }
+                let base_used = if reason == OmissionReason::BlockedAtSnapshot {
+                    state.target_used[t * nr + r]
+                } else {
+                    0.0
+                };
+                let short = (base_used + model.demand_on(u_idx, t, r) - lim).max(0.0);
+                let rel = if short <= EPSILON {
+                    0.0
+                } else if lim > EPSILON {
+                    short / lim
+                } else {
+                    f64::INFINITY
+                };
+                if rel > max_rel {
+                    max_rel = rel;
+                }
+                if short > EPSILON {
+                    sum_short += short;
+                }
+            }
+            let better = match best_t {
+                None => true,
+                Some((bt, b_rel, b_sum)) => {
+                    max_rel
+                        .total_cmp(&b_rel)
+                        .then_with(|| sum_short.total_cmp(&b_sum))
+                        .then_with(|| t.cmp(&bt))
+                        == std::cmp::Ordering::Less
+                }
+            };
+            if better {
+                best_t = Some((t, max_rel, sum_short));
+                if max_rel == 0.0 && sum_short == 0.0 {
+                    // `elig` is sorted by target index, so no later target can improve on (0, 0, t).
+                    break;
+                }
+            }
+        }
+
+        let closest_t = best_t.map(|(t, _, _)| t);
+        let mut resource_shortfall = BTreeMap::new();
+        if let Some(t) = closest_t {
+            for r in 0..nr {
+                if !res_constrained[r] {
+                    continue;
+                }
+                let lim = eff_lim[t * nr + r];
+                if !lim.is_finite() {
+                    continue;
+                }
+                let base_used = if reason == OmissionReason::BlockedAtSnapshot {
+                    state.target_used[t * nr + r]
+                } else {
+                    0.0
+                };
+                let short = (base_used + model.demand_on(u_idx, t, r) - lim).max(0.0);
+                if short > EPSILON {
+                    resource_shortfall.insert(model.resource_names[r].clone(), short);
+                }
+            }
+        }
+
+        omissions.push(OmissionReport {
+            unit: u_name.clone(),
+            priority,
+            reason,
+            closest_eligible_target: closest_t.map(|t| model.target_names[t].clone()),
+            resource_shortfall,
+        });
+    }
+
+    omissions
+}
+
+/// Computes a mathematically sound upper bound on the number of atomic units that can be feasibly
+/// placed simultaneously: `min(placeable_units, min_r aggregate_capacity_prefix_count_r)`.
+fn compute_aggregate_placement_ceiling(
+    model: &CompiledModel,
+    eff_lim: &[f64],
+    res_constrained: &[bool],
+) -> usize {
+    let num_t = model.num_targets();
+    let num_u = model.num_units();
+    let nr = model.num_resources();
+
+    let mut target_has_fixed = vec![false; num_t];
+    let mut unit_is_fixed = vec![false; num_u];
+    let mut unit_placeable = vec![false; num_u];
+    let mut placeable_units = 0usize;
+
+    for u in 0..num_u {
+        let fixed = if let Some(init_t) = model.initial_assignment[u] {
+            model.pinned[u]
+                || model.problem.mode == SolveMode::PlacePending
+                || (model.cooldown[u] && !model.drained[init_t])
+        } else {
+            false
+        };
+        unit_is_fixed[u] = fixed;
+        if fixed && let Some(init_t) = model.initial_assignment[u] {
+            target_has_fixed[init_t] = true;
+        }
+        if fixed || !model.eligible_targets_for(u).is_empty() {
+            unit_placeable[u] = true;
+            placeable_units += 1;
+        }
+    }
+
+    let mut ceiling = placeable_units;
+    if ceiling == 0 {
+        return 0;
+    }
+
+    let mut min_demands: Vec<f64> = Vec::with_capacity(placeable_units);
+    for (r, &constrained) in res_constrained.iter().enumerate().take(nr) {
+        if !constrained {
+            continue;
+        }
+        let mut total_cap = 0.0_f64;
+        let mut usable_targets = 0usize;
+        for t in 0..num_t {
+            if !model.drained[t] || target_has_fixed[t] {
+                total_cap += eff_lim[t * nr + r];
+                usable_targets += 1;
+            }
+        }
+        if !total_cap.is_finite() {
+            continue;
+        }
+        min_demands.clear();
+        for u in 0..num_u {
+            if !unit_placeable[u] {
+                continue;
+            }
+            let min_d = if unit_is_fixed[u] {
+                let init_t = model.initial_assignment[u].unwrap();
+                model.demand_on(u, init_t, r)
+            } else {
+                let mut md = f64::INFINITY;
+                for &t in model.eligible_targets_for(u) {
+                    let d = model.demand_on(u, t, r);
+                    if d < md {
+                        md = d;
+                    }
+                }
+                if md.is_finite() { md } else { 0.0 }
+            };
+            min_demands.push(min_d.max(0.0));
+        }
+        min_demands.sort_by(|a, b| a.total_cmp(b));
+        let cap_tol = total_cap + EPSILON * (usable_targets.max(1) as f64);
+        let mut acc = 0.0_f64;
+        let mut count = 0usize;
+        for &d in &min_demands {
+            if acc + d <= cap_tol {
+                acc += d;
+                count += 1;
+            } else {
+                break;
+            }
+        }
+        ceiling = ceiling.min(count);
+    }
+
+    ceiling
 }
 
 /// Independently verifies an atomic assignment map directly against the original [`Problem`]
@@ -189,7 +522,7 @@ pub fn verify_and_build_solution_with_splits(
     let problem = &model.problem;
     let mut violations = verify_independent_full(problem, &assignments, &split_assignments);
     let mut score_viols = Vec::new();
-    let mut objective =
+    let (mut objective, verified_state) =
         score_for_assignments(model, &assignments, &split_assignments, &mut score_viols);
     if !score_viols.is_empty() && !violations.iter().any(|v| v.kind == "integrity") {
         violations.extend(score_viols);
@@ -218,7 +551,7 @@ pub fn verify_and_build_solution_with_splits(
         {
             let mut init_viols = Vec::new();
             let empty_splits = BTreeMap::new();
-            let init_score =
+            let (init_score, _) =
                 score_for_assignments(model, &initial_map, &empty_splits, &mut init_viols);
             if init_viols.is_empty() {
                 let keep_initial = match objective.improvement_over(&init_score) {
@@ -243,6 +576,28 @@ pub fn verify_and_build_solution_with_splits(
             }
         }
     }
+
+    // Zero overhead when every unit is placed: only compute omissions & placement ceiling
+    // when `!unassigned.is_empty()`.
+    let (bounds, omissions) = if unassigned.is_empty() {
+        (None, Vec::new())
+    } else {
+        let (eff_lim, res_constrained) = unscoped_capacity_limits(model);
+        let omissions =
+            build_omission_reports(model, &verified_state, &unassigned, &eff_lim, &res_constrained);
+        let bounds = if !model.has_splittable_units {
+            let ceiling = compute_aggregate_placement_ceiling(model, &eff_lim, &res_constrained);
+            Some(BoundsReport {
+                placement_ceiling: Some(ceiling),
+                objective_lower_bound: None,
+                proof_scope: Some(BoundScope::PlacementCountOnly),
+                method: Some("aggregate_capacity_ceiling".to_string()),
+            })
+        } else {
+            None
+        };
+        (bounds, omissions)
+    };
 
     // Compute moves diff against initial assignments.
     let mut moves = Vec::new();
@@ -296,6 +651,8 @@ pub fn verify_and_build_solution_with_splits(
         objective,
         violations,
         explanation,
+        bounds,
+        omissions,
         stats,
     }
 }
@@ -1963,5 +2320,141 @@ mod tests {
         assert!(viols.iter().any(|v| v.detail.contains("move_penalty")));
         assert!(viols.iter().any(|v| v.detail.contains("min_improvement")));
         assert!(viols.iter().any(|v| v.kind == "colocate" && v.detail.contains("within_scope")));
+    }
+
+    #[test]
+    fn omission_reports_and_placement_ceiling_and_roundtrip() {
+        use crate::model::LabelExpr;
+        use crate::solver::{Budget, GreedyEngine, Solver};
+
+        // 1. Positive test: covers all 3 OmissionReasons (including cap == 0 non-GPU host)
+        //    plus sound aggregate placement_ceiling.
+        let p = Problem::builder()
+            .target("t_cpu")
+            .capacity([("cpu", 10.0), ("gpu", 0.0)])
+            .label("tier", "standard")
+            .done()
+            .unit("u_ok")
+            .priority(10)
+            .demand([("cpu", 8.0), ("gpu", 0.0)])
+            .done()
+            .unit("u_blocked")
+            .priority(5)
+            .demand([("cpu", 5.0), ("gpu", 0.0)])
+            .done()
+            .unit("u_needs_gpu")
+            .priority(2)
+            .demand([("cpu", 2.0), ("gpu", 1.0)])
+            .done()
+            .unit("u_no_elig")
+            .priority(1)
+            .demand([("cpu", 1.0), ("gpu", 0.0)])
+            .require(LabelExpr::eq("tier", "fpga"))
+            .done()
+            .constraint(ConstraintSpec::Capacity {
+                resource: "cpu".to_string(),
+                max_utilization: Some(1.0),
+                max_absolute: None,
+                scope: None,
+                transient: false,
+            })
+            .constraint(ConstraintSpec::Capacity {
+                resource: "gpu".to_string(),
+                max_utilization: Some(1.0),
+                max_absolute: None,
+                scope: None,
+                transient: false,
+            })
+            .build();
+
+        // YAML roundtrip of the problem itself.
+        let yaml = p.to_yaml().expect("problem to_yaml");
+        let p_rt = Problem::from_yaml(&yaml).expect("problem from_yaml");
+        assert_eq!(p, p_rt);
+
+        let sol = GreedyEngine
+            .solve(&p_rt, Budget::default())
+            .expect("greedy solve");
+        assert!(sol.violations.is_empty(), "viols={:?}", sol.violations);
+        assert_eq!(sol.assignments.get("u_ok").map(String::as_str), Some("t_cpu"));
+        assert_eq!(sol.omissions.len(), 3);
+
+        let by_unit: BTreeMap<&str, &OmissionReport> = sol
+            .omissions
+            .iter()
+            .map(|o| (o.unit.as_str(), o))
+            .collect();
+
+        // BlockedAtSnapshot: u_blocked fits empty t_cpu (5 <= 10), blocked by u_ok (8 + 5 - 10 = 3).
+        let rep_blocked = by_unit["u_blocked"];
+        assert_eq!(rep_blocked.priority, 5);
+        assert_eq!(rep_blocked.reason, OmissionReason::BlockedAtSnapshot);
+        assert_eq!(rep_blocked.closest_eligible_target.as_deref(), Some("t_cpu"));
+        assert!((rep_blocked.resource_shortfall["cpu"] - 3.0).abs() < 1e-9);
+        assert!(!rep_blocked.resource_shortfall.contains_key("gpu"));
+
+        // ExceedsTargetCapacity with cap == 0 non-GPU host: no NaN / div-by-zero!
+        let rep_gpu = by_unit["u_needs_gpu"];
+        assert_eq!(rep_gpu.priority, 2);
+        assert_eq!(rep_gpu.reason, OmissionReason::ExceedsTargetCapacity);
+        assert_eq!(rep_gpu.closest_eligible_target.as_deref(), Some("t_cpu"));
+        assert!((rep_gpu.resource_shortfall["gpu"] - 1.0).abs() < 1e-9);
+        assert!(rep_gpu.resource_shortfall["gpu"].is_finite());
+        assert!(!rep_gpu.resource_shortfall.contains_key("cpu"));
+
+        // NoEligibleTarget: u_no_elig requires tier == fpga.
+        let rep_no_elig = by_unit["u_no_elig"];
+        assert_eq!(rep_no_elig.priority, 1);
+        assert_eq!(rep_no_elig.reason, OmissionReason::NoEligibleTarget);
+        assert_eq!(rep_no_elig.closest_eligible_target, None);
+        assert!(rep_no_elig.resource_shortfall.is_empty());
+
+        // Sound placement_ceiling:
+        // Placeable units = {u_ok (8,0), u_blocked (5,0), u_needs_gpu (2,1)} (3 units).
+        // CPU aggregate cap = 10 -> prefix sum of [2, 5, 8] fits 2 units (2+5=7 <= 10, 2+5+8=15 > 10).
+        // GPU aggregate cap = 0 -> prefix sum of [0, 0, 1] fits 2 units (0+0 <= 0, +1 > 0).
+        // Ceiling = min(3, 2, 2) = 2 >= sol.assignments.len() (1).
+        let bounds = sol.bounds.as_ref().expect("bounds must be populated");
+        assert_eq!(bounds.placement_ceiling, Some(2));
+        assert!(sol.assignments.len() <= bounds.placement_ceiling.unwrap());
+        assert_eq!(bounds.proof_scope, Some(BoundScope::PlacementCountOnly));
+        assert_eq!(bounds.method.as_deref(), Some("aggregate_capacity_ceiling"));
+
+        // JSON and YAML roundtrip of Solution with bounds & omissions.
+        let sol_json = serde_json::to_string(&sol).expect("solution to_json");
+        let sol_from_json: Solution = serde_json::from_str(&sol_json).expect("solution from_json");
+        assert_eq!(sol, sol_from_json);
+        let sol_yaml = serde_yaml::to_string(&sol).expect("solution to_yaml");
+        let sol_from_yaml: Solution = serde_yaml::from_str(&sol_yaml).expect("solution from_yaml");
+        assert_eq!(sol, sol_from_yaml);
+
+        // 2. Negative test: forcing u_blocked onto t_cpu violates cpu capacity.
+        let mut illegal = sol.assignments.clone();
+        illegal.insert("u_blocked".to_string(), "t_cpu".to_string());
+        let bad_viols = verify_independent(&p_rt, &illegal);
+        assert!(
+            bad_viols.iter().any(|v| v.kind == "capacity"),
+            "expected capacity violation, got {:?}",
+            bad_viols
+        );
+
+        // 3. Zero-overhead & skip_serializing_if check when all units are placed.
+        let p_full = Problem::builder()
+            .target("t0")
+            .capacity([("cpu", 10.0)])
+            .done()
+            .unit("u0")
+            .demand([("cpu", 4.0)])
+            .done()
+            .build();
+        let sol_full = GreedyEngine
+            .solve(&p_full, Budget::default())
+            .expect("full solve");
+        assert!(sol_full.unassigned.is_empty());
+        assert!(sol_full.bounds.is_none());
+        assert!(sol_full.omissions.is_empty());
+        let full_json = serde_json::to_string(&sol_full).expect("full to_json");
+        assert!(!full_json.contains("\"bounds\""));
+        assert!(!full_json.contains("\"omissions\""));
     }
 }

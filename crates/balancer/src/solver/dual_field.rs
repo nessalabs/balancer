@@ -8,11 +8,11 @@
 //! target-dependent demands (`CompiledModel::demand_on`), by ranking items in each target's
 //! pricing knapsack by $(\pi_j - c_{ij}) / (\sum_k \alpha_k d_{ijk})$.
 //!
-//! For problems with at most one constrained capacity dimension (`<= 1` unscoped `Capacity`
-//! resource), the fractional knapsack oracle is exact and produces a certified Lagrangian lower
-//! bound on the **incremental** cost of `movable` units (excluding sunk fixed costs and affinities
-//! of already-pinned/immutable units). For multi-dimensional capacity (`>= 2` constrained
-//! resources), the single-ratio knapsack pass is a fast surrogate heuristic bound.
+//! Computes a mathematically sound Lagrangian dual lower bound on the **incremental** cost of
+//! `movable` units (excluding sunk fixed costs and affinities of already-pinned/immutable units)
+//! for all $D \ge 1$ constrained capacity resources: for each target $t$, the knapsack subproblem
+//! is upper-bounded by the minimum of the exact surrogate-ray Lagrangian bound $U_t^{\text{ray}}$
+//! and (for $D \ge 2$) every coordinate-axis Lagrangian bound $U_t^{(r)}$.
 //!
 //! Extracts an advisory **Dual External Field** $(y_i^*, \lambda_i^*, \text{aff\_weight}, \alpha)$:
 //! - $y_i^* \in [0, 1]$: entropic facility-opening marginal probability for target $i$.
@@ -40,11 +40,10 @@ pub(crate) struct DualField {
     pub alpha: Vec<f64>,
     /// Total pricing + Barzilai-Borwein iterations performed (charged to solver evaluations).
     pub iterations: u64,
-    /// Unsmoothed fractional-knapsack Lagrangian dual value bounding the **incremental** cost of
-    /// `movable` units (excluding sunk fixed costs and affinities of already-pinned/immutable
-    /// units): a certified lower bound for `<= 1` constrained capacity resource, and a surrogate
-    /// heuristic bound for multi-D (`>= 2`).
-    #[cfg(test)]
+    /// Mathematically sound Lagrangian dual lower bound on the **incremental** cost of `movable`
+    /// units (excluding sunk fixed costs and affinities of already-pinned/immutable units), valid
+    /// for all $D \ge 1$ constrained capacity resources.
+    #[allow(dead_code)]
     pub certified_lb: f64,
 }
 
@@ -363,7 +362,12 @@ pub(crate) fn compute_dual_field(
     let mut pool: Vec<Column> = Vec::with_capacity(512);
     let mut fac_cols: Vec<Vec<usize>> = vec![Vec::new(); num_t];
     let mut seen_cols: HashSet<(usize, u64, usize)> = HashSet::with_capacity(1024);
-    let mut cand_items: Vec<(f64, usize, f64)> = Vec::with_capacity(num_u);
+    let mut cand_items: Vec<(f64, usize, f64, f64)> = Vec::with_capacity(num_u);
+    let mut axis_items: Vec<(f64, f64, f64)> = Vec::with_capacity(if constrained_count >= 2 {
+        num_u
+    } else {
+        0
+    });
     let mut rem_cap = vec![0.0_f64; nr];
     let mut int_sel_buf: Vec<u32> = Vec::with_capacity(num_u.min(256));
     let mut z_buf: Vec<f64> = Vec::with_capacity(64);
@@ -385,6 +389,7 @@ pub(crate) fn compute_dual_field(
         &mut fac_cols,
         &mut seen_cols,
         &mut cand_items,
+        &mut axis_items,
         &mut rem_cap,
         &mut int_sel_buf,
         &mut lambda_best,
@@ -443,6 +448,7 @@ pub(crate) fn compute_dual_field(
             &mut fac_cols,
             &mut seen_cols,
             &mut cand_items,
+            &mut axis_items,
             &mut rem_cap,
             &mut int_sel_buf,
             &mut lambda_cur,
@@ -483,18 +489,16 @@ pub(crate) fn compute_dual_field(
         aff_weight,
         alpha,
         iterations: dual_iters,
-        #[cfg(test)]
         certified_lb: best_lb,
     })
 }
 
-/// $O(T \cdot U \log U)$ fractional + greedy 0-1 knapsack pricer.
-/// Returns the unsmoothed fractional Lagrangian dual value bounding the **incremental** cost of
-/// `movable` units (excluding sunk fixed costs and affinities of already-pinned/immutable units;
-/// certified LB for `<= 1` constrained capacity resource, surrogate heuristic bound for multi-D
-/// `>= 2`), optionally appends newly discovered negative-reduced-cost 0-1 columns to `pool`, and
-/// writes per-target capacity shadow prices $\lambda_i \ge 0$ (break-item profit-to-weighted-demand
-/// ratio).
+/// $O(T \cdot U \log U)$ Lagrangian dual + greedy 0-1 knapsack pricer.
+/// Returns a mathematically sound Lagrangian dual lower bound on the **incremental** cost of
+/// `movable` units (excluding sunk fixed costs and affinities of already-pinned/immutable units)
+/// valid for all $D \ge 1$ constrained capacity resources, optionally appends newly discovered
+/// negative-reduced-cost 0-1 columns to `pool`, and writes per-target capacity shadow prices
+/// $\lambda_i \ge 0$ (break-item profit-to-weighted-demand ratio).
 #[allow(clippy::too_many_arguments)]
 fn price_knapsack_oracle(
     model: &CompiledModel,
@@ -509,7 +513,8 @@ fn price_knapsack_oracle(
     pool: &mut Vec<Column>,
     fac_cols: &mut [Vec<usize>],
     seen_cols: &mut HashSet<(usize, u64, usize)>,
-    cand_items: &mut Vec<(f64, usize, f64)>,
+    cand_items: &mut Vec<(f64, usize, f64, f64)>,
+    axis_items: &mut Vec<(f64, f64, f64)>,
     rem_cap: &mut [f64],
     int_sel_buf: &mut Vec<u32>,
     lambda_out: &mut [f64],
@@ -528,6 +533,16 @@ fn price_knapsack_oracle(
         let cap_base = t * nr;
         let cost_base = t * num_u;
 
+        // Aggregate surrogate capacity over finite constrained resources on target `t`.
+        let mut w_t = 0.0_f64;
+        let mut num_fin_constrained = 0usize;
+        for r in 0..nr {
+            if resource_constrained[r] && eff_cap[cap_base + r].is_finite() {
+                w_t += alpha[r] * eff_cap[cap_base + r];
+                num_fin_constrained += 1;
+            }
+        }
+
         cand_items.clear();
         for (j, &u) in movable.iter().enumerate() {
             let cij = costs[cost_base + j];
@@ -538,7 +553,8 @@ fn price_knapsack_oracle(
             if profit <= 0.0 {
                 continue;
             }
-            // Check individual feasibility across constrained resource dimensions only.
+            // Check individual feasibility across finite constrained resource dimensions only,
+            // matching the exact predicate used to build `w_t`.
             let mut fits = true;
             let mut w_agg = 0.0_f64;
             let mut any_pos_dem = false;
@@ -546,8 +562,12 @@ fn price_knapsack_oracle(
                 if !resource_constrained[r] {
                     continue;
                 }
+                let cap_r = eff_cap[cap_base + r];
+                if !cap_r.is_finite() {
+                    continue;
+                }
                 let d = model.demand_on(u, t, r);
-                if d > eff_cap[cap_base + r] + 1e-9 {
+                if d > cap_r + 1e-9 {
                     fits = false;
                     break;
                 }
@@ -559,7 +579,7 @@ fn price_knapsack_oracle(
             if !fits {
                 continue;
             }
-            // Assign +INFINITY ratio ONLY when all constrained demands are strictly 0.0 (or
+            // Assign +INFINITY ratio ONLY when all finite constrained demands are strictly 0.0 (or
             // weighted demand is 0.0) so tiny positive demands (e.g. 1e-12) never consume
             // `rem_cap` ahead of higher-ratio items.
             let ratio = if !any_pos_dem || w_agg == 0.0 {
@@ -567,10 +587,10 @@ fn price_knapsack_oracle(
             } else {
                 profit / w_agg
             };
-            cand_items.push((ratio, j, profit));
+            cand_items.push((ratio, j, profit, w_agg));
         }
 
-        let mut frac_val = 0.0_f64;
+        let mut upper_t = 0.0_f64;
         let mut int_val = 0.0_f64;
         int_sel_buf.clear();
         let mut break_ratio = 0.0_f64;
@@ -582,10 +602,71 @@ fn price_knapsack_oracle(
                     .then_with(|| a.1.cmp(&b.1))
             });
 
-            rem_cap[..nr].copy_from_slice(&eff_cap[cap_base..(cap_base + nr)]);
+            // 1. Exact surrogate-ray Lagrangian upper bound U_t^ray = min_{s >= 0} U_t(s * alpha).
+            //    For <= 1 finite constrained resource, this equals the exact 1D fractional knapsack.
+            let mut ray_val = 0.0_f64;
+            let mut used_w = 0.0_f64;
+            for &(_ratio, _j, profit, w_agg) in cand_items.iter() {
+                if w_agg <= 0.0 {
+                    ray_val += profit;
+                } else if used_w + w_agg <= w_t {
+                    used_w += w_agg;
+                    ray_val += profit;
+                } else {
+                    let rem_w = (w_t - used_w).max(0.0);
+                    if rem_w > 0.0 {
+                        ray_val += (profit / w_agg) * rem_w;
+                    }
+                    break;
+                }
+            }
+            upper_t = ray_val;
 
-            let mut frac_done = false;
-            for &(ratio, j, profit) in cand_items.iter() {
+            // 2. For multi-D (>= 2 finite constrained resources), tighten with exact coordinate-axis
+            //    Lagrangian upper bounds U_t^{(r)} = min_{s >= 0} U_t(s * e_r).
+            if num_fin_constrained >= 2 {
+                for r in 0..nr {
+                    if !resource_constrained[r] {
+                        continue;
+                    }
+                    let cap_r = eff_cap[cap_base + r];
+                    if !cap_r.is_finite() {
+                        continue;
+                    }
+                    axis_items.clear();
+                    let mut axis_val = 0.0_f64;
+                    for &(_ratio, j, profit, _w_agg) in cand_items.iter() {
+                        let d = model.demand_on(movable[j], t, r);
+                        if d <= 0.0 {
+                            axis_val += profit;
+                        } else {
+                            axis_items.push((profit / d, profit, d));
+                        }
+                    }
+                    axis_items.sort_by(|a, b| b.0.total_cmp(&a.0));
+                    let mut used_r = 0.0_f64;
+                    for &(r_ratio, profit, d) in axis_items.iter() {
+                        if used_r + d <= cap_r {
+                            used_r += d;
+                            axis_val += profit;
+                        } else {
+                            let rem_r = (cap_r - used_r).max(0.0);
+                            if rem_r > 0.0 {
+                                axis_val += r_ratio * rem_r;
+                            }
+                            break;
+                        }
+                    }
+                    if axis_val < upper_t {
+                        upper_t = axis_val;
+                    }
+                }
+            }
+
+            // 3. Greedy 0-1 packing for column generation and capacity shadow price extraction.
+            rem_cap[..nr].copy_from_slice(&eff_cap[cap_base..(cap_base + nr)]);
+            let mut break_recorded = false;
+            for &(ratio, j, profit, _w_agg) in cand_items.iter() {
                 let u = movable[j];
                 let mut fits_all = true;
                 for (r, &rc) in rem_cap.iter().enumerate().take(nr) {
@@ -604,33 +685,16 @@ fn price_knapsack_oracle(
                             *rc = (*rc - model.demand_on(u, t, r)).max(0.0);
                         }
                     }
-                    if !frac_done {
-                        frac_val += profit;
-                    }
                     int_val += profit;
                     int_sel_buf.push(j as u32);
-                } else if !frac_done {
-                    // First break item: add fractional relaxation value and record capacity shadow price.
-                    let mut frac_mult = 1.0_f64;
-                    for (r, &rc) in rem_cap.iter().enumerate().take(nr) {
-                        if !resource_constrained[r] || !rc.is_finite() {
-                            continue;
-                        }
-                        let d = model.demand_on(u, t, r);
-                        if d > 0.0 {
-                            frac_mult = frac_mult.min((rc / d).clamp(0.0, 1.0));
-                        }
-                    }
-                    if frac_mult > 0.0 {
-                        frac_val += profit * frac_mult;
-                    }
+                } else if !break_recorded {
                     // For 1D capacity, ratio == profit / demand is the exact capacity shadow price.
                     break_ratio = if ratio.is_finite() {
                         ratio.max(0.0)
                     } else {
                         0.0
                     };
-                    frac_done = true;
+                    break_recorded = true;
                     // Continue scanning to pack smaller positive-profit items into residual capacity.
                 }
             }
@@ -638,12 +702,12 @@ fn price_knapsack_oracle(
 
         lambda_out[t] = break_ratio;
 
-        // Exact 1D Lagrangian facility contribution min(0, fixed_cost[t] - frac_val), including
+        // Sound Lagrangian facility contribution min(0, fixed_cost[t] - upper_t), including
         // when `cand_items` is empty and `fixed_cost[t] < 0`.
         let fi = fixed_cost[t];
-        let rc_frac = fi - frac_val;
-        if rc_frac < 0.0 {
-            lb += rc_frac;
+        let rc_bound = fi - upper_t;
+        if rc_bound < 0.0 {
+            lb += rc_bound;
         }
 
         if allow_insert {
@@ -1165,5 +1229,411 @@ mod tests {
         assert!(steps >= 1);
         assert!(pi.iter().all(|v| v.is_finite()));
         assert!(y_marg.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn dual_field_multi_resource_2d_counterexample_is_sound() {
+        use crate::solver::{Budget, ExhaustiveEngine, Solver};
+
+        // REVIEW.md §5 counterexample:
+        // Target t0 has capacity (1, 1) and fixed_cost = 12.
+        // Jobs have profits on t0 of 10 (demand 1,0), 9 (demand 1,0), and 8 (demand 0,1).
+        // Backup target t1 has capacity (3, 3), fixed_cost = 0, and 0 affinity so all jobs fit.
+        // On t0, optimal packing takes j0 + j2 (value 18), whereas the old greedy break-item
+        // heuristic stopped at j1 and underestimated t0's packing value as 10.
+        let mut targets = BTreeMap::new();
+        targets.insert(
+            "t0".to_string(),
+            TargetSpec {
+                capacity: BTreeMap::from([("cpu".to_string(), 1.0), ("mem".to_string(), 1.0)]),
+                fixed_cost: 12.0,
+                ..Default::default()
+            },
+        );
+        targets.insert(
+            "t1".to_string(),
+            TargetSpec {
+                capacity: BTreeMap::from([("cpu".to_string(), 3.0), ("mem".to_string(), 3.0)]),
+                fixed_cost: 0.0,
+                ..Default::default()
+            },
+        );
+
+        let jobs = [
+            ("j0", 1.0, 0.0, 10.0),
+            ("j1", 1.0, 0.0, 9.0),
+            ("j2", 0.0, 1.0, 8.0),
+        ];
+        let mut units = BTreeMap::new();
+        for (name, cpu, mem, aff_t0) in jobs {
+            units.insert(
+                name.to_string(),
+                UnitSpec {
+                    demand: BTreeMap::from([("cpu".to_string(), cpu), ("mem".to_string(), mem)]),
+                    prefer: vec![PreferenceSpec {
+                        target: Some("t0".to_string()),
+                        scope: None,
+                        scope_value: None,
+                        score: aff_t0,
+                    }],
+                    ..Default::default()
+                },
+            );
+        }
+
+        let prob = Problem {
+            version: 1,
+            mode: SolveMode::Rebalance,
+            targets,
+            units,
+            constraints: vec![
+                ConstraintSpec::Capacity {
+                    resource: "cpu".to_string(),
+                    max_utilization: Some(1.0),
+                    max_absolute: None,
+                    scope: None,
+                    transient: false,
+                },
+                ConstraintSpec::Capacity {
+                    resource: "mem".to_string(),
+                    max_utilization: Some(1.0),
+                    max_absolute: None,
+                    scope: None,
+                    transient: false,
+                },
+            ],
+            goals: vec![
+                GoalSpec {
+                    priority: 0,
+                    weight: 1.0,
+                    kind: GoalKind::FixedCost,
+                },
+                GoalSpec {
+                    priority: 0,
+                    weight: 1.0,
+                    kind: GoalKind::Affinity,
+                },
+            ],
+            damping: None,
+        };
+
+        let exact = ExhaustiveEngine
+            .solve(&prob, Budget::default())
+            .expect("exhaustive solve");
+        let exact_opt = exact.objective.tiers[&0];
+        let model = CompiledModel::compile(prob).expect("compile");
+        // Optimal puts j0 + j2 on t0 (12 - 10 - 8 = -6) and j1 on t1 (0) => -6.0.
+        assert!((exact_opt - (-6.0)).abs() < 1e-9, "exact_opt={exact_opt}");
+
+        let state = AssignmentState::new(&model);
+        let movable = model.units_to_place();
+        let df = compute_dual_field(&model, &state, &movable, None).expect("dual field");
+        assert!(
+            df.certified_lb <= exact_opt + 1e-9,
+            "2D certified_lb {} exceeded exact optimum {}",
+            df.certified_lb,
+            exact_opt
+        );
+    }
+
+    #[test]
+    fn dual_field_multi_resource_3d_non_collinear_matches_exact_bound() {
+        use crate::solver::{Budget, ExhaustiveEngine, Solver};
+
+        let mut targets = BTreeMap::new();
+        targets.insert(
+            "t0".to_string(),
+            TargetSpec {
+                capacity: BTreeMap::from([
+                    ("cpu".to_string(), 2.0),
+                    ("mem".to_string(), 2.0),
+                    ("gpu".to_string(), 1.0),
+                ]),
+                fixed_cost: 25.0,
+                ..Default::default()
+            },
+        );
+        targets.insert(
+            "t1".to_string(),
+            TargetSpec {
+                capacity: BTreeMap::from([
+                    ("cpu".to_string(), 3.0),
+                    ("mem".to_string(), 1.0),
+                    ("gpu".to_string(), 2.0),
+                ]),
+                fixed_cost: 18.0,
+                ..Default::default()
+            },
+        );
+        targets.insert(
+            "t2".to_string(),
+            TargetSpec {
+                capacity: BTreeMap::from([
+                    ("cpu".to_string(), 4.0),
+                    ("mem".to_string(), 4.0),
+                    ("gpu".to_string(), 3.0),
+                ]),
+                fixed_cost: 40.0,
+                ..Default::default()
+            },
+        );
+
+        let jobs = [
+            ("u0", 2.0, 0.0, 0.0, 22.0, 5.0, 2.0),
+            ("u1", 0.0, 2.0, 0.0, 20.0, 3.0, 1.0),
+            ("u2", 0.0, 0.0, 1.0, 19.0, 17.0, 4.0),
+            ("u3", 1.0, 1.0, 0.0, 14.0, 12.0, 6.0),
+            ("u4", 1.0, 0.0, 1.0, 9.0, 16.0, 8.0),
+        ];
+        let mut units = BTreeMap::new();
+        for (name, cpu, mem, gpu, a0, a1, a2) in jobs {
+            units.insert(
+                name.to_string(),
+                UnitSpec {
+                    demand: BTreeMap::from([
+                        ("cpu".to_string(), cpu),
+                        ("mem".to_string(), mem),
+                        ("gpu".to_string(), gpu),
+                    ]),
+                    prefer: vec![
+                        PreferenceSpec {
+                            target: Some("t0".to_string()),
+                            scope: None,
+                            scope_value: None,
+                            score: a0,
+                        },
+                        PreferenceSpec {
+                            target: Some("t1".to_string()),
+                            scope: None,
+                            scope_value: None,
+                            score: a1,
+                        },
+                        PreferenceSpec {
+                            target: Some("t2".to_string()),
+                            scope: None,
+                            scope_value: None,
+                            score: a2,
+                        },
+                    ],
+                    ..Default::default()
+                },
+            );
+        }
+
+        let prob = Problem {
+            version: 1,
+            mode: SolveMode::Rebalance,
+            targets,
+            units,
+            constraints: ["cpu", "mem", "gpu"]
+                .into_iter()
+                .map(|r| ConstraintSpec::Capacity {
+                    resource: r.to_string(),
+                    max_utilization: Some(1.0),
+                    max_absolute: None,
+                    scope: None,
+                    transient: false,
+                })
+                .collect(),
+            goals: vec![
+                GoalSpec {
+                    priority: 0,
+                    weight: 1.0,
+                    kind: GoalKind::FixedCost,
+                },
+                GoalSpec {
+                    priority: 0,
+                    weight: 1.0,
+                    kind: GoalKind::Affinity,
+                },
+            ],
+            damping: None,
+        };
+
+        let exact = ExhaustiveEngine
+            .solve(&prob, Budget::default())
+            .expect("exhaustive solve");
+        let exact_opt = exact.objective.tiers[&0];
+        let model = CompiledModel::compile(prob).expect("compile");
+
+        let state = AssignmentState::new(&model);
+        let movable = model.units_to_place();
+        let df = compute_dual_field(&model, &state, &movable, None).expect("dual field");
+        assert!(
+            df.certified_lb <= exact_opt + 1e-9,
+            "3D certified_lb {} exceeded exact optimum {}",
+            df.certified_lb,
+            exact_opt
+        );
+    }
+
+    #[test]
+    fn dual_field_infinite_capacity_and_zero_demand_edge_cases_are_sound() {
+        use crate::solver::{Budget, ExhaustiveEngine, Solver};
+
+        let mut targets = BTreeMap::new();
+        targets.insert(
+            "t0".to_string(),
+            TargetSpec {
+                capacity: BTreeMap::from([("cpu".to_string(), 1.0), ("mem".to_string(), 1.0)]),
+                fixed_cost: 5.0,
+                ..Default::default()
+            },
+        );
+        targets.insert(
+            "t1".to_string(),
+            TargetSpec {
+                capacity: BTreeMap::from([("cpu".to_string(), 10.0), ("mem".to_string(), 10.0)]),
+                fixed_cost: 15.0,
+                ..Default::default()
+            },
+        );
+
+        let mut units = BTreeMap::new();
+        // Zero-demand unit on both resources with high affinity to t0.
+        units.insert(
+            "u_zero".to_string(),
+            UnitSpec {
+                demand: BTreeMap::from([("cpu".to_string(), 0.0), ("mem".to_string(), 0.0)]),
+                prefer: vec![PreferenceSpec {
+                    target: Some("t0".to_string()),
+                    scope: None,
+                    scope_value: None,
+                    score: 12.0,
+                }],
+                ..Default::default()
+            },
+        );
+        units.insert(
+            "u_cpu".to_string(),
+            UnitSpec {
+                demand: BTreeMap::from([("cpu".to_string(), 1.0), ("mem".to_string(), 0.0)]),
+                prefer: vec![PreferenceSpec {
+                    target: Some("t0".to_string()),
+                    scope: None,
+                    scope_value: None,
+                    score: 9.0,
+                }],
+                ..Default::default()
+            },
+        );
+        units.insert(
+            "u_mem".to_string(),
+            UnitSpec {
+                demand: BTreeMap::from([("cpu".to_string(), 0.0), ("mem".to_string(), 1.0)]),
+                prefer: vec![PreferenceSpec {
+                    target: Some("t0".to_string()),
+                    scope: None,
+                    scope_value: None,
+                    score: 8.0,
+                }],
+                ..Default::default()
+            },
+        );
+
+        let prob = Problem {
+            version: 1,
+            mode: SolveMode::Rebalance,
+            targets,
+            units,
+            constraints: vec![
+                ConstraintSpec::Capacity {
+                    resource: "cpu".to_string(),
+                    max_utilization: Some(1.0),
+                    max_absolute: None,
+                    scope: None,
+                    transient: false,
+                },
+                ConstraintSpec::Capacity {
+                    resource: "mem".to_string(),
+                    max_utilization: Some(1.0),
+                    max_absolute: None,
+                    scope: None,
+                    transient: false,
+                },
+            ],
+            goals: vec![
+                GoalSpec {
+                    priority: 0,
+                    weight: 1.0,
+                    kind: GoalKind::FixedCost,
+                },
+                GoalSpec {
+                    priority: 0,
+                    weight: 1.0,
+                    kind: GoalKind::Affinity,
+                },
+            ],
+            damping: None,
+        };
+
+        let exact = ExhaustiveEngine
+            .solve(&prob, Budget::default())
+            .expect("exhaustive solve");
+        let exact_opt = exact.objective.tiers[&0];
+        let model = CompiledModel::compile(prob).expect("compile");
+        let state = AssignmentState::new(&model);
+        let movable = model.units_to_place();
+        let df = compute_dual_field(&model, &state, &movable, None).expect("dual field");
+        assert!(
+            df.certified_lb <= exact_opt + 1e-9,
+            "zero-demand certified_lb {} exceeded exact optimum {}",
+            df.certified_lb,
+            exact_opt
+        );
+
+        // Also directly test price_knapsack_oracle with an infinite-capacity constrained resource
+        // on t0 (cpu = +inf, mem = 1.0) so w_agg and W_t must both skip infinite resources.
+        let nr = model.num_resources();
+        let num_t = model.num_targets();
+        let num_u = movable.len();
+        let resource_constrained = vec![true; nr];
+        let mut eff_cap = vec![1.0; num_t * nr];
+        let cpu_idx = model.resource_index["cpu"];
+        eff_cap[cpu_idx] = f64::INFINITY; // t0 has infinite cpu, finite mem=1.0
+        eff_cap[nr + cpu_idx] = 10.0;
+        let mem_idx = model.resource_index["mem"];
+        eff_cap[nr + mem_idx] = 10.0;
+        let alpha = vec![1.0; nr];
+        let fixed_cost = vec![5.0, 15.0];
+        let mut costs = vec![0.0; num_t * num_u];
+        for (j, &u) in movable.iter().enumerate() {
+            costs[j] = -model.affinity_for(u, 0);
+            costs[num_u + j] = -model.affinity_for(u, 1);
+        }
+        let pi = vec![10.0; num_u];
+        let mut pool = Vec::new();
+        let mut fac_cols = vec![Vec::new(); num_t];
+        let mut seen_cols = HashSet::new();
+        let mut cand_items = Vec::new();
+        let mut axis_items = Vec::new();
+        let mut rem_cap = vec![0.0; nr];
+        let mut int_sel_buf = Vec::new();
+        let mut lambda_out = vec![0.0; num_t];
+        let lb = price_knapsack_oracle(
+            &model,
+            &movable,
+            &resource_constrained,
+            &eff_cap,
+            &alpha,
+            &fixed_cost,
+            &costs,
+            &pi,
+            false,
+            &mut pool,
+            &mut fac_cols,
+            &mut seen_cols,
+            &mut cand_items,
+            &mut axis_items,
+            &mut rem_cap,
+            &mut int_sel_buf,
+            &mut lambda_out,
+        );
+        // All 3 units fit on t0 (cpu is infinite, total mem demand is 1.0 <= 1.0).
+        // Exact cost of putting all 3 on t0 is 5 - (12 + 9 + 8) = -24.0.
+        assert!(
+            lb.is_finite() && lb <= -24.0 + 1e-9,
+            "infinite-cap LB {lb} must be finite and <= -24.0"
+        );
     }
 }

@@ -1056,22 +1056,26 @@ impl GreedyEngine {
                         {
                             stopped = true;
                         }
-                        if !stopped {
-                            for &(aff_t, _) in &model.unit_affinity_sparse[u] {
-                                if model.is_statically_eligible(u, aff_t)
-                                    && eval_explain(
-                                        aff_t,
-                                        state,
-                                        &mut best_target,
-                                        &mut best_score,
-                                        &mut gb,
-                                    )
-                                    .is_none()
-                                {
-                                    stopped = true;
-                                    break;
-                                }
-                            }
+                        if !stopped
+                            && !model.for_each_preferred_target(
+                                u,
+                                window_len.min(64),
+                                offset,
+                                stride,
+                                |aff_t| {
+                                    !model.is_statically_eligible(u, aff_t)
+                                        || eval_explain(
+                                            aff_t,
+                                            state,
+                                            &mut best_target,
+                                            &mut best_score,
+                                            &mut gb,
+                                        )
+                                        .is_some()
+                                },
+                            )
+                        {
+                            stopped = true;
                         }
                         if !stopped {
                             for k in 0..window_len {
@@ -1208,22 +1212,26 @@ impl GreedyEngine {
                         {
                             stopped = true;
                         }
-                        if !stopped {
-                            for &(aff_t, _) in &model.unit_affinity_sparse[u] {
-                                if model.is_statically_eligible(u, aff_t)
-                                    && eval_target(
-                                        aff_t,
-                                        state,
-                                        &mut best_target,
-                                        &mut best_score,
-                                        &mut gb,
-                                    )
-                                    .is_none()
-                                {
-                                    stopped = true;
-                                    break;
-                                }
-                            }
+                        if !stopped
+                            && !model.for_each_preferred_target(
+                                u,
+                                window_len.min(64),
+                                offset,
+                                stride,
+                                |aff_t| {
+                                    !model.is_statically_eligible(u, aff_t)
+                                        || eval_target(
+                                            aff_t,
+                                            state,
+                                            &mut best_target,
+                                            &mut best_score,
+                                            &mut gb,
+                                        )
+                                        .is_some()
+                                },
+                            )
+                        {
+                            stopped = true;
                         }
                         if !stopped {
                             for k in 0..window_len {
@@ -1496,22 +1504,26 @@ impl GreedyEngine {
                     {
                         stopped = true;
                     }
-                    if !stopped {
-                        for &(aff_t, _) in &model.unit_affinity_sparse[u] {
-                            if model.is_statically_eligible(u, aff_t)
-                                && eval_target(
-                                    aff_t,
-                                    state,
-                                    &mut best_target,
-                                    &mut best_score,
-                                    &mut gb,
-                                )
-                                .is_none()
-                            {
-                                stopped = true;
-                                break;
-                            }
-                        }
+                    if !stopped
+                        && !model.for_each_preferred_target(
+                            u,
+                            window_len.min(64),
+                            offset,
+                            stride,
+                            |aff_t| {
+                                !model.is_statically_eligible(u, aff_t)
+                                    || eval_target(
+                                        aff_t,
+                                        state,
+                                        &mut best_target,
+                                        &mut best_score,
+                                        &mut gb,
+                                    )
+                                    .is_some()
+                            },
+                        )
+                    {
+                        stopped = true;
                     }
                     if !stopped {
                         for k in 0..window_len {
@@ -1764,23 +1776,27 @@ impl GreedyEngine {
                             }
                         }
                     }
-                    if keep_going {
-                        for &(aff_t, _) in &model.unit_affinity_sparse[u] {
-                            if model.is_statically_eligible(u, aff_t)
-                                && !consider_atomic(
-                                    aff_t,
-                                    state,
-                                    evaluations,
-                                    gb,
-                                    &mut best_action,
-                                    &mut best_atomic_t,
-                                    &mut best_delta,
-                                )
-                            {
-                                keep_going = false;
-                                break;
-                            }
-                        }
+                    if keep_going
+                        && !model.for_each_preferred_target(
+                            u,
+                            window_len.min(64),
+                            offset,
+                            stride,
+                            |aff_t| {
+                                !model.is_statically_eligible(u, aff_t)
+                                    || consider_atomic(
+                                        aff_t,
+                                        state,
+                                        evaluations,
+                                        gb,
+                                        &mut best_action,
+                                        &mut best_atomic_t,
+                                        &mut best_delta,
+                                    )
+                            },
+                        )
+                    {
+                        keep_going = false;
                     }
                     if keep_going {
                         for k in 0..window_len {

@@ -24,6 +24,7 @@ pub use solver::{
     SolverPreset,
 };
 pub use verifier::{
-    verify_independent, verify_independent_full, CandidateReport, ConstraintViolation, Explanation,
-    Move, Solution, SolveStats, SolveStatus, SplitPart, UnitDecision,
+    verify_independent, verify_independent_full, BoundScope, BoundsReport, CandidateReport,
+    ConstraintViolation, Explanation, Move, OmissionReason, OmissionReport, Solution, SolveStats,
+    SolveStatus, SplitPart, UnitDecision,
 };

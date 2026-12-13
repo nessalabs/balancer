@@ -179,6 +179,18 @@ pub(crate) fn cmp_dense_lex_with_err(
     Ordering::Equal
 }
 
+/// Cap dense `[bucket * num_targets]` `Spread` occupancy tables to 4 MiB (`1_000_000 * 4 B`).
+const MAX_SPREAD_TARGET_SLOTS: usize = 1_000_000;
+/// Cap dense `[bucket * num_locs]` `Spread` scope occupancy tables to 4 MiB (`1_000_000 * 4 B`).
+const MAX_SPREAD_SCOPE_SLOTS: usize = 1_000_000;
+/// Buckets with `<= 16` units scan inline when dense target tables are disabled.
+const SPREAD_TINY_BUCKET_LEN: usize = 16;
+
+#[inline]
+fn spread_sparse_key(bid: usize, t: usize) -> u64 {
+    ((bid as u64) << 32) | (t as u64 & 0xFFFF_FFFF)
+}
+
 #[derive(Clone, Debug)]
 pub enum CompiledConstraint {
     Capacity {
@@ -214,6 +226,15 @@ pub enum CompiledConstraint {
         target_location_id: Vec<Option<usize>>,
         max_per_scope: Option<usize>,
         min_scopes: Option<usize>,
+        /// Tier-1 dense `[bid * num_targets + t]` occupancy index when `num_buckets * num_targets <= 1M`.
+        target_dense_idx: Option<usize>,
+        /// Tier-2 pre-reserved sparse `HashMap<(bid, t), u32>` index for buckets with `len > 16`
+        /// when `target_dense_idx.is_none()`.
+        target_sparse_idx: Option<usize>,
+        /// Dense `[bid * num_locs + loc_id]` scope occupancy index when `num_buckets * num_locs <= 1M`.
+        scope_dense_idx: Option<usize>,
+        /// Number of distinct target location IDs (`0` if no target has the location key).
+        num_locs: usize,
     },
     Colocate {
         colocate_idx: Option<usize>,
@@ -482,8 +503,20 @@ pub struct CompiledModel {
     pub target_labels: Vec<BTreeMap<String, LabelValue>>,
     pub target_scopes: Vec<BTreeMap<String, String>>,
     pub unit_groups: Vec<BTreeMap<String, String>>,
-    /// Sparse per-unit affinity entries `[(target_idx, score)]` (zero N x M matrix).
+    /// Sparse per-unit explicit target affinity entries `[(target_idx, score)]` (zero N x M matrix).
     pub unit_affinity_sparse: Vec<Vec<(usize, f64)>>,
+    /// Number of distinct scope keys referenced by unit `prefer_scope` rules (0 when unused).
+    pub scope_pref_key_count: usize,
+    /// Map from scope key name to compact key id `[0..scope_pref_key_count)` (empty when unused).
+    pub scope_pref_key_index: HashMap<String, usize>,
+    /// Per scope key, map from scope value string to compact `u32` value id (empty when unused).
+    pub scope_pref_val_index: Vec<HashMap<String, u32>>,
+    /// Flat `[t * scope_pref_key_count + key_id] -> val_id` (`u32::MAX` if target lacks key; empty when unused).
+    pub target_scope_pref_val: Vec<u32>,
+    /// Inverted index `[key_id][val_id] -> Vec<target_idx>` (empty when unused).
+    pub scope_pref_targets: Vec<Vec<Vec<usize>>>,
+    /// Per-unit aggregated `(key_id, val_id, score)` scope preferences (empty when unused).
+    pub unit_scope_prefs: Vec<Vec<(u32, u32, f64)>>,
 
     /// Deduplicated static eligibility groups: each signature stores its eligible targets once.
     pub elig_groups: Vec<Vec<usize>>,
@@ -521,6 +554,14 @@ pub struct CompiledModel {
     pub distinct_group_table_sizes: Vec<(usize, usize)>,
     /// Table lengths `num_buckets * num_within` for each `Colocate` using O(1) `ColocateSlot`s.
     pub colocate_table_sizes: Vec<usize>,
+    /// Table lengths `num_buckets * num_targets` for dense `Spread.max_per_target` tables.
+    pub spread_target_table_sizes: Vec<usize>,
+    /// Pre-reserved `HashMap` capacities for sparse `Spread.max_per_target` tables (`len > 16` buckets).
+    pub spread_target_sparse_caps: Vec<usize>,
+    /// `(num_buckets, num_locs)` for dense `Spread` scope occupancy tables.
+    pub spread_scope_table_sizes: Vec<(usize, usize)>,
+    /// True iff any `Spread` constraint uses a dense or sparse occupancy table.
+    pub has_spread_occupancy_tables: bool,
     pub has_non_separable_goals: bool,
     pub has_peak_quota_goal: bool,
     pub has_pack_goal: bool,
@@ -717,6 +758,66 @@ impl CompiledModel {
         let mut unit_groups = Vec::with_capacity(num_units);
         let mut unit_affinity_sparse: Vec<Vec<(usize, f64)>> = Vec::with_capacity(num_units);
 
+        // Pre-scan whether any unit uses `prefer_scope` so problems without scope preferences
+        // pay zero memory and zero CPU overhead.
+        let mut scope_pref_key_index: HashMap<String, usize> = HashMap::new();
+        for spec in &unit_specs {
+            for pref in &spec.prefer {
+                if let (None, Some(s_key), Some(_)) = (&pref.target, &pref.scope, &pref.scope_value)
+                    && !scope_pref_key_index.contains_key(s_key)
+                {
+                    let kid = scope_pref_key_index.len();
+                    scope_pref_key_index.insert(s_key.clone(), kid);
+                }
+            }
+        }
+        let scope_pref_key_count = scope_pref_key_index.len();
+        let mut scope_pref_val_index: Vec<HashMap<String, u32>> = if scope_pref_key_count > 0 {
+            vec![HashMap::new(); scope_pref_key_count]
+        } else {
+            Vec::new()
+        };
+        let mut target_scope_pref_val: Vec<u32> = if scope_pref_key_count > 0 {
+            vec![u32::MAX; num_targets * scope_pref_key_count]
+        } else {
+            Vec::new()
+        };
+        let mut scope_pref_targets: Vec<Vec<Vec<usize>>> = if scope_pref_key_count > 0 {
+            vec![Vec::new(); scope_pref_key_count]
+        } else {
+            Vec::new()
+        };
+        if scope_pref_key_count > 0 {
+            // Deterministic key list for cache-friendly O(M * K) target indexing.
+            let mut key_names = vec![String::new(); scope_pref_key_count];
+            for (k, &kid) in &scope_pref_key_index {
+                key_names[kid] = k.clone();
+            }
+            for (t_idx, scopes) in target_scopes.iter().enumerate() {
+                let row = t_idx * scope_pref_key_count;
+                for (kid, k_name) in key_names.iter().enumerate() {
+                    if let Some(s_val) = scopes.get(k_name) {
+                        let vmap = &mut scope_pref_val_index[kid];
+                        let vid = if let Some(&existing) = vmap.get(s_val) {
+                            existing
+                        } else {
+                            let next = vmap.len() as u32;
+                            vmap.insert(s_val.clone(), next);
+                            scope_pref_targets[kid].push(Vec::new());
+                            next
+                        };
+                        target_scope_pref_val[row + kid] = vid;
+                        scope_pref_targets[kid][vid as usize].push(t_idx);
+                    }
+                }
+            }
+        }
+        let mut unit_scope_prefs: Vec<Vec<(u32, u32, f64)>> = if scope_pref_key_count > 0 {
+            Vec::with_capacity(num_units)
+        } else {
+            Vec::new()
+        };
+
         for (u_idx, spec) in unit_specs.iter().enumerate() {
             let u_name = &unit_names[u_idx];
             for (r_name, &dem) in &spec.demand {
@@ -860,6 +961,7 @@ impl CompiledModel {
             }
 
             let mut aff_map: BTreeMap<usize, f64> = BTreeMap::new();
+            let mut scope_map: BTreeMap<(u32, u32), f64> = BTreeMap::new();
             for pref in &spec.prefer {
                 if !pref.score.is_finite() {
                     return Err(CompileError::InvalidPreference {
@@ -879,15 +981,15 @@ impl CompiledModel {
                         }
                     }
                     (None, Some(s_key), Some(s_val)) => {
-                        for (t_idx, scopes) in target_scopes.iter().enumerate() {
-                            if scopes.get(s_key).is_some_and(|v| v == s_val) {
-                                let entry = aff_map.entry(t_idx).or_insert(0.0);
-                                *entry += pref.score;
-                                if !entry.is_finite() {
-                                    return Err(CompileError::InvalidPreference {
-                                        unit: u_name.clone(),
-                                    });
-                                }
+                        if let Some(&kid) = scope_pref_key_index.get(s_key)
+                            && let Some(&vid) = scope_pref_val_index[kid].get(s_val)
+                        {
+                            let entry = scope_map.entry((kid as u32, vid)).or_insert(0.0);
+                            *entry += pref.score;
+                            if !entry.is_finite() {
+                                return Err(CompileError::InvalidPreference {
+                                    unit: u_name.clone(),
+                                });
                             }
                         }
                     }
@@ -897,6 +999,62 @@ impl CompiledModel {
                         });
                     }
                 }
+            }
+            if scope_pref_key_count > 0 {
+                let sprefs: Vec<(u32, u32, f64)> = scope_map
+                    .into_iter()
+                    .filter(|&(_, s)| s != 0.0)
+                    .map(|((kid, vid), s)| (kid, vid, s))
+                    .collect();
+                // Fast guard against additive overflow across explicit + multiple scope prefs:
+                // only inspect individual targets when the worst-case sum could overflow f64.
+                if !sprefs.is_empty() {
+                    let mut sum_pos = 0.0_f64;
+                    let mut sum_neg = 0.0_f64;
+                    for &(_, _, s) in &sprefs {
+                        if s > 0.0 {
+                            sum_pos += s;
+                        } else {
+                            sum_neg += s;
+                        }
+                    }
+                    let multi_scope_risk =
+                        sprefs.len() > 1 && (!sum_pos.is_finite() || !sum_neg.is_finite());
+                    if multi_scope_risk {
+                        for t_idx in 0..num_targets {
+                            let mut total = aff_map.get(&t_idx).copied().unwrap_or(0.0);
+                            let base = t_idx * scope_pref_key_count;
+                            for &(kid, vid, s) in &sprefs {
+                                if target_scope_pref_val[base + kid as usize] == vid {
+                                    total += s;
+                                }
+                            }
+                            if !total.is_finite() {
+                                return Err(CompileError::InvalidPreference {
+                                    unit: u_name.clone(),
+                                });
+                            }
+                        }
+                    } else if !aff_map.is_empty() {
+                        for (&t_idx, &ts) in &aff_map {
+                            if !(ts + sum_pos).is_finite() || !(ts + sum_neg).is_finite() {
+                                let mut total = ts;
+                                let base = t_idx * scope_pref_key_count;
+                                for &(kid, vid, s) in &sprefs {
+                                    if target_scope_pref_val[base + kid as usize] == vid {
+                                        total += s;
+                                    }
+                                }
+                                if !total.is_finite() {
+                                    return Err(CompileError::InvalidPreference {
+                                        unit: u_name.clone(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                unit_scope_prefs.push(sprefs);
             }
             unit_affinity_sparse.push(aff_map.into_iter().collect());
         }
@@ -1015,6 +1173,9 @@ impl CompiledModel {
         let mut depend_table_sizes: Vec<usize> = Vec::new();
         let mut distinct_group_table_sizes: Vec<(usize, usize)> = Vec::new();
         let mut colocate_table_sizes: Vec<usize> = Vec::new();
+        let mut spread_target_table_sizes: Vec<usize> = Vec::new();
+        let mut spread_target_sparse_caps: Vec<usize> = Vec::new();
+        let mut spread_scope_table_sizes: Vec<(usize, usize)> = Vec::new();
         let mut scoped_cap_table_sizes: Vec<(usize, bool)> = Vec::new();
         for c in &problem.constraints {
             match c {
@@ -1248,6 +1409,44 @@ impl CompiledModel {
                         }
                     }
 
+                    let num_buckets = bucket_units.len();
+                    let num_locs = loc_map.len();
+                    let mut target_dense_idx = None;
+                    let mut target_sparse_idx = None;
+                    if max_per_target.is_some() && num_buckets > 0 && num_targets > 0 {
+                        if let Some(slots) = num_buckets.checked_mul(num_targets)
+                            && slots <= MAX_SPREAD_TARGET_SLOTS
+                        {
+                            let idx = spread_target_table_sizes.len();
+                            spread_target_table_sizes.push(slots);
+                            target_dense_idx = Some(idx);
+                        } else if num_buckets <= u32::MAX as usize
+                            && num_targets <= u32::MAX as usize
+                        {
+                            let large_cap: usize = bucket_units
+                                .iter()
+                                .filter(|b| b.len() > SPREAD_TINY_BUCKET_LEN)
+                                .map(Vec::len)
+                                .sum();
+                            if large_cap > 0 {
+                                let idx = spread_target_sparse_caps.len();
+                                spread_target_sparse_caps.push(large_cap);
+                                target_sparse_idx = Some(idx);
+                            }
+                        }
+                    }
+                    let mut scope_dense_idx = None;
+                    if (max_per_scope.is_some() || min_scopes.is_some())
+                        && num_buckets > 0
+                        && num_locs > 0
+                        && let Some(slots) = num_buckets.checked_mul(num_locs)
+                        && slots <= MAX_SPREAD_SCOPE_SLOTS
+                    {
+                        let idx = spread_scope_table_sizes.len();
+                        spread_scope_table_sizes.push((num_buckets, num_locs));
+                        scope_dense_idx = Some(idx);
+                    }
+
                     let label = group.clone().unwrap_or_else(|| "where_unit".to_string());
                     constraints.push(CompiledConstraint::Spread {
                         label,
@@ -1260,6 +1459,10 @@ impl CompiledModel {
                         target_location_id,
                         max_per_scope: *max_per_scope,
                         min_scopes: *min_scopes,
+                        target_dense_idx,
+                        target_sparse_idx,
+                        scope_dense_idx,
+                        num_locs,
                     });
                 }
                 ConstraintSpec::Colocate {
@@ -2124,6 +2327,12 @@ impl CompiledModel {
             target_scopes,
             unit_groups,
             unit_affinity_sparse,
+            scope_pref_key_count,
+            scope_pref_key_index,
+            scope_pref_val_index,
+            target_scope_pref_val,
+            scope_pref_targets,
+            unit_scope_prefs,
             elig_groups,
             unit_elig_group,
             elig_group_requires,
@@ -2143,6 +2352,12 @@ impl CompiledModel {
             depend_table_sizes,
             distinct_group_table_sizes,
             colocate_table_sizes,
+            has_spread_occupancy_tables: !spread_target_table_sizes.is_empty()
+                || !spread_target_sparse_caps.is_empty()
+                || !spread_scope_table_sizes.is_empty(),
+            spread_target_table_sizes,
+            spread_target_sparse_caps,
+            spread_scope_table_sizes,
             has_non_separable_goals,
             has_peak_quota_goal,
             has_pack_goal,
@@ -2315,13 +2530,69 @@ impl CompiledModel {
     #[inline]
     pub fn affinity_for(&self, u: usize, t: usize) -> f64 {
         let sparse = &self.unit_affinity_sparse[u];
-        if sparse.is_empty() {
-            return 0.0;
+        let mut total = if sparse.is_empty() {
+            0.0
+        } else {
+            match sparse.binary_search_by_key(&t, |&(tid, _)| tid) {
+                Ok(idx) => sparse[idx].1,
+                Err(_) => 0.0,
+            }
+        };
+        if self.scope_pref_key_count > 0 {
+            let sprefs = &self.unit_scope_prefs[u];
+            if !sprefs.is_empty() {
+                let base = t * self.scope_pref_key_count;
+                for &(kid, vid, score) in sprefs {
+                    if self.target_scope_pref_val[base + kid as usize] == vid {
+                        total += score;
+                    }
+                }
+            }
         }
-        match sparse.binary_search_by_key(&t, |&(tid, _)| tid) {
-            Ok(idx) => sparse[idx].1,
-            Err(_) => 0.0,
+        total
+    }
+
+    /// Visits explicit target preferences (`unit_affinity_sparse[u]`) and up to `cap_per_scope`
+    /// strided targets from `scope_pref_targets[kid][vid]` for positive-score `unit_scope_prefs[u]`.
+    /// Stops early and returns `false` if `f(t)` returns `false`; returns `true` if all candidates
+    /// were visited.
+    #[inline]
+    pub fn for_each_preferred_target(
+        &self,
+        u: usize,
+        cap_per_scope: usize,
+        offset: usize,
+        stride: usize,
+        mut f: impl FnMut(usize) -> bool,
+    ) -> bool {
+        for &(aff_t, _) in &self.unit_affinity_sparse[u] {
+            if !f(aff_t) {
+                return false;
+            }
         }
+        if self.scope_pref_key_count > 0 && cap_per_scope > 0 {
+            let step = stride.max(1);
+            for &(kid, vid, score) in &self.unit_scope_prefs[u] {
+                if score <= 0.0 {
+                    continue;
+                }
+                let targets = &self.scope_pref_targets[kid as usize][vid as usize];
+                let len = targets.len();
+                if len == 0 {
+                    continue;
+                }
+                let k_lim = len.min(cap_per_scope);
+                let start = offset % len;
+                let eff_step = if k_lim == len { 1 } else { step };
+                for k in 0..k_lim {
+                    let t = targets[(start + k.wrapping_mul(eff_step)) % len];
+                    if !f(t) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
     }
 
     /// Lazily computes static rejection reasons (`Drain` / `Require`) for `(u, t)`.
@@ -2533,6 +2804,16 @@ pub struct AssignmentState {
     pub colocate_violation_units: usize,
     /// Running O(1) count of placed occupancies violating a `Colocate` missing-`B` requirement.
     pub colocate_missing_agreed: usize,
+    /// Per dense `Spread.max_per_target` constraint: flat `[bid * num_targets + t]` occupancy counts.
+    pub spread_target_counts: Vec<Vec<u32>>,
+    /// Per sparse `Spread.max_per_target` constraint (buckets with `len > 16`): `(bid << 32) | t -> count`.
+    pub spread_target_sparse: Vec<HashMap<u64, u32>>,
+    /// Per dense `Spread` scope constraint: flat `[bid * num_locs + loc_id]` occupancy counts.
+    pub spread_scope_counts: Vec<Vec<u32>>,
+    /// Per dense `Spread` scope constraint: `[bid]` count of distinct occupied scopes.
+    pub spread_distinct_scopes: Vec<Vec<usize>>,
+    /// Per dense `Spread` scope constraint: `[bid]` total placed unit occupancies (atomic + split parts).
+    pub spread_placed_parts: Vec<Vec<usize>>,
     pub total_moves: usize,
     pub outgoing_moves: Vec<usize>,
     pub incoming_moves: Vec<usize>,
@@ -2625,6 +2906,31 @@ impl AssignmentState {
                 .collect(),
             colocate_violation_units: 0,
             colocate_missing_agreed: 0,
+            spread_target_counts: model
+                .spread_target_table_sizes
+                .iter()
+                .map(|&sz| vec![0u32; sz])
+                .collect(),
+            spread_target_sparse: model
+                .spread_target_sparse_caps
+                .iter()
+                .map(|&cap| HashMap::with_capacity(cap))
+                .collect(),
+            spread_scope_counts: model
+                .spread_scope_table_sizes
+                .iter()
+                .map(|&(nb, nl)| vec![0u32; nb * nl])
+                .collect(),
+            spread_distinct_scopes: model
+                .spread_scope_table_sizes
+                .iter()
+                .map(|&(nb, _)| vec![0usize; nb])
+                .collect(),
+            spread_placed_parts: model
+                .spread_scope_table_sizes
+                .iter()
+                .map(|&(nb, _)| vec![0usize; nb])
+                .collect(),
             total_moves: 0,
             outgoing_moves: vec![0; model.num_targets()],
             incoming_moves: vec![0; model.num_targets()],
@@ -3040,19 +3346,78 @@ impl AssignmentState {
         if !model.depend_table_sizes.is_empty()
             || !model.distinct_group_table_sizes.is_empty()
             || !model.colocate_table_sizes.is_empty()
+            || model.has_spread_occupancy_tables
         {
-            self.update_depend_and_distinct(model, u, t, true);
+            self.update_occupancy_tables(model, u, t, true);
         }
     }
 
     #[inline]
-    fn update_depend_and_distinct(
+    fn spread_target_count(
+        &self,
+        num_targets: usize,
+        target_dense_idx: Option<usize>,
+        target_sparse_idx: Option<usize>,
+        bucket_units: &[Vec<usize>],
+        bid: usize,
+        t: usize,
+    ) -> usize {
+        if let Some(td_idx) = target_dense_idx {
+            return self.spread_target_counts[td_idx][bid * num_targets + t] as usize;
+        }
+        let members = &bucket_units[bid];
+        if let Some(ts_idx) = target_sparse_idx
+            && members.len() > SPREAD_TINY_BUCKET_LEN
+        {
+            return self.spread_target_sparse[ts_idx]
+                .get(&spread_sparse_key(bid, t))
+                .copied()
+                .unwrap_or(0) as usize;
+        }
+        let mut existing = 0usize;
+        for &other_u in members {
+            self.for_each_unit_target(other_u, |ot| {
+                if ot == t {
+                    existing += 1;
+                }
+            });
+        }
+        existing
+    }
+
+    #[inline]
+    fn spread_scope_count(
+        &self,
+        scope_dense_idx: Option<usize>,
+        num_locs: usize,
+        bucket_units: &[Vec<usize>],
+        target_location_id: &[Option<usize>],
+        bid: usize,
+        loc_id: usize,
+    ) -> usize {
+        if let Some(sd_idx) = scope_dense_idx {
+            return self.spread_scope_counts[sd_idx][bid * num_locs + loc_id] as usize;
+        }
+        let mut existing = 0usize;
+        for &other_u in &bucket_units[bid] {
+            self.for_each_unit_target(other_u, |ot| {
+                if target_location_id[ot] == Some(loc_id) {
+                    existing += 1;
+                }
+            });
+        }
+        existing
+    }
+
+    #[inline]
+    fn update_occupancy_tables(
         &mut self,
         model: &CompiledModel,
         u: usize,
         t: usize,
         add: bool,
     ) {
+        let num_targets = model.num_targets();
         for &ci in &model.non_quota_constraints {
             match &model.constraints[ci] {
                 CompiledConstraint::Depend {
@@ -3132,6 +3497,64 @@ impl AssignmentState {
                         }
                     }
                 }
+                CompiledConstraint::Spread {
+                    unit_bucket_id,
+                    bucket_units,
+                    target_location_id,
+                    target_dense_idx,
+                    target_sparse_idx,
+                    scope_dense_idx,
+                    num_locs,
+                    ..
+                } => {
+                    if let Some(bid) = unit_bucket_id[u] {
+                        if let Some(td_idx) = target_dense_idx {
+                            let slot =
+                                &mut self.spread_target_counts[*td_idx][bid * num_targets + t];
+                            if add {
+                                *slot += 1;
+                            } else {
+                                *slot -= 1;
+                            }
+                        } else if let Some(ts_idx) = target_sparse_idx
+                            && bucket_units[bid].len() > SPREAD_TINY_BUCKET_LEN
+                        {
+                            let key = spread_sparse_key(bid, t);
+                            let map = &mut self.spread_target_sparse[*ts_idx];
+                            if add {
+                                *map.entry(key).or_insert(0) += 1;
+                            } else if let Some(cnt) = map.get_mut(&key) {
+                                if *cnt <= 1 {
+                                    map.remove(&key);
+                                } else {
+                                    *cnt -= 1;
+                                }
+                            }
+                        }
+                        if let Some(sd_idx) = scope_dense_idx {
+                            if add {
+                                self.spread_placed_parts[*sd_idx][bid] += 1;
+                            } else {
+                                self.spread_placed_parts[*sd_idx][bid] -= 1;
+                            }
+                            if let Some(loc_id) = target_location_id[t] {
+                                let slot =
+                                    &mut self.spread_scope_counts[*sd_idx][bid * *num_locs + loc_id];
+                                if add {
+                                    if *slot == 0 {
+                                        self.spread_distinct_scopes[*sd_idx][bid] += 1;
+                                    }
+                                    *slot += 1;
+                                } else {
+                                    *slot -= 1;
+                                    if *slot == 0 {
+                                        self.spread_distinct_scopes[*sd_idx][bid] -= 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -3173,8 +3596,9 @@ impl AssignmentState {
             if !model.depend_table_sizes.is_empty()
                 || !model.distinct_group_table_sizes.is_empty()
                 || !model.colocate_table_sizes.is_empty()
+                || model.has_spread_occupancy_tables
             {
-                self.update_depend_and_distinct(model, u, t, true);
+                self.update_occupancy_tables(model, u, t, true);
             }
         }
 
@@ -3200,8 +3624,8 @@ impl AssignmentState {
 
     /// Exact algebraic inverse of [`Self::place_split`]: removes a currently-split unit `u`,
     /// restoring resource usage, transient incoming usage, quotas, churn counters, incremental
-    /// constraint tables (`Depend`, `MaxDistinctGroups`, `Colocate`), and separable scores in
-    /// reverse part order. Returns `Some(parts)` if `u` was split.
+    /// constraint tables (`Depend`, `MaxDistinctGroups`, `Colocate`, `Spread`), and separable
+    /// scores in reverse part order. Returns `Some(parts)` if `u` was split.
     pub fn unplace_split(
         &mut self,
         model: &CompiledModel,
@@ -3272,8 +3696,9 @@ impl AssignmentState {
             if !model.depend_table_sizes.is_empty()
                 || !model.distinct_group_table_sizes.is_empty()
                 || !model.colocate_table_sizes.is_empty()
+                || model.has_spread_occupancy_tables
             {
-                self.update_depend_and_distinct(model, u, t, false);
+                self.update_occupancy_tables(model, u, t, false);
             }
             self.add_separable_part_deltas(model, u, t, frac, -1.0);
         }
@@ -3626,38 +4051,41 @@ impl AssignmentState {
                     location_key,
                     target_location_id,
                     max_per_scope,
+                    target_dense_idx,
+                    target_sparse_idx,
+                    scope_dense_idx,
+                    num_locs,
                     ..
                 } => {
                     let Some(bid) = unit_bucket_id[u] else {
                         continue;
                     };
-                    let members = &bucket_units[bid];
                     if let Some(max_t) = max_per_target {
-                        let mut existing = 0usize;
-                        for &other_u in members {
-                            self.for_each_unit_target(other_u, |ot| {
-                                if ot == t {
-                                    existing += 1;
-                                }
-                            });
-                            if existing + 1 > *max_t {
-                                return false;
-                            }
+                        let existing = self.spread_target_count(
+                            model.num_targets(),
+                            *target_dense_idx,
+                            *target_sparse_idx,
+                            bucket_units,
+                            bid,
+                            t,
+                        );
+                        if existing + 1 > *max_t {
+                            return false;
                         }
                     }
                     if let (Some(_), Some(max_s)) = (location_key, max_per_scope)
                         && let Some(loc_id) = target_location_id[t]
                     {
-                        let mut existing = 0usize;
-                        for &other_u in members {
-                            self.for_each_unit_target(other_u, |ot| {
-                                if target_location_id[ot] == Some(loc_id) {
-                                    existing += 1;
-                                }
-                            });
-                            if existing + 1 > *max_s {
-                                return false;
-                            }
+                        let existing = self.spread_scope_count(
+                            *scope_dense_idx,
+                            *num_locs,
+                            bucket_units,
+                            target_location_id,
+                            bid,
+                            loc_id,
+                        );
+                        if existing + 1 > *max_s {
+                            return false;
                         }
                     }
                 }
@@ -3794,6 +4222,8 @@ impl AssignmentState {
                     location_key,
                     target_location_id,
                     max_per_scope,
+                    scope_dense_idx,
+                    num_locs,
                     ..
                 } => {
                     if let (Some(bid), Some(_), Some(max_s)) =
@@ -3805,14 +4235,14 @@ impl AssignmentState {
                             .filter(|&&pt| target_location_id[pt] == Some(loc_id))
                             .count();
                         if picked_in_loc > 0 {
-                            let mut existing = 0usize;
-                            for &other_u in &bucket_units[bid] {
-                                self.for_each_unit_target(other_u, |ot| {
-                                    if target_location_id[ot] == Some(loc_id) {
-                                        existing += 1;
-                                    }
-                                });
-                            }
+                            let existing = self.spread_scope_count(
+                                *scope_dense_idx,
+                                *num_locs,
+                                bucket_units,
+                                target_location_id,
+                                bid,
+                                loc_id,
+                            );
                             if existing + picked_in_loc + 1 > *max_s {
                                 return false;
                             }
@@ -3978,10 +4408,11 @@ impl AssignmentState {
                     location_key: Some(_),
                     target_location_id,
                     max_per_scope: Some(max_s),
+                    scope_dense_idx,
+                    num_locs,
                     ..
                 } => {
                     if let Some(bid) = unit_bucket_id[u] {
-                        let members = &bucket_units[bid];
                         for (i, &(t, _)) in parts.iter().enumerate() {
                             let Some(loc_id) = target_location_id[t] else {
                                 continue;
@@ -3996,14 +4427,14 @@ impl AssignmentState {
                                 .iter()
                                 .filter(|&&(pt, _)| target_location_id[pt] == Some(loc_id))
                                 .count();
-                            let mut existing = 0usize;
-                            for &other_u in members {
-                                self.for_each_unit_target(other_u, |ot| {
-                                    if target_location_id[ot] == Some(loc_id) {
-                                        existing += 1;
-                                    }
-                                });
-                            }
+                            let existing = self.spread_scope_count(
+                                *scope_dense_idx,
+                                *num_locs,
+                                bucket_units,
+                                target_location_id,
+                                bid,
+                                loc_id,
+                            );
                             if existing + added > *max_s {
                                 return false;
                             }
@@ -4746,8 +5177,9 @@ impl AssignmentState {
         if !model.depend_table_sizes.is_empty()
             || !model.distinct_group_table_sizes.is_empty()
             || !model.colocate_table_sizes.is_empty()
+            || model.has_spread_occupancy_tables
         {
-            self.update_depend_and_distinct(model, u, t, false);
+            self.update_occupancy_tables(model, u, t, false);
         }
 
         self.add_separable_deltas(model, u, t, -1.0);
@@ -4860,6 +5292,10 @@ impl AssignmentState {
                     target_location_id,
                     max_per_scope,
                     min_scopes,
+                    target_dense_idx,
+                    target_sparse_idx,
+                    scope_dense_idx,
+                    num_locs,
                     ..
                 } => {
                     let Some(bid) = unit_bucket_id[u] else {
@@ -4867,74 +5303,91 @@ impl AssignmentState {
                     };
                     let members = &bucket_units[bid];
                     if let Some(max_t) = max_per_target {
-                        let mut existing = 0usize;
-                        for &other_u in members {
-                            self.for_each_unit_target(other_u, |ot| {
-                                if ot == t {
-                                    existing += 1;
-                                }
-                            });
-                            if existing + 1 > *max_t {
-                                return false;
-                            }
+                        let existing = self.spread_target_count(
+                            model.num_targets(),
+                            *target_dense_idx,
+                            *target_sparse_idx,
+                            bucket_units,
+                            bid,
+                            t,
+                        );
+                        if existing + 1 > *max_t {
+                            return false;
                         }
                     }
                     if let (Some(_), Some(max_s)) = (location_key, max_per_scope)
                         && let Some(loc_id) = target_location_id[t]
                     {
-                        let mut existing = 0usize;
-                        for &other_u in members {
-                            self.for_each_unit_target(other_u, |ot| {
-                                if target_location_id[ot] == Some(loc_id) {
-                                    existing += 1;
-                                }
-                            });
-                            if existing + 1 > *max_s {
-                                return false;
-                            }
+                        let existing = self.spread_scope_count(
+                            *scope_dense_idx,
+                            *num_locs,
+                            bucket_units,
+                            target_location_id,
+                            bid,
+                            loc_id,
+                        );
+                        if existing + 1 > *max_s {
+                            return false;
                         }
                     }
                     if let Some(min_s) = min_scopes
                         && *min_s >= 1
                     {
-                        let mut seen_locs: [usize; 16] = [usize::MAX; 16];
-                        let mut distinct = 0usize;
-                        if let Some(cand_loc) = target_location_id[t] {
-                            seen_locs[0] = cand_loc;
-                            distinct = 1;
-                        }
-                        let mut extra_locs: Vec<usize> = Vec::new();
-                        let mut remaining_unplaced = 0usize;
-                        for &other_u in members {
-                            if other_u == u {
-                                continue;
+                        if let Some(sd_idx) = scope_dense_idx
+                            && !model.has_splittable_units
+                        {
+                            let adds_new = target_location_id[t].is_some_and(|loc_id| {
+                                self.spread_scope_counts[*sd_idx][bid * *num_locs + loc_id] == 0
+                            });
+                            let distinct =
+                                self.spread_distinct_scopes[*sd_idx][bid] + usize::from(adds_new);
+                            let placed_others = self.spread_placed_parts[*sd_idx][bid];
+                            let remaining_unplaced =
+                                members.len().saturating_sub(placed_others + 1);
+                            if distinct.saturating_add(remaining_unplaced) < *min_s {
+                                return false;
                             }
-                            if self.is_unit_placed(other_u) {
-                                self.for_each_unit_target(other_u, |ot| {
-                                    if let Some(lid) = target_location_id[ot] {
-                                        let already = if distinct <= 16 {
-                                            seen_locs[..distinct].contains(&lid)
-                                        } else {
-                                            seen_locs.contains(&lid) || extra_locs.contains(&lid)
-                                        };
-                                        if !already {
-                                            if distinct < 16 {
-                                                seen_locs[distinct] = lid;
+                        } else {
+                            let mut seen_locs: [usize; 16] = [usize::MAX; 16];
+                            let mut distinct = 0usize;
+                            if let Some(cand_loc) = target_location_id[t] {
+                                seen_locs[0] = cand_loc;
+                                distinct = 1;
+                            }
+                            let mut extra_locs: Vec<usize> = Vec::new();
+                            let mut remaining_unplaced = 0usize;
+                            for &other_u in members {
+                                if other_u == u {
+                                    continue;
+                                }
+                                if self.is_unit_placed(other_u) {
+                                    self.for_each_unit_target(other_u, |ot| {
+                                        if let Some(lid) = target_location_id[ot] {
+                                            let already = if distinct <= 16 {
+                                                seen_locs[..distinct].contains(&lid)
                                             } else {
-                                                extra_locs.push(lid);
+                                                seen_locs.contains(&lid)
+                                                    || extra_locs.contains(&lid)
+                                            };
+                                            if !already {
+                                                if distinct < 16 {
+                                                    seen_locs[distinct] = lid;
+                                                } else {
+                                                    extra_locs.push(lid);
+                                                }
+                                                distinct += 1;
                                             }
-                                            distinct += 1;
                                         }
-                                    }
-                                });
-                            } else {
-                                remaining_unplaced = remaining_unplaced.saturating_add(
-                                    unplaced_member_max_scopes(model, other_u, *min_s),
-                                );
+                                    });
+                                } else {
+                                    remaining_unplaced = remaining_unplaced.saturating_add(
+                                        unplaced_member_max_scopes(model, other_u, *min_s),
+                                    );
+                                }
                             }
-                        }
-                        if distinct.saturating_add(remaining_unplaced) < *min_s {
-                            return false;
+                            if distinct.saturating_add(remaining_unplaced) < *min_s {
+                                return false;
+                            }
                         }
                     }
                 }
@@ -5267,6 +5720,10 @@ impl AssignmentState {
                     target_location_id,
                     max_per_scope,
                     min_scopes,
+                    target_dense_idx,
+                    target_sparse_idx,
+                    scope_dense_idx,
+                    num_locs,
                 } => {
                     let Some(ref bucket) = unit_bucket[u] else {
                         continue;
@@ -5276,14 +5733,14 @@ impl AssignmentState {
                     };
                     let members = &bucket_units[bid];
                     if let Some(max_t) = max_per_target {
-                        let mut existing = 0usize;
-                        for &other_u in members {
-                            self.for_each_unit_target(other_u, |ot| {
-                                if ot == t {
-                                    existing += 1;
-                                }
-                            });
-                        }
+                        let existing = self.spread_target_count(
+                            model.num_targets(),
+                            *target_dense_idx,
+                            *target_sparse_idx,
+                            bucket_units,
+                            bid,
+                            t,
+                        );
                         if existing + 1 > *max_t {
                             reasons.push(format!(
                                 "spread exceeded ({label}={bucket}): {} > max_per_target {max_t}",
@@ -5295,14 +5752,14 @@ impl AssignmentState {
                         && let Some(ref loc_val) = target_location[t]
                         && let Some(loc_id) = target_location_id[t]
                     {
-                        let mut existing = 0usize;
-                        for &other_u in members {
-                            self.for_each_unit_target(other_u, |ot| {
-                                if target_location_id[ot] == Some(loc_id) {
-                                    existing += 1;
-                                }
-                            });
-                        }
+                        let existing = self.spread_scope_count(
+                            *scope_dense_idx,
+                            *num_locs,
+                            bucket_units,
+                            target_location_id,
+                            bid,
+                            loc_id,
+                        );
                         if existing + 1 > *max_s {
                             reasons.push(format!(
                                 "scope spread exceeded ({label}={bucket} in {loc_key}={loc_val}): {} > max_per_scope {max_s}",
@@ -5313,28 +5770,42 @@ impl AssignmentState {
                     if let Some(min_s) = min_scopes
                         && *min_s >= 1
                     {
-                        let mut seen = std::collections::HashSet::new();
-                        if let Some(cand_loc) = target_location_id[t] {
-                            seen.insert(cand_loc);
-                        }
-                        let mut remaining_unplaced = 0usize;
-                        for &other_u in members {
-                            if other_u == u {
-                                continue;
+                        let max_possible = if let Some(sd_idx) = scope_dense_idx
+                            && !model.has_splittable_units
+                        {
+                            let adds_new = target_location_id[t].is_some_and(|loc_id| {
+                                self.spread_scope_counts[*sd_idx][bid * *num_locs + loc_id] == 0
+                            });
+                            let distinct =
+                                self.spread_distinct_scopes[*sd_idx][bid] + usize::from(adds_new);
+                            let placed_others = self.spread_placed_parts[*sd_idx][bid];
+                            let remaining_unplaced =
+                                members.len().saturating_sub(placed_others + 1);
+                            distinct.saturating_add(remaining_unplaced)
+                        } else {
+                            let mut seen = std::collections::HashSet::new();
+                            if let Some(cand_loc) = target_location_id[t] {
+                                seen.insert(cand_loc);
                             }
-                            if self.is_unit_placed(other_u) {
-                                self.for_each_unit_target(other_u, |ot| {
-                                    if let Some(lid) = target_location_id[ot] {
-                                        seen.insert(lid);
-                                    }
-                                });
-                            } else {
-                                remaining_unplaced = remaining_unplaced.saturating_add(
-                                    unplaced_member_max_scopes(model, other_u, *min_s),
-                                );
+                            let mut remaining_unplaced = 0usize;
+                            for &other_u in members {
+                                if other_u == u {
+                                    continue;
+                                }
+                                if self.is_unit_placed(other_u) {
+                                    self.for_each_unit_target(other_u, |ot| {
+                                        if let Some(lid) = target_location_id[ot] {
+                                            seen.insert(lid);
+                                        }
+                                    });
+                                } else {
+                                    remaining_unplaced = remaining_unplaced.saturating_add(
+                                        unplaced_member_max_scopes(model, other_u, *min_s),
+                                    );
+                                }
                             }
-                        }
-                        let max_possible = seen.len().saturating_add(remaining_unplaced);
+                            seen.len().saturating_add(remaining_unplaced)
+                        };
                         if max_possible < *min_s {
                             if target_location_id[t].is_none() {
                                 reasons.push(format!(
@@ -5659,12 +6130,34 @@ impl AssignmentState {
 
             match &g.kind {
                 CompiledGoalKind::Affinity => {
+                    let has_scope_prefs = model.scope_pref_key_count > 0;
                     for u in 0..nu {
                         if let Some(t) = self.unit_to_target[u] {
                             let a = model.affinity_for(u, t);
                             if a != 0.0 {
                                 sum_abs += (a * w).abs();
                                 n_terms += 1;
+                            }
+                            if has_scope_prefs && !model.unit_scope_prefs[u].is_empty() {
+                                let base = t * model.scope_pref_key_count;
+                                let mut parts_abs = 0.0_f64;
+                                let mut hits = 0usize;
+                                let sparse = &model.unit_affinity_sparse[u];
+                                if let Ok(idx) = sparse.binary_search_by_key(&t, |&(tid, _)| tid) {
+                                    parts_abs += (sparse[idx].1 * w).abs();
+                                    hits += 1;
+                                }
+                                for &(kid, vid, score) in &model.unit_scope_prefs[u] {
+                                    if model.target_scope_pref_val[base + kid as usize] == vid {
+                                        parts_abs += (score * w).abs();
+                                        hits += 1;
+                                    }
+                                }
+                                if hits > 1 {
+                                    sum_abs += parts_abs;
+                                    n_terms += hits;
+                                    has_inexact_op = true;
+                                }
                             }
                         } else if let Some(parts) = self.unit_splits.get(&u) {
                             for &(t, frac) in parts {
@@ -5673,6 +6166,32 @@ impl AssignmentState {
                                     sum_abs += (a * frac * w).abs();
                                     n_terms += 1;
                                     has_inexact_op = true;
+                                }
+                                if has_scope_prefs
+                                    && frac != 0.0
+                                    && !model.unit_scope_prefs[u].is_empty()
+                                {
+                                    let base = t * model.scope_pref_key_count;
+                                    let mut parts_abs = 0.0_f64;
+                                    let mut hits = 0usize;
+                                    let sparse = &model.unit_affinity_sparse[u];
+                                    if let Ok(idx) =
+                                        sparse.binary_search_by_key(&t, |&(tid, _)| tid)
+                                    {
+                                        parts_abs += (sparse[idx].1 * frac * w).abs();
+                                        hits += 1;
+                                    }
+                                    for &(kid, vid, score) in &model.unit_scope_prefs[u] {
+                                        if model.target_scope_pref_val[base + kid as usize] == vid {
+                                            parts_abs += (score * frac * w).abs();
+                                            hits += 1;
+                                        }
+                                    }
+                                    if hits > 1 {
+                                        sum_abs += parts_abs;
+                                        n_terms += hits;
+                                        has_inexact_op = true;
+                                    }
                                 }
                             }
                         }
@@ -6191,45 +6710,115 @@ impl AssignmentState {
                     target_location_id,
                     max_per_scope,
                     min_scopes,
+                    target_dense_idx,
+                    target_sparse_idx,
+                    scope_dense_idx,
                     ..
                 } => {
-                    for members in bucket_units {
-                        if let Some(mpt) = max_per_target {
-                            let mut t_counts: HashMap<usize, usize> = HashMap::new();
-                            for &u in members {
-                                self.for_each_unit_target(u, |t| {
-                                    *t_counts.entry(t).or_insert(0) += 1;
-                                });
+                    if let Some(mpt) = max_per_target {
+                        if let Some(td_idx) = target_dense_idx {
+                            for &cnt in &self.spread_target_counts[*td_idx] {
+                                let c = cnt as usize;
+                                if c > *mpt {
+                                    v += ((c - *mpt) as f64) * 100.0;
+                                }
                             }
-                            for cnt in t_counts.values() {
-                                if *cnt > *mpt {
-                                    v += ((*cnt - *mpt) as f64) * 100.0;
+                        } else {
+                            if let Some(ts_idx) = target_sparse_idx {
+                                for &cnt in self.spread_target_sparse[*ts_idx].values() {
+                                    let c = cnt as usize;
+                                    if c > *mpt {
+                                        v += ((c - *mpt) as f64) * 100.0;
+                                    }
+                                }
+                            }
+                            let mut tiny_overflow: Vec<(usize, usize)> = Vec::new();
+                            for members in bucket_units {
+                                if target_sparse_idx.is_some()
+                                    && members.len() > SPREAD_TINY_BUCKET_LEN
+                                {
+                                    continue;
+                                }
+                                let mut stack = [(0usize, 0usize); SPREAD_TINY_BUCKET_LEN];
+                                let mut len = 0usize;
+                                tiny_overflow.clear();
+                                for &u in members {
+                                    self.for_each_unit_target(u, |t| {
+                                        if let Some(entry) =
+                                            stack[..len].iter_mut().find(|e| e.0 == t)
+                                        {
+                                            entry.1 += 1;
+                                        } else if len < SPREAD_TINY_BUCKET_LEN {
+                                            stack[len] = (t, 1);
+                                            len += 1;
+                                        } else if let Some(entry) =
+                                            tiny_overflow.iter_mut().find(|e| e.0 == t)
+                                        {
+                                            entry.1 += 1;
+                                        } else {
+                                            tiny_overflow.push((t, 1));
+                                        }
+                                    });
+                                }
+                                for &(_, cnt) in &stack[..len] {
+                                    if cnt > *mpt {
+                                        v += ((cnt - *mpt) as f64) * 100.0;
+                                    }
+                                }
+                                for &(_, cnt) in &tiny_overflow {
+                                    if cnt > *mpt {
+                                        v += ((cnt - *mpt) as f64) * 100.0;
+                                    }
                                 }
                             }
                         }
-                        if max_per_scope.is_some() || min_scopes.is_some() {
-                            let mut s_counts: HashMap<usize, usize> = HashMap::new();
-                            let mut placed_any = false;
-                            for &u in members {
-                                self.for_each_unit_target(u, |t| {
-                                    placed_any = true;
-                                    if let Some(loc) = target_location_id[t] {
-                                        *s_counts.entry(loc).or_insert(0) += 1;
-                                    }
-                                });
-                            }
+                    }
+                    if max_per_scope.is_some() || min_scopes.is_some() {
+                        if let Some(sd_idx) = scope_dense_idx {
                             if let Some(mps) = max_per_scope {
-                                for cnt in s_counts.values() {
-                                    if *cnt > *mps {
-                                        v += ((*cnt - *mps) as f64) * 100.0;
+                                for &cnt in &self.spread_scope_counts[*sd_idx] {
+                                    let c = cnt as usize;
+                                    if c > *mps {
+                                        v += ((c - *mps) as f64) * 100.0;
                                     }
                                 }
                             }
-                            if let Some(ms) = min_scopes
-                                && placed_any
-                                && s_counts.len() < *ms
-                            {
-                                v += ((*ms - s_counts.len()) as f64) * 100.0;
+                            if let Some(ms) = min_scopes {
+                                for bid in 0..bucket_units.len() {
+                                    if self.spread_placed_parts[*sd_idx][bid] > 0 {
+                                        let distinct = self.spread_distinct_scopes[*sd_idx][bid];
+                                        if distinct < *ms {
+                                            v += ((*ms - distinct) as f64) * 100.0;
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            let mut s_counts: HashMap<usize, usize> = HashMap::new();
+                            for members in bucket_units {
+                                s_counts.clear();
+                                let mut placed_any = false;
+                                for &u in members {
+                                    self.for_each_unit_target(u, |t| {
+                                        placed_any = true;
+                                        if let Some(loc) = target_location_id[t] {
+                                            *s_counts.entry(loc).or_insert(0) += 1;
+                                        }
+                                    });
+                                }
+                                if let Some(mps) = max_per_scope {
+                                    for cnt in s_counts.values() {
+                                        if *cnt > *mps {
+                                            v += ((*cnt - *mps) as f64) * 100.0;
+                                        }
+                                    }
+                                }
+                                if let Some(ms) = min_scopes
+                                    && placed_any
+                                    && s_counts.len() < *ms
+                                {
+                                    v += ((*ms - s_counts.len()) as f64) * 100.0;
+                                }
                             }
                         }
                     }
@@ -6450,19 +7039,23 @@ impl AssignmentState {
                     target_location_id,
                     max_per_scope,
                     min_scopes,
+                    target_dense_idx,
+                    target_sparse_idx,
+                    scope_dense_idx,
+                    num_locs,
                     ..
                 } => {
                     if let Some(bid) = unit_bucket_id[u] {
                         let members = &bucket_units[bid];
                         if let Some(mpt) = max_per_target {
-                            let mut cnt = 0usize;
-                            for &other_u in members {
-                                self.for_each_unit_target(other_u, |ot| {
-                                    if ot == t {
-                                        cnt += 1;
-                                    }
-                                });
-                            }
+                            let cnt = self.spread_target_count(
+                                model.num_targets(),
+                                *target_dense_idx,
+                                *target_sparse_idx,
+                                bucket_units,
+                                bid,
+                                t,
+                            );
                             if cnt >= *mpt {
                                 dv += 100.0;
                             }
@@ -6470,48 +7063,60 @@ impl AssignmentState {
                         if let Some(mps) = max_per_scope
                             && let Some(loc) = target_location_id[t]
                         {
-                            let mut cnt = 0usize;
-                            for &other_u in members {
-                                self.for_each_unit_target(other_u, |ot| {
-                                    if target_location_id[ot] == Some(loc) {
-                                        cnt += 1;
-                                    }
-                                });
-                            }
+                            let cnt = self.spread_scope_count(
+                                *scope_dense_idx,
+                                *num_locs,
+                                bucket_units,
+                                target_location_id,
+                                bid,
+                                loc,
+                            );
                             if cnt >= *mps {
                                 dv += 100.0;
                             }
                         }
                         if let Some(ms) = min_scopes {
-                            let mut seen_locs = [usize::MAX; 16];
-                            let mut distinct = 0usize;
-                            let mut extra_locs: Vec<usize> = Vec::new();
-                            let mut other_placed_any = false;
                             let t_loc = target_location_id[t];
-                            let mut t_loc_seen = false;
-                            for &other_u in members {
-                                self.for_each_unit_target(other_u, |ot| {
-                                    other_placed_any = true;
-                                    if let Some(lid) = target_location_id[ot] {
-                                        if Some(lid) == t_loc {
-                                            t_loc_seen = true;
-                                        }
-                                        let already = if distinct <= 16 {
-                                            seen_locs[..distinct].contains(&lid)
-                                        } else {
-                                            seen_locs.contains(&lid) || extra_locs.contains(&lid)
-                                        };
-                                        if !already {
-                                            if distinct < 16 {
-                                                seen_locs[distinct] = lid;
-                                            } else {
-                                                extra_locs.push(lid);
+                            let (other_placed_any, distinct, t_loc_seen) =
+                                if let Some(sd_idx) = scope_dense_idx {
+                                    let other_placed = self.spread_placed_parts[*sd_idx][bid] > 0;
+                                    let dist = self.spread_distinct_scopes[*sd_idx][bid];
+                                    let seen = t_loc.is_some_and(|loc| {
+                                        self.spread_scope_counts[*sd_idx][bid * *num_locs + loc] > 0
+                                    });
+                                    (other_placed, dist, seen)
+                                } else {
+                                    let mut seen_locs = [usize::MAX; 16];
+                                    let mut distinct = 0usize;
+                                    let mut extra_locs: Vec<usize> = Vec::new();
+                                    let mut other_placed_any = false;
+                                    let mut t_loc_seen = false;
+                                    for &other_u in members {
+                                        self.for_each_unit_target(other_u, |ot| {
+                                            other_placed_any = true;
+                                            if let Some(lid) = target_location_id[ot] {
+                                                if Some(lid) == t_loc {
+                                                    t_loc_seen = true;
+                                                }
+                                                let already = if distinct <= 16 {
+                                                    seen_locs[..distinct].contains(&lid)
+                                                } else {
+                                                    seen_locs.contains(&lid)
+                                                        || extra_locs.contains(&lid)
+                                                };
+                                                if !already {
+                                                    if distinct < 16 {
+                                                        seen_locs[distinct] = lid;
+                                                    } else {
+                                                        extra_locs.push(lid);
+                                                    }
+                                                    distinct += 1;
+                                                }
                                             }
-                                            distinct += 1;
-                                        }
+                                        });
                                     }
-                                });
-                            }
+                                    (other_placed_any, distinct, t_loc_seen)
+                                };
                             let before_v = if other_placed_any && distinct < *ms {
                                 ((*ms - distinct) as f64) * 100.0
                             } else {
@@ -7941,6 +8546,337 @@ mod tests {
                 state.place(&model, u, orig);
             }
         }
+    }
+
+    #[test]
+    fn factored_scope_preferences_additive_overlap_and_verifier_parity() {
+        use crate::model::{GoalSpec, PreferenceSpec};
+        use crate::solver::{Budget, GreedyEngine, LocalSearchEngine, Solver};
+        use crate::verifier::verify_independent_full;
+
+        let p = Problem::builder()
+            .target("t0")
+            .capacity([("cpu", 10.0)])
+            .scope("zone", "us-east")
+            .scope("rack", "r0")
+            .done()
+            .target("t1")
+            .capacity([("cpu", 10.0)])
+            .scope("zone", "us-east")
+            .scope("rack", "r1")
+            .done()
+            .target("t2")
+            .capacity([("cpu", 10.0)])
+            .scope("zone", "us-west")
+            .scope("rack", "r0")
+            .done()
+            .target("t3")
+            .capacity([("cpu", 10.0)])
+            .done()
+            .unit("u0")
+            .demand([("cpu", 2.0)])
+            .prefer_target("t0", 3.0)
+            .prefer_scope("zone", "us-east", 5.0)
+            .prefer_scope("rack", "r0", -2.0)
+            .prefer_scope("zone", "us-east", 1.5) // duplicate scope pref adds
+            .done()
+            .unit("u1")
+            .demand([("cpu", 2.0)])
+            .prefer_scope("zone", "us-west", 4.0)
+            .prefer_scope("rack", "r0", 7.0)
+            .prefer_target("t2", -1.0)
+            .done()
+            .goal(GoalSpec::affinity().priority(0))
+            .build();
+
+        let model = CompiledModel::compile(p.clone()).expect("compile");
+        assert_eq!(model.scope_pref_key_count, 2);
+        // Explicit target preferences stay strictly in unit_affinity_sparse.
+        assert_eq!(model.unit_affinity_sparse[0].len(), 1);
+        assert_eq!(model.unit_affinity_sparse[1].len(), 1);
+
+        let t0 = model.target_index["t0"];
+        let t1 = model.target_index["t1"];
+        let t2 = model.target_index["t2"];
+        let t3 = model.target_index["t3"];
+        let u0 = model.unit_index["u0"];
+        let u1 = model.unit_index["u1"];
+
+        // u0: t0 = 3 + (5 + 1.5) - 2 = 7.5; t1 = 6.5; t2 = -2.0; t3 = 0.0.
+        assert!((model.affinity_for(u0, t0) - 7.5).abs() < 1e-12);
+        assert!((model.affinity_for(u0, t1) - 6.5).abs() < 1e-12);
+        assert!((model.affinity_for(u0, t2) - (-2.0)).abs() < 1e-12);
+        assert!((model.affinity_for(u0, t3) - 0.0).abs() < 1e-12);
+
+        // u1: t0 = 7.0; t1 = 0.0; t2 = 4 + 7 - 1 = 10.0; t3 = 0.0.
+        assert!((model.affinity_for(u1, t0) - 7.0).abs() < 1e-12);
+        assert!((model.affinity_for(u1, t1) - 0.0).abs() < 1e-12);
+        assert!((model.affinity_for(u1, t2) - 10.0).abs() < 1e-12);
+        assert!((model.affinity_for(u1, t3) - 0.0).abs() < 1e-12);
+
+        let sol_g = GreedyEngine
+            .solve(&p, Budget::default())
+            .expect("greedy solve");
+        let sol_ls = LocalSearchEngine
+            .solve(&p, Budget::default())
+            .expect("ls solve");
+        for sol in [&sol_g, &sol_ls] {
+            assert_eq!(sol.assignments.get("u0").map(String::as_str), Some("t0"));
+            assert_eq!(sol.assignments.get("u1").map(String::as_str), Some("t2"));
+            let violations = verify_independent_full(&p, &sol.assignments, &sol.split_assignments);
+            assert!(violations.is_empty(), "violations: {:?}", violations);
+            assert!((sol.objective.tiers[&0] - (-17.5)).abs() < 1e-9);
+        }
+
+        // Non-finite overflow across duplicate scope preferences is rejected.
+        let mut p_ovf = p.clone();
+        let u0_ovf = p_ovf.units.get_mut("u0").unwrap();
+        u0_ovf.prefer.push(PreferenceSpec {
+            target: None,
+            scope: Some("zone".to_string()),
+            scope_value: Some("us-east".to_string()),
+            score: f64::MAX,
+        });
+        u0_ovf.prefer.push(PreferenceSpec {
+            target: None,
+            scope: Some("zone".to_string()),
+            scope_value: Some("us-east".to_string()),
+            score: f64::MAX,
+        });
+        assert!(matches!(
+            CompiledModel::compile(p_ovf),
+            Err(CompileError::InvalidPreference { .. })
+        ));
+
+        // Non-finite overflow across explicit target + scope preference is rejected.
+        let mut p_ovf2 = p.clone();
+        let u0_spec = p_ovf2.units.get_mut("u0").unwrap();
+        u0_spec.prefer = vec![
+            PreferenceSpec {
+                target: Some("t0".to_string()),
+                scope: None,
+                scope_value: None,
+                score: f64::MAX * 0.75,
+            },
+            PreferenceSpec {
+                target: None,
+                scope: Some("zone".to_string()),
+                scope_value: Some("us-east".to_string()),
+                score: f64::MAX * 0.75,
+            },
+        ];
+        assert!(matches!(
+            CompiledModel::compile(p_ovf2),
+            Err(CompileError::InvalidPreference { .. })
+        ));
+
+        // Zero-overhead check: problem without scope preferences allocates empty tables.
+        let p_no_scope = Problem::builder()
+            .target("t0")
+            .capacity([("cpu", 10.0)])
+            .done()
+            .unit("u0")
+            .demand([("cpu", 1.0)])
+            .prefer_target("t0", 2.0)
+            .done()
+            .goal(GoalSpec::affinity().priority(0))
+            .build();
+        let m_no_scope = CompiledModel::compile(p_no_scope).expect("compile");
+        assert_eq!(m_no_scope.scope_pref_key_count, 0);
+        assert!(m_no_scope.scope_pref_key_index.is_empty());
+        assert!(m_no_scope.scope_pref_val_index.is_empty());
+        assert!(m_no_scope.target_scope_pref_val.is_empty());
+        assert!(m_no_scope.scope_pref_targets.is_empty());
+        assert!(m_no_scope.unit_scope_prefs.is_empty());
+    }
+
+    #[test]
+    fn spread_hybrid_occupancy_dense_atomic_and_splittable_parity() {
+        let p = Problem::builder()
+            .target("t0")
+            .capacity([("cpu", 10.0)])
+            .scope("rack", "r0")
+            .done()
+            .target("t1")
+            .capacity([("cpu", 10.0)])
+            .scope("rack", "r0")
+            .done()
+            .target("t2")
+            .capacity([("cpu", 10.0)])
+            .scope("rack", "r1")
+            .done()
+            .target("t3")
+            .capacity([("cpu", 10.0)])
+            .done() // missing rack scope
+            .unit("u0")
+            .demand([("cpu", 1.0)])
+            .group("svc", "api")
+            .done()
+            .unit("u1")
+            .demand([("cpu", 1.0)])
+            .group("svc", "api")
+            .done()
+            .unit("u2")
+            .demand([("cpu", 2.0)])
+            .group("svc", "api")
+            .splittable(true)
+            .done()
+            .constraint(ConstraintSpec::Spread {
+                group: Some("svc".to_string()),
+                max_per_target: Some(1),
+                scope: Some("rack".to_string()),
+                on_target_label: None,
+                max_per_scope: Some(2),
+                min_scopes: Some(2),
+                where_unit: vec![],
+            })
+            .build();
+
+        let model = CompiledModel::compile(p).expect("compile");
+        assert!(model.has_spread_occupancy_tables);
+        assert_eq!(model.spread_target_table_sizes, vec![4]);
+        assert_eq!(model.spread_scope_table_sizes, vec![(1, 2)]);
+        assert!(model.spread_target_sparse_caps.is_empty());
+
+        let mut state = AssignmentState::new(&model);
+        // Place u0 atomically on t0 (r0), and u2 split across t1 (r0) and t2 (r1).
+        state.place(&model, 0, 0);
+        state.place_split(&model, 2, vec![(1, 0.5), (2, 0.5)]);
+
+        // Now r0 has 2 parts (t0, t1) -> max_per_scope=2 hit; r1 has 1 part (t2).
+        assert!(!state.fast_can_place(&model, 1, 0)); // max_per_target & max_per_scope
+        assert!(!state.fast_can_place(&model, 1, 1)); // max_per_target & max_per_scope
+        assert!(!state.fast_can_place(&model, 1, 2)); // max_per_target
+        assert!(state.fast_can_place(&model, 1, 3)); // t3 has no rack, distinct=2 >= min_scopes=2
+
+        // Exact Phase A delta_violation_place parity for u1 on every target (including missing scope).
+        let v_before = state.violation_score(&model);
+        for t in 0..model.num_targets() {
+            let dv = state.delta_violation_place(&model, 1, t);
+            state.place(&model, 1, t);
+            let v_after = state.violation_score(&model);
+            state.unplace(&model, 1);
+            assert!(
+                (dv - (v_after - v_before)).abs() < 1e-9,
+                "t={t}: dv={dv} != exact={}",
+                v_after - v_before
+            );
+        }
+
+        // Unplace split unit u2 and verify all counters return cleanly to u0-only state.
+        state.unplace_split(&model, 2);
+        assert_eq!(state.spread_placed_parts[0][0], 1);
+        assert_eq!(state.spread_distinct_scopes[0][0], 1);
+        assert_eq!(state.spread_target_counts[0][0], 1);
+        assert_eq!(state.spread_target_counts[0][1], 0);
+        assert_eq!(state.spread_target_counts[0][2], 0);
+
+        // Unplace u0 -> all counters zero.
+        state.unplace(&model, 0);
+        assert_eq!(state.spread_placed_parts[0][0], 0);
+        assert_eq!(state.spread_distinct_scopes[0][0], 0);
+        assert!(state.spread_target_counts[0].iter().all(|&c| c == 0));
+    }
+
+    #[test]
+    fn spread_hybrid_occupancy_sparse_and_tiny_buckets_parity() {
+        // 1,001 buckets x 1,000 targets = 1,001,000 > MAX_SPREAD_TARGET_SLOTS (1,000,000),
+        // triggering Tier-2 sparse map for large buckets (> 16 units) and Tier-3 inline scan
+        // for tiny buckets (<= 16 units).
+        let mut b = Problem::builder();
+        for t in 0..1000 {
+            b = b
+                .target(format!("t{t:04}"))
+                .capacity([("cpu", 100.0)])
+                .done();
+        }
+        // Large bucket "big" with 20 units (> 16).
+        for i in 0..20 {
+            b = b
+                .unit(format!("big_{i:02}"))
+                .demand([("cpu", 1.0)])
+                .group("svc", "big")
+                .done();
+        }
+        // Tiny bucket "tiny" with 4 units (<= 16).
+        for i in 0..4 {
+            b = b
+                .unit(format!("tiny_{i:02}"))
+                .demand([("cpu", 1.0)])
+                .group("svc", "tiny")
+                .done();
+        }
+        // 999 singleton buckets to push num_buckets to 1,001.
+        for i in 0..999 {
+            b = b
+                .unit(format!("solo_{i:04}"))
+                .demand([("cpu", 1.0)])
+                .group("svc", format!("s{i:04}"))
+                .done();
+        }
+        let p = b
+            .constraint(ConstraintSpec::Spread {
+                group: Some("svc".to_string()),
+                max_per_target: Some(1),
+                scope: None,
+                on_target_label: None,
+                max_per_scope: None,
+                min_scopes: None,
+                where_unit: vec![],
+            })
+            .build();
+
+        let model = CompiledModel::compile(p).expect("compile");
+        assert!(model.has_spread_occupancy_tables);
+        assert!(model.spread_target_table_sizes.is_empty());
+        assert_eq!(model.spread_target_sparse_caps, vec![20]);
+        assert!(matches!(
+            &model.constraints[0],
+            CompiledConstraint::Spread {
+                target_dense_idx: None,
+                target_sparse_idx: Some(0),
+                ..
+            }
+        ));
+
+        let mut state = AssignmentState::new(&model);
+        let big0 = model.unit_index["big_00"];
+        let big1 = model.unit_index["big_01"];
+        let tiny0 = model.unit_index["tiny_00"];
+        let tiny1 = model.unit_index["tiny_01"];
+
+        // Place big0 on t0 and tiny0 on t0.
+        state.place(&model, big0, 0);
+        state.place(&model, tiny0, 0);
+        assert_eq!(state.spread_target_sparse[0].len(), 1); // only "big" uses sparse map!
+
+        // Both big1 and tiny1 must be rejected on t0 and allowed on t1.
+        assert!(!state.fast_can_place(&model, big1, 0));
+        assert!(state.fast_can_place(&model, big1, 1));
+        assert!(!state.fast_can_place(&model, tiny1, 0));
+        assert!(state.fast_can_place(&model, tiny1, 1));
+        assert!(!state.check_place(&model, big1, 0).is_empty());
+        assert!(!state.check_place(&model, tiny1, 0).is_empty());
+
+        // Exact Phase A delta_violation_place parity on both sparse (big1) and tiny (tiny1).
+        for u in [big1, tiny1] {
+            let v_before = state.violation_score(&model);
+            for t in [0usize, 1usize] {
+                let dv = state.delta_violation_place(&model, u, t);
+                state.place(&model, u, t);
+                let v_after = state.violation_score(&model);
+                state.unplace(&model, u);
+                assert!(
+                    (dv - (v_after - v_before)).abs() < 1e-9,
+                    "u={u} t={t}: dv={dv} != exact={}",
+                    v_after - v_before
+                );
+            }
+        }
+
+        // Unplacing big0 must prune its zero-count key from spread_target_sparse.
+        state.unplace(&model, big0);
+        assert!(state.spread_target_sparse[0].is_empty());
     }
 }
 

@@ -815,6 +815,8 @@ mod tests {
             objective: Default::default(),
             violations: Vec::new(),
             explanation: Explanation::default(),
+            bounds: None,
+            omissions: Vec::new(),
             stats: SolveStats {
                 engine: "test".to_string(),
                 elapsed_micros: 0,

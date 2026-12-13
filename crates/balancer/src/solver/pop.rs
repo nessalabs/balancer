@@ -731,20 +731,19 @@ fn solve_shard_zero_copy(
                     priority_cands.push(lt);
                 }
             }
-            if let Some(aff) = model.unit_affinity_sparse.get(u) {
-                for &(aff_gt, score) in aff {
-                    if score > 0.0
-                        && target_to_shard[aff_gt] == shard_idx
-                        && model.is_statically_eligible(u, aff_gt)
-                    {
-                        let lt = global_to_local_t[aff_gt];
-                        if lt < local_m && prio_stamp[lt] != prio_gen {
-                            prio_stamp[lt] = prio_gen;
-                            priority_cands.push(lt);
-                        }
+            model.for_each_preferred_target(u, sample_cap.min(64), u, 1, |aff_gt| {
+                if target_to_shard[aff_gt] == shard_idx
+                    && model.is_statically_eligible(u, aff_gt)
+                    && model.affinity_for(u, aff_gt) > 0.0
+                {
+                    let lt = global_to_local_t[aff_gt];
+                    if lt < local_m && prio_stamp[lt] != prio_gen {
+                        prio_stamp[lt] = prio_gen;
+                        priority_cands.push(lt);
                     }
                 }
-            }
+                true
+            });
         }
 
         let check_k = elig.len().min(sample_cap);
