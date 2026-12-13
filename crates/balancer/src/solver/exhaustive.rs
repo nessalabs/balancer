@@ -1,4 +1,4 @@
-use crate::compiled::{compute_tier_floors, AssignmentState, CompiledModel};
+use crate::compiled::{cmp_dense_lex_with_err, AssignmentState, CompiledModel};
 use crate::solver::{Budget, SolveError, Solver};
 use crate::verifier::{
     verify_and_build_solution, CandidateReport, Explanation, Solution, SolveStats, UnitDecision,
@@ -6,22 +6,6 @@ use crate::verifier::{
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::time::Instant;
-
-/// Returns `Some(diff_tier)` if `cand` is strictly lexicographically better than `best` under
-/// scale-aware tolerance `1e-12 * max(|a|, |b|, tier_floor[k])`. Absorbs floating-point
-/// cancellation noise around `0.0` (e.g. `(-0.1) + (-0.2) + 0.3`) while cleanly distinguishing
-/// genuine small-scale objectives (e.g. `Balance::Squares` with `cap = 100_000`).
-#[inline]
-fn improved_tier_scale_aware(cand: &[f64], best: &[f64], tier_floor: &[f64]) -> Option<usize> {
-    for (k, (&x, &y)) in cand.iter().zip(best.iter()).enumerate() {
-        let floor = tier_floor.get(k).copied().unwrap_or(0.0);
-        let tol = 1e-12 * x.abs().max(y.abs()).max(floor);
-        if (x - y).abs() > tol {
-            return (x.total_cmp(&y) == Ordering::Less).then_some(k);
-        }
-    }
-    None
-}
 
 /// Exact depth-first enumeration solver for small atomic problems (and CI oracle for testing
 /// heuristic engines).
@@ -35,10 +19,12 @@ struct SearchCtx<'a> {
     start: Instant,
     evaluations: u64,
     exhausted: bool,
+    non_finite_seen: bool,
     best_score: Option<Vec<f64>>,
+    best_err: Vec<f64>,
     best_assignment: Option<Vec<Option<usize>>>,
-    tier_floor: Vec<f64>,
     scratch: Vec<f64>,
+    scratch_err: Vec<f64>,
     /// Pre-allocated per-depth snapshots of `state.separable_scores` (`units.len() * num_tiers`)
     /// so backtracking never accumulates floating-point drift across branches.
     sep_stack: Vec<f64>,
@@ -71,16 +57,25 @@ impl<'a> SearchCtx<'a> {
             }
             self.evaluations += 1;
             state.evaluate_dense(self.model, &mut self.scratch);
+            state.evaluate_dense_err_bound(self.model, &mut self.scratch_err);
+            let is_finite = self.scratch.iter().all(|v| v.is_finite());
+            if !is_finite {
+                self.non_finite_seen = true;
+            }
             match &mut self.best_score {
                 None => {
                     self.best_score = Some(self.scratch.clone());
+                    self.best_err.copy_from_slice(&self.scratch_err);
                     self.best_assignment = Some(state.unit_to_target.clone());
                 }
                 Some(best) => {
-                    if improved_tier_scale_aware(&self.scratch, best, &self.tier_floor).is_some() {
+                    if cmp_dense_lex_with_err(&self.scratch, &self.scratch_err, best, &self.best_err)
+                        == Ordering::Less
+                    {
                         // Always store the exact realized score of `best_assignment` (never a
                         // synthetic elementwise minimum across leaves).
                         best.copy_from_slice(&self.scratch);
+                        self.best_err.copy_from_slice(&self.scratch_err);
                         self.best_assignment = Some(state.unit_to_target.clone());
                     }
                 }
@@ -144,7 +139,6 @@ impl Solver for ExhaustiveEngine {
         });
 
         let num_tiers = model.num_tiers();
-        let tier_floor = compute_tier_floors(model);
         let mut ctx = SearchCtx {
             model,
             units: units.clone(),
@@ -152,22 +146,29 @@ impl Solver for ExhaustiveEngine {
             start,
             evaluations: 0,
             exhausted: true,
+            non_finite_seen: false,
             best_score: None,
+            best_err: vec![0.0; num_tiers],
             best_assignment: None,
-            tier_floor,
             scratch: vec![0.0; num_tiers],
+            scratch_err: vec![0.0; num_tiers],
             sep_stack: vec![0.0; units.len() * num_tiers],
         };
 
         ctx.dfs(0, &mut state);
 
         // When `ctx.exhausted` is true:
-        // - If `best_assignment` is `Some`, optimality is mathematically proved (`Optimal`).
+        // - If `best_assignment` is `Some` and all evaluated scores were finite,
+        //   optimality is mathematically proved (`Optimal`).
         // - If `best_assignment` is `None`, infeasibility is mathematically proved (`Infeasible`),
         //   even if pinned/fixed units remain in `state.unit_to_target`.
         // When `ctx.exhausted` is false (budget expired): `proved_optimal = false` so `best == None`
         // honestly reports `Partial` (never false `Infeasible`).
-        let proved_optimal = ctx.exhausted;
+        let proved_optimal = if ctx.best_assignment.is_some() {
+            ctx.exhausted && !ctx.non_finite_seen
+        } else {
+            ctx.exhausted
+        };
         let final_vec = ctx.best_assignment.unwrap_or(state.unit_to_target);
         let mut assignments = BTreeMap::new();
         for (u, assigned) in final_vec.iter().enumerate() {
@@ -402,5 +403,110 @@ mod tests {
             .unwrap();
         assert_eq!(sol.stats.evaluations, 1);
         assert_eq!(sol.status, SolveStatus::Partial);
+    }
+
+    #[test]
+    fn exact_large_affinity_and_dominated_option_never_erase_true_optimum() {
+        use crate::solver::GreedyEngine;
+        use crate::verifier::verify_independent;
+
+        // Case 1: Both 1e13 and 1e13 + 1.0 are exact in binary64; Greedy and Exhaustive must
+        // both pick "b" and certify Optimal with exact score -10_000_000_000_001.0.
+        let p_large = Problem::builder()
+            .target("a")
+            .done()
+            .target("b")
+            .done()
+            .unit("j")
+            .prefer_target("a", 10_000_000_000_000.0)
+            .prefer_target("b", 10_000_000_000_001.0)
+            .done()
+            .goal(GoalSpec::affinity())
+            .build();
+        for engine in [&GreedyEngine as &dyn Solver, &ExhaustiveEngine] {
+            let sol = engine.solve(&p_large, Budget::default()).unwrap();
+            assert_eq!(sol.status, SolveStatus::Optimal, "engine={}", engine.name());
+            assert_eq!(sol.assignments["j"], "b", "engine={}", engine.name());
+            assert_eq!(sol.objective.tiers[&0], -10_000_000_000_001.0);
+            assert!(verify_independent(&p_large, &sol.assignments).is_empty());
+        }
+
+        // Case 2: Adding a dominated target "c" with -1e13 preference must never inflate the
+        // tolerance when comparing "a" (0.0) vs "b" (1.0).
+        for add_c in [false, true] {
+            let mut b = Problem::builder().target("a").done().target("b").done();
+            if add_c {
+                b = b.target("c").done();
+            }
+            let mut u = b.unit("j").prefer_target("b", 1.0);
+            if add_c {
+                u = u.prefer_target("c", -10_000_000_000_000.0);
+            }
+            let p_dom = u.done().goal(GoalSpec::affinity()).build();
+            for engine in [&GreedyEngine as &dyn Solver, &ExhaustiveEngine] {
+                let sol = engine.solve(&p_dom, Budget::default()).unwrap();
+                assert_eq!(
+                    sol.status,
+                    SolveStatus::Optimal,
+                    "add_c={add_c}, engine={}",
+                    engine.name()
+                );
+                assert_eq!(
+                    sol.assignments["j"],
+                    "b",
+                    "add_c={add_c}, engine={}",
+                    engine.name()
+                );
+                assert_eq!(sol.objective.tiers[&0], -1.0);
+                assert!(verify_independent(&p_dom, &sol.assignments).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn non_finite_accumulated_preference_rejected_and_runtime_overflow_never_optimal() {
+        use crate::compiled::CompileError;
+
+        // Negative test 1: Two finite f64::MAX preferences on the same target overflow to +inf
+        // and must be rejected at compile time with InvalidPreference.
+        let p_overflow = Problem::builder()
+            .target("a")
+            .done()
+            .target("b")
+            .done()
+            .unit("j")
+            .prefer_target("a", f64::MAX)
+            .prefer_target("a", f64::MAX)
+            .done()
+            .goal(GoalSpec::affinity())
+            .build();
+        assert!(matches!(
+            ExhaustiveEngine.solve(&p_overflow, Budget::default()),
+            Err(SolveError::Compile(CompileError::InvalidPreference { .. }))
+        ));
+
+        // Negative test 2: Multi-unit overflow (each individual unit's preference is finite,
+        // but their combined sum overflows to -inf) must never be certified SolveStatus::Optimal.
+        let p_multi_overflow = Problem::builder()
+            .target("a")
+            .done()
+            .target("b")
+            .done()
+            .unit("u0")
+            .prefer_target("a", f64::MAX * 0.75)
+            .done()
+            .unit("u1")
+            .prefer_target("a", f64::MAX * 0.75)
+            .done()
+            .goal(GoalSpec::affinity())
+            .build();
+        let sol = ExhaustiveEngine
+            .solve(&p_multi_overflow, Budget::default())
+            .unwrap();
+        assert_ne!(
+            sol.status,
+            SolveStatus::Optimal,
+            "non-finite aggregate objective must never be certified Optimal"
+        );
     }
 }

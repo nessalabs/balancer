@@ -62,6 +62,8 @@ pub enum SolveError {
     Compile(#[from] CompileError),
     #[error("unsupported problem for solver: {0}")]
     Unsupported(String),
+    #[error("invalid initial state: {0}")]
+    InvalidState(String),
 }
 
 /// Pluggable solver engine interface. Every engine operates on the same [`CompiledModel`]

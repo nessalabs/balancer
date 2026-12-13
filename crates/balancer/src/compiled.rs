@@ -146,203 +146,32 @@ pub fn cmp_dense_lex_total(a: &[f64], b: &[f64]) -> Ordering {
     Ordering::Equal
 }
 
-/// Computes a per-tier additive magnitude floor estimating the scale of individual goal summands
-/// on each priority tier. Used with relative tolerance `1e-12 * max(|x|, |y|, floor[k])` so
-/// floating-point cancellation near `0.0` (e.g. `(-0.1) + (-0.2) + 0.3 ~= -5.55e-17`) is treated
-/// as an exact tie while genuine small-scale objectives (e.g. `Balance::Squares` with `cap=100_000`
-/// where `2e-10 < 4e-10`) remain cleanly distinguished.
-pub(crate) fn compute_tier_floors(model: &CompiledModel) -> Vec<f64> {
-    let mut floors = vec![0.0_f64; model.num_tiers()];
-    let nr = model.num_resources();
-    let nt = model.num_targets();
-    let nu = model.num_units();
-
-    let resource_stats = |ri: usize| -> (f64, f64, f64, f64, f64) {
-        let mut max_d = 0.0_f64;
-        let mut total_d = 0.0_f64;
-        for u in 0..nu {
-            let d = if model.unit_target_demand.is_some() {
-                let mut um = 0.0_f64;
-                for &t in model.eligible_targets_for(u) {
-                    um = um.max(model.demand_on(u, t, ri));
-                }
-                if let Some(init_t) = model.initial_assignment[u] {
-                    um = um.max(model.demand_on(u, init_t, ri));
-                }
-                um
-            } else {
-                model.demand(u, ri)
-            };
-            max_d = max_d.max(d);
-            total_d += d;
-        }
-        let mut min_cap = f64::INFINITY;
-        let mut max_cap = 0.0_f64;
-        let mut total_cap = 0.0_f64;
-        for t in 0..nt {
-            if model.drained[t] {
-                continue;
+/// Lexicographical comparison of dense tier-score slices using per-state realized rounding-error
+/// bounds `err_a` and `err_b`.
+///
+/// Uses `tol = err_a[k] + err_b[k]` (computed strictly from the realized terms in each state,
+/// never from unchosen/dominated options) so IEEE-754 cancellation noise around `0.0` (e.g.
+/// `(-0.1) + (-0.2) + 0.3`) is treated as a tie while exact binary64 scores (e.g. `1e13` vs
+/// `1e13 + 1.0`) and small-scale objectives (e.g. `Balance::Squares` with `cap = 100_000`) are
+/// cleanly distinguished.
+#[inline]
+pub(crate) fn cmp_dense_lex_with_err(
+    a: &[f64],
+    err_a: &[f64],
+    b: &[f64],
+    err_b: &[f64],
+) -> Ordering {
+    for k in 0..a.len().min(b.len()) {
+        let x = a[k];
+        let y = b[k];
+        if !x.is_finite() || !y.is_finite() {
+            let ord = x.total_cmp(&y);
+            if ord != Ordering::Equal {
+                return ord;
             }
-            let c = model.target_capacity[t * nr + ri];
-            if c > 0.0 {
-                min_cap = min_cap.min(c);
-                max_cap = max_cap.max(c);
-                total_cap += c;
-            }
-        }
-        (max_d, total_d, min_cap, max_cap, total_cap)
-    };
-
-    for g in &model.goals {
-        if g.weight <= 0.0 {
             continue;
         }
-        let scale = match &g.kind {
-            CompiledGoalKind::LastResort { target_penalties } => target_penalties
-                .iter()
-                .copied()
-                .map(f64::abs)
-                .fold(0.0_f64, f64::max),
-            CompiledGoalKind::ReserveSpecialized { penalty, .. } => penalty.abs(),
-            CompiledGoalKind::ConsistentHash { key_ranks, .. } => {
-                if key_ranks.is_some() {
-                    nt.saturating_sub(1).max(1) as f64
-                } else {
-                    1.0
-                }
-            }
-            CompiledGoalKind::Affinity => model
-                .unit_affinity_sparse
-                .iter()
-                .flat_map(|v| v.iter().map(|&(_, s)| s.abs()))
-                .fold(0.0_f64, f64::max),
-            CompiledGoalKind::Balance {
-                resource_idx,
-                formula,
-            } => {
-                let (max_d, total_d, min_cap, _, total_cap) = resource_stats(*resource_idx);
-                let ratio = if nu.saturating_mul(nt) <= 10_000 {
-                    let mut r = 0.0_f64;
-                    for u in 0..nu {
-                        for &t in model.eligible_targets_for(u) {
-                            let c = model.target_capacity[t * nr + *resource_idx];
-                            if c > 0.0 {
-                                r = r.max(model.demand_on(u, t, *resource_idx) / c);
-                            }
-                        }
-                        if let Some(init_t) = model.initial_assignment[u]
-                            && !model.drained[init_t]
-                        {
-                            let c = model.target_capacity[init_t * nr + *resource_idx];
-                            if c > 0.0 {
-                                r = r.max(model.demand_on(u, init_t, *resource_idx) / c);
-                            }
-                        }
-                    }
-                    r
-                } else if min_cap.is_finite() && min_cap > 0.0 {
-                    max_d / min_cap
-                } else {
-                    0.0
-                };
-                let mean_ratio = if total_cap > 0.0 {
-                    total_d / total_cap
-                } else {
-                    0.0
-                };
-                match formula {
-                    BalanceFormula::Squares | BalanceFormula::Concentrate => ratio * ratio,
-                    BalanceFormula::Linear | BalanceFormula::Max => ratio.max(mean_ratio),
-                }
-            }
-            CompiledGoalKind::SoftCapacity { resource_idx } => {
-                let (max_d, _, _, max_cap, _) = resource_stats(*resource_idx);
-                let mut max_soft = 0.0_f64;
-                for t in 0..nt {
-                    if !model.drained[t] {
-                        max_soft = max_soft.max(model.target_soft_capacity[t * nr + *resource_idx]);
-                    }
-                }
-                max_d.max(max_soft).max(max_cap)
-            }
-            CompiledGoalKind::QuotaOverage => {
-                let mut max_lim = 0.0_f64;
-                for c in &model.constraints {
-                    if let CompiledConstraint::Quota {
-                        soft: true, limit, ..
-                    } = c
-                        && limit.is_finite()
-                    {
-                        max_lim = max_lim.max(*limit);
-                    }
-                }
-                max_lim.max(1.0)
-            }
-            CompiledGoalKind::PeakQuotaUtilization => {
-                let mut max_r = 0.0_f64;
-                for c in &model.constraints {
-                    if let CompiledConstraint::Quota {
-                        quota_idx,
-                        resource_idx,
-                        ..
-                    } = c
-                    {
-                        let inv_lim = model.quota_inv_limit[*quota_idx];
-                        if inv_lim > 0.0 {
-                            let inc = match resource_idx {
-                                Some(ri) => resource_stats(*ri).0,
-                                None => 1.0,
-                            };
-                            max_r = max_r.max(inc * inv_lim);
-                        }
-                    }
-                }
-                max_r
-            }
-            CompiledGoalKind::ResourceRatio {
-                resource_a,
-                resource_b,
-                target_ratio,
-            } => {
-                let (max_da, _, _, max_ca, _) = resource_stats(*resource_a);
-                let (max_db, _, _, max_cb, _) = resource_stats(*resource_b);
-                (*target_ratio * max_ca.max(max_da)).max(max_cb.max(max_db))
-            }
-            CompiledGoalKind::Pack => 1.0,
-            CompiledGoalKind::FixedCost => model
-                .target_fixed_cost
-                .iter()
-                .copied()
-                .map(f64::abs)
-                .fold(0.0_f64, f64::max),
-            CompiledGoalKind::MinimizeMovement => model
-                .stickiness
-                .iter()
-                .copied()
-                .map(|s| 1.0 + s)
-                .fold(1.0_f64, f64::max),
-            CompiledGoalKind::MovedResource { resource_idx } => resource_stats(*resource_idx).0,
-            CompiledGoalKind::DampingMoveCost { base_penalty } => model
-                .stickiness
-                .iter()
-                .copied()
-                .map(|s| *base_penalty + s)
-                .fold(*base_penalty, f64::max),
-        };
-        if scale.is_finite() && scale > 0.0 {
-            floors[g.tier_idx] += scale * g.weight;
-        }
-    }
-    floors
-}
-
-/// Scale-aware lexicographical comparison of dense tier-score slices using per-tier tolerance
-/// `1e-12 * max(|a[k]|, |b[k]|, tier_floor[k])`.
-#[inline]
-pub(crate) fn cmp_dense_lex_scale_aware(a: &[f64], b: &[f64], tier_floor: &[f64]) -> Ordering {
-    for (k, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
-        let floor = tier_floor.get(k).copied().unwrap_or(0.0);
-        let tol = 1e-12 * x.abs().max(y.abs()).max(floor);
+        let tol = err_a.get(k).copied().unwrap_or(0.0) + err_b.get(k).copied().unwrap_or(0.0);
         if (x - y).abs() > tol {
             return x.total_cmp(&y);
         }
@@ -1040,13 +869,25 @@ impl CompiledModel {
                 match (&pref.target, &pref.scope, &pref.scope_value) {
                     (Some(t_name), None, None) => {
                         if let Some(&t_idx) = target_index.get(t_name) {
-                            *aff_map.entry(t_idx).or_insert(0.0) += pref.score;
+                            let entry = aff_map.entry(t_idx).or_insert(0.0);
+                            *entry += pref.score;
+                            if !entry.is_finite() {
+                                return Err(CompileError::InvalidPreference {
+                                    unit: u_name.clone(),
+                                });
+                            }
                         }
                     }
                     (None, Some(s_key), Some(s_val)) => {
                         for (t_idx, scopes) in target_scopes.iter().enumerate() {
                             if scopes.get(s_key).is_some_and(|v| v == s_val) {
-                                *aff_map.entry(t_idx).or_insert(0.0) += pref.score;
+                                let entry = aff_map.entry(t_idx).or_insert(0.0);
+                                *entry += pref.score;
+                                if !entry.is_finite() {
+                                    return Err(CompileError::InvalidPreference {
+                                        unit: u_name.clone(),
+                                    });
+                                }
                             }
                         }
                     }
@@ -5775,6 +5616,386 @@ impl AssignmentState {
                     out[g.tier_idx] += raw * g.weight;
                 }
                 _ => {}
+            }
+        }
+    }
+
+    /// Computes a tight per-tier floating-point rounding-error bound for `self` using ONLY the
+    /// terms actually realized in the current assignment state (never unchosen/dominated options).
+    ///
+    /// Single-term exact goals with `weight == 1.0` (e.g. a single unit's `Affinity` or
+    /// `FixedCost`) have `0.0` error bound so large exact binary64 scores (such as `1e13` vs
+    /// `1e13 + 1.0`) are compared without artificial tolerance loss, while multi-term sums
+    /// (such as `(-0.1) + (-0.2) + 0.3`) receive a tight `O(n * f64::EPSILON * sum_abs)` bound.
+    pub fn evaluate_dense_err_bound(&self, model: &CompiledModel, err_out: &mut [f64]) {
+        err_out.fill(0.0);
+        let nr = model.num_resources();
+        let nt = model.num_targets();
+        let nu = model.num_units();
+
+        // Track how many active goals contribute non-zero terms to each tier.
+        let num_tiers = err_out.len();
+        let mut tier_goal_hits = [0usize; 16];
+        let mut tier_sum_abs = [0.0_f64; 16];
+        let mut extra_hits: Vec<usize> = if num_tiers > 16 {
+            vec![0; num_tiers]
+        } else {
+            Vec::new()
+        };
+        let mut extra_sum_abs: Vec<f64> = if num_tiers > 16 {
+            vec![0.0; num_tiers]
+        } else {
+            Vec::new()
+        };
+
+        for g in &model.goals {
+            if g.weight <= 0.0 || g.tier_idx >= num_tiers {
+                continue;
+            }
+            let w = g.weight;
+            let mut sum_abs = 0.0_f64;
+            let mut n_terms: usize = 0;
+            let mut has_inexact_op = (w - 1.0).abs() > 0.0;
+
+            match &g.kind {
+                CompiledGoalKind::Affinity => {
+                    for u in 0..nu {
+                        if let Some(t) = self.unit_to_target[u] {
+                            let a = model.affinity_for(u, t);
+                            if a != 0.0 {
+                                sum_abs += (a * w).abs();
+                                n_terms += 1;
+                            }
+                        } else if let Some(parts) = self.unit_splits.get(&u) {
+                            for &(t, frac) in parts {
+                                let a = model.affinity_for(u, t);
+                                if a != 0.0 && frac != 0.0 {
+                                    sum_abs += (a * frac * w).abs();
+                                    n_terms += 1;
+                                    has_inexact_op = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                CompiledGoalKind::LastResort { target_penalties } => {
+                    for u in 0..nu {
+                        if let Some(t) = self.unit_to_target[u] {
+                            let p = target_penalties[t];
+                            if p != 0.0 {
+                                sum_abs += (p * w).abs();
+                                n_terms += 1;
+                            }
+                        } else if let Some(parts) = self.unit_splits.get(&u) {
+                            for &(t, frac) in parts {
+                                let p = target_penalties[t];
+                                if p != 0.0 && frac != 0.0 {
+                                    sum_abs += (p * frac * w).abs();
+                                    n_terms += 1;
+                                    has_inexact_op = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                CompiledGoalKind::ReserveSpecialized {
+                    unit_exempt,
+                    target_has_cap,
+                    penalty,
+                    ..
+                } => {
+                    for u in 0..nu {
+                        if unit_exempt[u] {
+                            continue;
+                        }
+                        if let Some(t) = self.unit_to_target[u] {
+                            if target_has_cap[t] && *penalty != 0.0 {
+                                sum_abs += (penalty * w).abs();
+                                n_terms += 1;
+                            }
+                        } else if let Some(parts) = self.unit_splits.get(&u) {
+                            for &(t, frac) in parts {
+                                if target_has_cap[t] && *penalty != 0.0 && frac != 0.0 {
+                                    sum_abs += (penalty * frac * w).abs();
+                                    n_terms += 1;
+                                    has_inexact_op = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                CompiledGoalKind::ConsistentHash {
+                    unit_key_id,
+                    key_ranks,
+                    unique_keys,
+                } => {
+                    if key_ranks.is_none() {
+                        has_inexact_op = true;
+                    }
+                    for u in 0..nu {
+                        let kid = unit_key_id[u];
+                        let eval_base = |t: usize| -> f64 {
+                            if let Some(ranks) = key_ranks {
+                                ranks[kid][t] as f64
+                            } else {
+                                let h = hrw_hash(&unique_keys[kid], &model.target_names[t]);
+                                1.0 - (h as f64) / (u64::MAX as f64)
+                            }
+                        };
+                        if let Some(t) = self.unit_to_target[u] {
+                            let v = eval_base(t);
+                            if v != 0.0 {
+                                sum_abs += (v * w).abs();
+                                n_terms += 1;
+                            }
+                        } else if let Some(parts) = self.unit_splits.get(&u) {
+                            for &(t, frac) in parts {
+                                let v = eval_base(t);
+                                if v != 0.0 && frac != 0.0 {
+                                    sum_abs += (v * frac * w).abs();
+                                    n_terms += 1;
+                                    has_inexact_op = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                CompiledGoalKind::FixedCost => {
+                    for t in 0..nt {
+                        if self.target_unit_count[t] > 0 {
+                            let fc = model.target_fixed_cost[t];
+                            if fc != 0.0 {
+                                sum_abs += (fc * w).abs();
+                                n_terms += 1;
+                            }
+                        }
+                    }
+                }
+                CompiledGoalKind::Pack => {
+                    for &cnt in &self.target_unit_count {
+                        if cnt > 0 {
+                            sum_abs += w;
+                            n_terms += 1;
+                        }
+                    }
+                }
+                CompiledGoalKind::Balance {
+                    resource_idx,
+                    formula,
+                } => {
+                    has_inexact_op = true;
+                    let ri = *resource_idx;
+                    match formula {
+                        BalanceFormula::Squares | BalanceFormula::Concentrate => {
+                            for t in 0..nt {
+                                if model.drained[t] {
+                                    continue;
+                                }
+                                let cap = model.target_capacity[t * nr + ri];
+                                if cap > 0.0 {
+                                    let used = self.target_used[t * nr + ri];
+                                    if used != 0.0 {
+                                        let u = used / cap;
+                                        sum_abs += (u * u * w).abs();
+                                        n_terms += 1;
+                                    }
+                                }
+                            }
+                        }
+                        BalanceFormula::Max => {
+                            let mut mx = 0.0_f64;
+                            for t in 0..nt {
+                                if model.drained[t] {
+                                    continue;
+                                }
+                                let cap = model.target_capacity[t * nr + ri];
+                                if cap > 0.0 {
+                                    mx = mx.max(self.target_used[t * nr + ri] / cap);
+                                }
+                            }
+                            if mx > 0.0 {
+                                sum_abs = (mx * w).abs();
+                                n_terms = 4;
+                            }
+                        }
+                        BalanceFormula::Linear => {
+                            let mut sum_u = 0.0_f64;
+                            let mut cnt = 0usize;
+                            for t in 0..nt {
+                                if model.drained[t] {
+                                    continue;
+                                }
+                                let cap = model.target_capacity[t * nr + ri];
+                                if cap > 0.0 {
+                                    sum_u += (self.target_used[t * nr + ri] / cap).abs();
+                                    cnt += 1;
+                                }
+                            }
+                            if cnt > 0 && sum_u > 0.0 {
+                                sum_abs = sum_u * w;
+                                n_terms = cnt + 4;
+                            }
+                        }
+                    }
+                }
+                CompiledGoalKind::SoftCapacity { resource_idx } => {
+                    has_inexact_op = true;
+                    let ri = *resource_idx;
+                    for t in 0..nt {
+                        if model.drained[t] {
+                            continue;
+                        }
+                        let used = self.target_used[t * nr + ri];
+                        let soft = model.target_soft_capacity[t * nr + ri];
+                        if used > soft {
+                            sum_abs += ((used - soft) * w).abs();
+                            n_terms += 1;
+                        }
+                    }
+                }
+                CompiledGoalKind::QuotaOverage => {
+                    has_inexact_op = true;
+                    for c in &model.constraints {
+                        if let CompiledConstraint::Quota {
+                            quota_idx,
+                            soft: true,
+                            limit,
+                            ..
+                        } = c
+                        {
+                            let used = self.quota_used[*quota_idx];
+                            if used > *limit {
+                                sum_abs += ((used - *limit) * w).abs();
+                                n_terms += 1;
+                            }
+                        }
+                    }
+                }
+                CompiledGoalKind::PeakQuotaUtilization => {
+                    has_inexact_op = true;
+                    let peak = self.peak_quota_utilization(model);
+                    if peak > 0.0 {
+                        sum_abs = (peak * w).abs();
+                        n_terms = 4;
+                    }
+                }
+                CompiledGoalKind::ResourceRatio {
+                    resource_a,
+                    resource_b,
+                    target_ratio,
+                } => {
+                    has_inexact_op = true;
+                    for t in 0..nt {
+                        if model.drained[t] {
+                            continue;
+                        }
+                        let ua = self.target_used[t * nr + *resource_a];
+                        let ub = self.target_used[t * nr + *resource_b];
+                        if ua != 0.0 || ub != 0.0 {
+                            sum_abs += ((target_ratio * ua).abs() + ub.abs()) * w;
+                            n_terms += 1;
+                        }
+                    }
+                }
+                CompiledGoalKind::MinimizeMovement => {
+                    for u in 0..nu {
+                        if let Some(init_t) = model.initial_assignment[u] {
+                            let s = 1.0 + model.stickiness[u];
+                            if let Some(t) = self.unit_to_target[u] {
+                                if t != init_t {
+                                    sum_abs += (s * w).abs();
+                                    n_terms += 1;
+                                }
+                            } else if let Some(parts) = self.unit_splits.get(&u) {
+                                for &(t, frac) in parts {
+                                    if t != init_t && frac != 0.0 {
+                                        sum_abs += (s * frac * w).abs();
+                                        n_terms += 1;
+                                        has_inexact_op = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                CompiledGoalKind::MovedResource { resource_idx } => {
+                    let ri = *resource_idx;
+                    for u in 0..nu {
+                        if let Some(init_t) = model.initial_assignment[u] {
+                            if let Some(t) = self.unit_to_target[u] {
+                                if t != init_t {
+                                    let d = model.demand_on(u, t, ri);
+                                    if d != 0.0 {
+                                        sum_abs += (d * w).abs();
+                                        n_terms += 1;
+                                    }
+                                }
+                            } else if let Some(parts) = self.unit_splits.get(&u) {
+                                for &(t, frac) in parts {
+                                    if t != init_t && frac != 0.0 {
+                                        let d = model.demand_on(u, t, ri) * frac;
+                                        if d != 0.0 {
+                                            sum_abs += (d * w).abs();
+                                            n_terms += 1;
+                                            has_inexact_op = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                CompiledGoalKind::DampingMoveCost { base_penalty } => {
+                    for u in 0..nu {
+                        if let Some(init_t) = model.initial_assignment[u] {
+                            let p = *base_penalty + model.stickiness[u];
+                            if let Some(t) = self.unit_to_target[u] {
+                                if t != init_t && p != 0.0 {
+                                    sum_abs += (p * w).abs();
+                                    n_terms += 1;
+                                }
+                            } else if let Some(parts) = self.unit_splits.get(&u) {
+                                for &(t, frac) in parts {
+                                    if t != init_t && p != 0.0 && frac != 0.0 {
+                                        sum_abs += (p * frac * w).abs();
+                                        n_terms += 1;
+                                        has_inexact_op = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if n_terms > 0 && sum_abs > 0.0 {
+                if num_tiers <= 16 {
+                    tier_goal_hits[g.tier_idx] += 1;
+                    tier_sum_abs[g.tier_idx] += sum_abs;
+                } else {
+                    extra_hits[g.tier_idx] += 1;
+                    extra_sum_abs[g.tier_idx] += sum_abs;
+                }
+                if n_terms > 1 || has_inexact_op {
+                    let mult = if has_inexact_op {
+                        (n_terms + 4) as f64
+                    } else {
+                        n_terms as f64
+                    };
+                    err_out[g.tier_idx] += mult * f64::EPSILON * sum_abs;
+                }
+            }
+        }
+
+        // If multiple goals contributed non-zero terms to the same tier, account for their sum.
+        for (k, err) in err_out.iter_mut().enumerate() {
+            let (hits, s_abs) = if num_tiers <= 16 {
+                (tier_goal_hits[k], tier_sum_abs[k])
+            } else {
+                (extra_hits[k], extra_sum_abs[k])
+            };
+            if hits > 1 {
+                *err += (hits as f64) * f64::EPSILON * s_abs;
             }
         }
     }

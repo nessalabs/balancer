@@ -394,6 +394,106 @@ EOF
     }
 
     #[test]
+    fn cvrp_parser_rejects_missing_and_duplicate_nodes_in_sections() {
+        // Negative 1: DIMENSION 3 with only 2 coordinate & demand rows must fail instead of
+        // fabricating node 3 at (0, 0) with demand 0.
+        let missing_both = "\
+DIMENSION : 3
+CAPACITY : 1
+NODE_COORD_SECTION
+1 0 0
+2 1 0
+DEMAND_SECTION
+1 0
+2 1
+DEPOT_SECTION
+1
+-1
+EOF
+";
+        let err = CvrpInstance::from_vrp_str("missing", missing_both, 2).unwrap_err();
+        assert!(err.contains("missing node 3"), "got: {err}");
+
+        // Negative 2: Complete coords but missing node 3 in DEMAND_SECTION.
+        let missing_demand = "\
+DIMENSION : 3
+CAPACITY : 5
+NODE_COORD_SECTION
+1 0 0
+2 1 0
+3 2 0
+DEMAND_SECTION
+1 0
+2 1
+DEPOT_SECTION
+1
+-1
+EOF
+";
+        let err_dem = CvrpInstance::from_vrp_str("missing-dem", missing_demand, 2).unwrap_err();
+        assert!(err_dem.contains("DEMAND_SECTION"), "got: {err_dem}");
+
+        // Negative 3: Duplicate node in NODE_COORD_SECTION.
+        let dup_coord = "\
+DIMENSION : 2
+CAPACITY : 5
+NODE_COORD_SECTION
+1 0 0
+1 1 1
+2 2 0
+DEMAND_SECTION
+1 0
+2 1
+DEPOT_SECTION
+1
+-1
+EOF
+";
+        let err_dup = CvrpInstance::from_vrp_str("dup-coord", dup_coord, 2).unwrap_err();
+        assert!(err_dup.contains("duplicate coordinate"), "got: {err_dup}");
+
+        // Negative 4: Duplicate node in DEMAND_SECTION.
+        let dup_dem = "\
+DIMENSION : 2
+CAPACITY : 5
+NODE_COORD_SECTION
+1 0 0
+2 2 0
+DEMAND_SECTION
+1 0
+2 1
+2 3
+DEPOT_SECTION
+1
+-1
+EOF
+";
+        let err_dup_dem = CvrpInstance::from_vrp_str("dup-dem", dup_dem, 2).unwrap_err();
+        assert!(err_dup_dem.contains("duplicate demand"), "got: {err_dup_dem}");
+
+        // Positive: Complete 3-node instance parses and verifies cleanly.
+        let complete = "\
+DIMENSION : 3
+CAPACITY : 5
+NODE_COORD_SECTION
+1 0 0
+2 3 4
+3 6 8
+DEMAND_SECTION
+1 0
+2 2
+3 3
+DEPOT_SECTION
+1
+-1
+EOF
+";
+        let inst = CvrpInstance::from_vrp_str("complete", complete, 2).unwrap();
+        assert_eq!(inst.num_nodes, 3);
+        assert_eq!(inst.verify_routes(&[vec![1, 2]]).unwrap(), 20);
+    }
+
+    #[test]
     fn vrptw_parser_accepts_reordered_sections_and_rejects_bad_depot() {
         let reordered = "\
 NAME : reordered-vrptw

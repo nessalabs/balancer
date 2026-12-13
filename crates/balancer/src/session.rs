@@ -1182,33 +1182,65 @@ impl Session {
     /// Initializes a live session from a base [`Problem`], solving any initial pending units
     /// with [`GreedyEngine`] under the given [`Budget`].
     ///
-    /// Returns `Err(SolveError::Compile(_))` if `problem` fails validation, or
+    /// Returns `Err(SolveError::Compile(_))` if `problem` fails validation,
     /// `Err(SolveError::Unsupported(_))` if `problem` uses batch-only constraints or goals that
-    /// [`Session`] does not enforce online.
+    /// [`Session`] does not enforce online, or `Err(SolveError::InvalidState(_))` if the initial
+    /// or solved placement violates hard constraints.
     pub fn new(problem: Problem, budget: Budget) -> Result<Self, SolveError> {
         let model = CompiledModel::compile(problem)?;
         validate_session_model(&model)?;
         let units = model.units_to_place();
         let state = if !units.is_empty() {
             let sol = GreedyEngine.solve_compiled(&model, budget.with_explanations(false))?;
+            if let Some(v) = sol.violations.first() {
+                return Err(SolveError::InvalidState(format!(
+                    "initial placement violates hard constraint '{}': {}",
+                    v.kind, v.detail
+                )));
+            }
             let mut st = AssignmentState::new(&model);
             for (u_name, t_name) in &sol.assignments {
-                if let (Some(&u_idx), Some(&t_idx)) =
-                    (model.unit_index.get(u_name), model.target_index.get(t_name))
-                {
-                    st.place(&model, u_idx, t_idx);
-                }
+                let &u_idx = model.unit_index.get(u_name).ok_or_else(|| {
+                    SolveError::InvalidState(format!(
+                        "unknown unit '{u_name}' in initial assignments"
+                    ))
+                })?;
+                let &t_idx = model.target_index.get(t_name).ok_or_else(|| {
+                    SolveError::InvalidState(format!(
+                        "unknown target '{t_name}' for unit '{u_name}' in initial assignments"
+                    ))
+                })?;
+                st.place(&model, u_idx, t_idx);
             }
             st
         } else {
             let _ = budget;
-            model.initial_state_for_solving()
+            let st = model.initial_state_for_solving();
+            let mut initial_map = BTreeMap::new();
+            for (u_idx, assigned) in st.unit_to_target.iter().enumerate() {
+                if let Some(t_idx) = *assigned {
+                    initial_map.insert(
+                        model.unit_names[u_idx].clone(),
+                        model.target_names[t_idx].clone(),
+                    );
+                }
+            }
+            let violations = crate::verifier::verify_independent(&model.problem, &initial_map);
+            if let Some(v) = violations.first() {
+                return Err(SolveError::InvalidState(format!(
+                    "initial placement violates hard constraint '{}': {}",
+                    v.kind, v.detail
+                )));
+            }
+            st
         };
         Ok(Self::from_parts(model, state))
     }
 
     /// Initializes a live session from an already-solved [`CompiledModel`] and assignments map,
-    /// returning `Err(SolveError::Unsupported(_))` if `model` uses batch-only constraints or goals.
+    /// returning `Err(SolveError::Unsupported(_))` if `model` uses batch-only constraints or
+    /// goals, or `Err(SolveError::InvalidState(_))` if `assignments` references unknown
+    /// units/targets or violates hard constraints.
     pub fn try_from_compiled(
         model: CompiledModel,
         assignments: &BTreeMap<String, String>,
@@ -1216,11 +1248,22 @@ impl Session {
         validate_session_model(&model)?;
         let mut state = AssignmentState::new(&model);
         for (u_name, t_name) in assignments {
-            if let (Some(&u_idx), Some(&t_idx)) =
-                (model.unit_index.get(u_name), model.target_index.get(t_name))
-            {
-                state.place(&model, u_idx, t_idx);
-            }
+            let &u_idx = model.unit_index.get(u_name).ok_or_else(|| {
+                SolveError::InvalidState(format!("unknown unit '{u_name}' in initial assignments"))
+            })?;
+            let &t_idx = model.target_index.get(t_name).ok_or_else(|| {
+                SolveError::InvalidState(format!(
+                    "unknown target '{t_name}' for unit '{u_name}' in initial assignments"
+                ))
+            })?;
+            state.place(&model, u_idx, t_idx);
+        }
+        let violations = crate::verifier::verify_independent(&model.problem, assignments);
+        if let Some(v) = violations.first() {
+            return Err(SolveError::InvalidState(format!(
+                "initial assignments violate hard constraint '{}': {}",
+                v.kind, v.detail
+            )));
         }
         Ok(Self::from_parts(model, state))
     }
@@ -1229,11 +1272,12 @@ impl Session {
     ///
     /// # Panics
     ///
-    /// Panics if `model` uses batch-only constraints or goals unsupported by [`Session`].
+    /// Panics if `model` uses batch-only constraints or goals unsupported by [`Session`], or if
+    /// `assignments` references unknown units/targets or violates hard constraints.
     /// Prefer [`Session::try_from_compiled`] when handling arbitrary or untrusted models.
     pub fn from_compiled(model: CompiledModel, assignments: &BTreeMap<String, String>) -> Self {
         Self::try_from_compiled(model, assignments)
-            .expect("Session::from_compiled received a model with unsupported batch-only features")
+            .expect("Session::from_compiled received an unsupported model or invalid initial state")
     }
 
     fn apply_dynamic_entry(&mut self, unit_name: &str, entry: &DynamicEntry) {
@@ -3480,6 +3524,74 @@ mod tests {
         }
         assert!(sc_sess.extra.scope_res_used.is_empty());
         assert!(sc_sess.extra.scope_res_transient_incoming.is_empty());
+    }
+
+    #[test]
+    fn session_rejects_infeasible_initial_state_and_unknown_identities() {
+        // Negative 1: Session::new must reject an overloaded fixed initial placement.
+        let overloaded = Problem::builder()
+            .target("a")
+            .capacity([("cpu", 1.0)])
+            .done()
+            .unit("j")
+            .assigned("a")
+            .demand([("cpu", 2.0)])
+            .done()
+            .capacity_limit("cpu", 1.0)
+            .build();
+        assert!(matches!(
+            Session::new(overloaded.clone(), Budget::default()),
+            Err(SolveError::InvalidState(_))
+        ));
+
+        // Negative 2: Session::try_from_compiled must reject unknown target names.
+        let compiled = CompiledModel::compile(overloaded.clone()).unwrap();
+        assert!(matches!(
+            Session::try_from_compiled(
+                compiled,
+                &BTreeMap::from([("j".to_string(), "ghost".to_string())]),
+            ),
+            Err(SolveError::InvalidState(_))
+        ));
+
+        // Negative 3: Session::try_from_compiled must reject unknown unit names.
+        let compiled = CompiledModel::compile(overloaded.clone()).unwrap();
+        assert!(matches!(
+            Session::try_from_compiled(
+                compiled,
+                &BTreeMap::from([("ghost_unit".to_string(), "a".to_string())]),
+            ),
+            Err(SolveError::InvalidState(_))
+        ));
+
+        // Negative 4: Session::try_from_compiled must reject hard capacity violations.
+        let compiled = CompiledModel::compile(overloaded).unwrap();
+        assert!(matches!(
+            Session::try_from_compiled(
+                compiled,
+                &BTreeMap::from([("j".to_string(), "a".to_string())]),
+            ),
+            Err(SolveError::InvalidState(_))
+        ));
+
+        // Positive: valid feasible mapping imports cleanly.
+        let valid = Problem::builder()
+            .target("a")
+            .capacity([("cpu", 4.0)])
+            .done()
+            .unit("j")
+            .assigned("a")
+            .demand([("cpu", 2.0)])
+            .done()
+            .capacity_limit("cpu", 1.0)
+            .build();
+        let compiled = CompiledModel::compile(valid).unwrap();
+        let sess = Session::try_from_compiled(
+            compiled,
+            &BTreeMap::from([("j".to_string(), "a".to_string())]),
+        )
+        .expect("valid feasible initial state must be accepted");
+        assert_eq!(sess.active_unit_count(), 1);
     }
 }
 

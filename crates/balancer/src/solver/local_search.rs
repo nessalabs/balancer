@@ -73,6 +73,23 @@ impl LocalSearchEngine {
             false
         };
 
+        // Fast budget guard for inner candidate/target probe loops: always enforces
+        // `max_evaluations` strictly on every probe, and throttles clock checks to every 64 evals.
+        let inner_exceeded = |evals: u64| -> bool {
+            if let Some(max_e) = budget.max_evaluations
+                && evals >= max_e
+            {
+                return true;
+            }
+            if (evals & 63) == 0
+                && let Some(max_d) = budget.max_duration
+                && start.elapsed() >= max_d
+            {
+                return true;
+            }
+            false
+        };
+
         // Check whether any active constraint or goal couples movable units to
         // `initial_assignment` (pinned/cooldown units are always preserved by
         // `initial_state_for_solving()`).
@@ -1832,6 +1849,9 @@ impl LocalSearchEngine {
                     let elig = model.eligible_targets_for(u);
                     state.unplace(model, u);
                     for &t in elig {
+                        if inner_exceeded(evaluations) {
+                            break;
+                        }
                         if t == from_t {
                             continue;
                         }
@@ -1883,6 +1903,9 @@ impl LocalSearchEngine {
                     let mut best_atomic: Option<usize> = None;
                     best_score.copy_from_slice(&cur_score);
                     for &t in model.eligible_targets_for(u) {
+                        if inner_exceeded(evaluations) {
+                            break;
+                        }
                         evaluations += 1;
                         if !state.fast_can_place(model, u, t) {
                             continue;
@@ -1960,6 +1983,9 @@ impl LocalSearchEngine {
 
                     let check_count = elig.len().min(target_sample);
                     for k in 0..check_count {
+                        if inner_exceeded(evaluations) {
+                            break;
+                        }
                         let t = if elig.len() <= target_sample {
                             elig[k]
                         } else {
@@ -2120,6 +2146,9 @@ impl LocalSearchEngine {
 
                         if elig.len() <= target_sample {
                             for &t in elig {
+                                if inner_exceeded(evaluations) {
+                                    break;
+                                }
                                 eval_atomic_cand(
                                     t,
                                     &mut state,
@@ -2131,7 +2160,8 @@ impl LocalSearchEngine {
                                 );
                             }
                         } else {
-                            if let Some(init_t) = model.initial_assignment[u]
+                            if !inner_exceeded(evaluations)
+                                && let Some(init_t) = model.initial_assignment[u]
                                 && model.is_statically_eligible(u, init_t)
                             {
                                 eval_atomic_cand(
@@ -2145,6 +2175,9 @@ impl LocalSearchEngine {
                                 );
                             }
                             for &(pt, _) in &old_parts {
+                                if inner_exceeded(evaluations) {
+                                    break;
+                                }
                                 if model.initial_assignment[u] != Some(pt)
                                     && model.is_statically_eligible(u, pt)
                                 {
@@ -2160,6 +2193,9 @@ impl LocalSearchEngine {
                                 }
                             }
                             for _ in 0..target_sample {
+                                if inner_exceeded(evaluations) {
+                                    break;
+                                }
                                 let t = elig[rng.range(elig.len())];
                                 eval_atomic_cand(
                                     t,
@@ -2175,7 +2211,9 @@ impl LocalSearchEngine {
 
                         // Try re-splitting (migrating parts / rebalancing fractions).
                         let mut committed_split = false;
-                        if let Some((new_parts, _)) = state.find_best_split(model, u) {
+                        if !inner_exceeded(evaluations)
+                            && let Some((new_parts, _)) = state.find_best_split(model, u)
+                        {
                             evaluations += 1;
                             state.place_split(model, u, new_parts);
                             let dep_ok =
@@ -2497,6 +2535,9 @@ impl LocalSearchEngine {
                                 let mut cand_t: Option<usize> = None;
                                 let check_k = elig.len().min(32);
                                 for _ in 0..check_k {
+                                    if inner_exceeded(evaluations) {
+                                        break;
+                                    }
                                     let t = elig[rng.range(elig.len())];
                                     if t == t1 {
                                         continue;
@@ -7150,6 +7191,50 @@ mod tests {
             "expired budget must never wipe placed units to an empty fallback"
         );
         assert!(sol.unassigned.is_empty());
+    }
+
+    #[test]
+    fn local_search_strictly_respects_max_evaluations_inside_target_loops() {
+        use crate::model::{BalanceFormula, GoalSpec, Problem, SolveMode};
+        use crate::verifier::verify_independent;
+
+        let mut b = Problem::builder()
+            .mode(SolveMode::Rebalance)
+            .goal(GoalSpec::balance("cpu", BalanceFormula::Squares));
+        for i in 0..128 {
+            b = b.target(format!("t{i}")).capacity([("cpu", 5.0)]).done();
+        }
+        let prob = b
+            .unit("j")
+            .assigned("t0")
+            .demand([("cpu", 1.0)])
+            .done()
+            .unit("k")
+            .assigned("t0")
+            .demand([("cpu", 1.0)])
+            .done()
+            .build();
+
+        for lim in [1, 2, 126, 127, 128] {
+            let sol = LocalSearchEngine
+                .solve(
+                    &prob,
+                    Budget {
+                        max_evaluations: Some(lim),
+                        max_duration: None,
+                        ..Budget::default()
+                    },
+                )
+                .expect("solve");
+            assert!(
+                sol.stats.evaluations <= lim,
+                "max_evaluations={lim} exceeded: actual={}",
+                sol.stats.evaluations
+            );
+            assert_eq!(sol.status, SolveStatus::Feasible);
+            assert!(verify_independent(&prob, &sol.assignments).is_empty());
+            assert_eq!(sol.assignments.len(), 2);
+        }
     }
 }
 

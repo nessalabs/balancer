@@ -1,6 +1,6 @@
 use crate::compiled::{
-    cmp_dense_lex, cmp_dense_lex_scale_aware, cmp_dense_lex_total, compute_tier_floors,
-    AssignmentState, CompiledConstraint, CompiledGoalKind, CompiledModel,
+    cmp_dense_lex, cmp_dense_lex_total, cmp_dense_lex_with_err, AssignmentState,
+    CompiledConstraint, CompiledGoalKind, CompiledModel,
 };
 use crate::model::SolveMode;
 use crate::solver::{Budget, SolveError, Solver};
@@ -146,11 +146,145 @@ fn is_strictly_improving(delta: &[f64]) -> bool {
     false
 }
 
+struct SingleUnitErrCtx {
+    base_err: Vec<f64>,
+    tier_single_exact: Vec<bool>,
+    cur_err: Vec<f64>,
+    best_err: Vec<f64>,
+    before_err: Vec<f64>,
+    non_finite: bool,
+}
+
+impl SingleUnitErrCtx {
+    fn new(model: &CompiledModel, state: &AssignmentState) -> Self {
+        let num_tiers = model.num_tiers();
+        let mut base_err = vec![0.0; num_tiers];
+        state.evaluate_dense_err_bound(model, &mut base_err);
+
+        let mut tier_goal_count = vec![0usize; num_tiers];
+        let mut tier_exact_kind = vec![true; num_tiers];
+        for g in &model.goals {
+            if g.weight <= 0.0 || g.tier_idx >= num_tiers {
+                continue;
+            }
+            tier_goal_count[g.tier_idx] += 1;
+            let exact_kind = (g.weight - 1.0).abs() == 0.0
+                && matches!(
+                    g.kind,
+                    CompiledGoalKind::Affinity
+                        | CompiledGoalKind::FixedCost
+                        | CompiledGoalKind::LastResort { .. }
+                        | CompiledGoalKind::ReserveSpecialized { .. }
+                        | CompiledGoalKind::MinimizeMovement
+                        | CompiledGoalKind::MovedResource { .. }
+                        | CompiledGoalKind::DampingMoveCost { .. }
+                        | CompiledGoalKind::Pack
+                        | CompiledGoalKind::ConsistentHash {
+                            key_ranks: Some(_),
+                            ..
+                        }
+                );
+            if !exact_kind {
+                tier_exact_kind[g.tier_idx] = false;
+            }
+        }
+        let mut base_score = vec![0.0; num_tiers];
+        state.evaluate_dense(model, &mut base_score);
+        let tier_single_exact = (0..num_tiers)
+            .map(|k| {
+                base_err[k] == 0.0
+                    && base_score[k] == 0.0
+                    && tier_goal_count[k] <= 1
+                    && tier_exact_kind[k]
+            })
+            .collect();
+
+        Self {
+            base_err,
+            tier_single_exact,
+            cur_err: vec![0.0; num_tiers],
+            best_err: vec![0.0; num_tiers],
+            before_err: vec![0.0; num_tiers],
+            non_finite: false,
+        }
+    }
+
+    #[inline]
+    fn refresh_base(&mut self, model: &CompiledModel, state: &AssignmentState) {
+        state.evaluate_dense_err_bound(model, &mut self.base_err);
+    }
+
+    #[inline]
+    fn fill_cur_err(&mut self, cur_score: &[f64], cand_delta: &[f64]) {
+        if !cur_score.iter().all(|v| v.is_finite()) {
+            self.non_finite = true;
+        }
+        for k in 0..self.cur_err.len() {
+            if self.tier_single_exact[k] && self.base_err[k] == 0.0 {
+                self.cur_err[k] = 0.0;
+            } else {
+                let d = cand_delta.get(k).copied().unwrap_or(0.0).abs();
+                self.cur_err[k] = self.base_err[k] + 4.0 * f64::EPSILON * cur_score[k].abs().max(d);
+            }
+        }
+    }
+
+    #[inline]
+    fn commit_best(&mut self) {
+        self.best_err.copy_from_slice(&self.cur_err);
+    }
+
+    #[inline]
+    fn cmp_cur_vs_best(&self, cur_score: &[f64], best_score: &[f64]) -> Ordering {
+        cmp_dense_lex_with_err(cur_score, &self.cur_err, best_score, &self.best_err)
+    }
+
+    #[inline]
+    fn cmp_cur_vs_before(&self, cur_score: &[f64], before_score: &[f64]) -> Ordering {
+        cmp_dense_lex_with_err(cur_score, &self.cur_err, before_score, &self.before_err)
+    }
+}
+
 #[inline]
-fn cmp_for_greedy(a: &[f64], b: &[f64], tier_floor: Option<&[f64]>) -> Ordering {
-    match tier_floor {
-        Some(tf) => cmp_dense_lex_scale_aware(a, b, tf),
-        None => cmp_dense_lex(a, b),
+fn select_better_candidate(
+    t: usize,
+    cur_score: &[f64],
+    cand_delta: &[f64],
+    best_target: &mut Option<usize>,
+    best_score: &mut [f64],
+    err_ctx: Option<&mut SingleUnitErrCtx>,
+) {
+    match err_ctx {
+        Some(ctx) => {
+            ctx.fill_cur_err(cur_score, cand_delta);
+            let better = match *best_target {
+                None => true,
+                Some(bt) => match ctx.cmp_cur_vs_best(cur_score, best_score) {
+                    Ordering::Less => true,
+                    Ordering::Greater => false,
+                    Ordering::Equal => t < bt,
+                },
+            };
+            if better {
+                *best_target = Some(t);
+                best_score.copy_from_slice(cur_score);
+                ctx.commit_best();
+            }
+        }
+        None => {
+            let better = match *best_target {
+                None => true,
+                Some(bt) => match cmp_dense_lex(cur_score, best_score) {
+                    Ordering::Less => true,
+                    Ordering::Greater => false,
+                    Ordering::Equal => t < bt,
+                },
+            };
+            if better {
+                *best_target = Some(t);
+                best_score.copy_from_slice(cur_score);
+            }
+        }
     }
 }
 
@@ -732,7 +866,7 @@ impl GreedyEngine {
         let first_u = units[0];
         let num_tiers = model.num_tiers();
         let has_depend = !model.depend_table_sizes.is_empty();
-        let tier_floor = (unit_count == 1).then(|| compute_tier_floors(model));
+        let mut err_ctx = (unit_count == 1).then(|| SingleUnitErrCtx::new(model, state));
         let lr_penalties = last_resort_penalties(model);
         let mut gb = GreedyBudget::new(budget, start);
         let mut evaluations: u64 = 0;
@@ -843,22 +977,14 @@ impl GreedyEngine {
 
                             eval_atomic_score(model, state, u, t, &mut cand_delta, &mut cur_score);
 
-                            let is_better = match best_target {
-                                None => true,
-                                Some(bt) => match cmp_for_greedy(
-                                    &cur_score,
-                                    &best_score,
-                                    tier_floor.as_deref(),
-                                ) {
-                                    Ordering::Less => true,
-                                    Ordering::Greater => false,
-                                    Ordering::Equal => t < bt,
-                                },
-                            };
-                            if is_better {
-                                best_target = Some(t);
-                                best_score.copy_from_slice(&cur_score);
-                            }
+                            select_better_candidate(
+                                t,
+                                &cur_score,
+                                &cand_delta,
+                                &mut best_target,
+                                &mut best_score,
+                                err_ctx.as_mut(),
+                            );
 
                             candidates.push(CandidateReport {
                                 target: model.target_names[t].clone(),
@@ -905,22 +1031,14 @@ impl GreedyEngine {
                                 return Some(false);
                             }
                             eval_atomic_score(model, state, u, t, &mut cand_delta, &mut cur_score);
-                            let is_better = match *best_target {
-                                None => true,
-                                Some(bt) => match cmp_for_greedy(
-                                    &cur_score,
-                                    best_score,
-                                    tier_floor.as_deref(),
-                                ) {
-                                    Ordering::Less => true,
-                                    Ordering::Greater => false,
-                                    Ordering::Equal => t < bt,
-                                },
-                            };
-                            if is_better {
-                                *best_target = Some(t);
-                                best_score.copy_from_slice(&cur_score);
-                            }
+                            select_better_candidate(
+                                t,
+                                &cur_score,
+                                &cand_delta,
+                                best_target,
+                                best_score,
+                                err_ctx.as_mut(),
+                            );
                             candidates.push(CandidateReport {
                                 target: model.target_names[t].clone(),
                                 feasible: true,
@@ -1069,22 +1187,14 @@ impl GreedyEngine {
                         }
                         eval_atomic_score(model, state, u, t, &mut cand_delta, &mut cur_score);
 
-                        let is_better = match *best_target {
-                            None => true,
-                            Some(bt) => match cmp_for_greedy(
-                                &cur_score,
-                                best_score,
-                                tier_floor.as_deref(),
-                            ) {
-                                Ordering::Less => true,
-                                Ordering::Greater => false,
-                                Ordering::Equal => t < bt,
-                            },
-                        };
-                        if is_better {
-                            *best_target = Some(t);
-                            best_score.copy_from_slice(&cur_score);
-                        }
+                        select_better_candidate(
+                            t,
+                            &cur_score,
+                            &cand_delta,
+                            best_target,
+                            best_score,
+                            err_ctx.as_mut(),
+                        );
                         Some(true)
                     };
 
@@ -1194,7 +1304,8 @@ impl GreedyEngine {
             && !model.splittable[first_u]
             && !used_sampling
             && !gb.hit
-            && (!has_depend || state.depend_all_ok(model));
+            && (!has_depend || state.depend_all_ok(model))
+            && err_ctx.as_ref().is_none_or(|c| !c.non_finite);
 
         SeedOutcome {
             evaluations,
@@ -1225,7 +1336,7 @@ impl GreedyEngine {
         let first_u = units[0];
         let num_tiers = model.num_tiers();
         let has_depend = !model.depend_table_sizes.is_empty();
-        let tier_floor = (unit_count == 1).then(|| compute_tier_floors(model));
+        let mut err_ctx = (unit_count == 1).then(|| SingleUnitErrCtx::new(model, state));
         let lr_penalties = last_resort_penalties(model);
         let mut gb = GreedyBudget::new(budget, start);
         let mut evaluations: u64 = 0;
@@ -1365,22 +1476,14 @@ impl GreedyEngine {
                         return Some(false);
                     }
                     eval_atomic_score(model, state, u, t, &mut cand_delta, &mut cur_score);
-                    let is_better = match *best_target {
-                        None => true,
-                        Some(bt) => match cmp_for_greedy(
-                            &cur_score,
-                            best_score,
-                            tier_floor.as_deref(),
-                        ) {
-                            Ordering::Less => true,
-                            Ordering::Greater => false,
-                            Ordering::Equal => t < bt,
-                        },
-                    };
-                    if is_better {
-                        *best_target = Some(t);
-                        best_score.copy_from_slice(&cur_score);
-                    }
+                    select_better_candidate(
+                        t,
+                        &cur_score,
+                        &cand_delta,
+                        best_target,
+                        best_score,
+                        err_ctx.as_mut(),
+                    );
                     Some(true)
                 };
 
@@ -1516,8 +1619,14 @@ impl GreedyEngine {
                 } else {
                     before_score.copy_from_slice(&state.separable_scores);
                 }
+                if let Some(ctx) = err_ctx.as_mut() {
+                    state.evaluate_dense_err_bound(model, &mut ctx.before_err);
+                }
 
                 state.unplace(model, u);
+                if let Some(ctx) = err_ctx.as_mut() {
+                    ctx.refresh_base(model, state);
+                }
 
                 let mut best_action: Option<MoveAction> = None;
                 let mut best_atomic_t: Option<usize> = None;
@@ -1569,27 +1678,23 @@ impl GreedyEngine {
                         return true;
                     }
                     eval_atomic_score(model, state, u, t, &mut cand_delta, &mut cur_score);
-                    let is_better = if let Some(tf) = tier_floor.as_deref() {
-                        if cmp_dense_lex_scale_aware(&cur_score, &before_score, tf)
-                            != Ordering::Less
-                        {
+                    let is_better = if let Some(ctx) = err_ctx.as_mut() {
+                        ctx.fill_cur_err(&cur_score, &cand_delta);
+                        if ctx.cmp_cur_vs_before(&cur_score, &before_score) != Ordering::Less {
                             return true;
                         }
                         for k in 0..num_tiers {
                             let diff = cur_score[k] - before_score[k];
-                            let tol =
-                                1e-12 * cur_score[k].abs().max(before_score[k].abs()).max(tf[k]);
+                            let tol = ctx.cur_err[k] + ctx.before_err[k];
                             move_delta[k] = if diff.abs() <= tol { 0.0 } else { diff };
                         }
                         match *best_atomic_t {
                             None => true,
-                            Some(bt) => {
-                                match cmp_dense_lex_scale_aware(&cur_score, &best_cur_score, tf) {
-                                    Ordering::Less => true,
-                                    Ordering::Greater => false,
-                                    Ordering::Equal => t < bt,
-                                }
-                            }
+                            Some(bt) => match ctx.cmp_cur_vs_best(&cur_score, &best_cur_score) {
+                                Ordering::Less => true,
+                                Ordering::Greater => false,
+                                Ordering::Equal => t < bt,
+                            },
                         }
                     } else {
                         for k in 0..num_tiers {
@@ -1613,6 +1718,9 @@ impl GreedyEngine {
                         *best_action = Some(MoveAction::Atomic(t));
                         best_delta.copy_from_slice(&move_delta);
                         best_cur_score.copy_from_slice(&cur_score);
+                        if let Some(ctx) = err_ctx.as_mut() {
+                            ctx.commit_best();
+                        }
                     }
                     true
                 };
@@ -1731,27 +1839,21 @@ impl GreedyEngine {
                             (parts, true)
                         };
                         if dep_ok {
-                            let pick_split = if let Some(tf) = tier_floor.as_deref() {
-                                if cmp_dense_lex_scale_aware(&cur_score, &before_score, tf)
+                            let pick_split = if let Some(ctx) = err_ctx.as_mut() {
+                                ctx.fill_cur_err(&cur_score, &split_delta);
+                                if ctx.cmp_cur_vs_before(&cur_score, &before_score)
                                     == Ordering::Less
                                 {
                                     for k in 0..num_tiers {
                                         let diff = cur_score[k] - before_score[k];
-                                        let tol = 1e-12
-                                            * cur_score[k]
-                                                .abs()
-                                                .max(before_score[k].abs())
-                                                .max(tf[k]);
+                                        let tol = ctx.cur_err[k] + ctx.before_err[k];
                                         move_delta[k] = if diff.abs() <= tol { 0.0 } else { diff };
                                     }
                                     match best_action {
                                         None => true,
                                         Some(_) => {
-                                            cmp_dense_lex_scale_aware(
-                                                &cur_score,
-                                                &best_cur_score,
-                                                tf,
-                                            ) == Ordering::Less
+                                            ctx.cmp_cur_vs_best(&cur_score, &best_cur_score)
+                                                == Ordering::Less
                                         }
                                     }
                                 } else {
@@ -1775,6 +1877,9 @@ impl GreedyEngine {
                                 best_action = Some(MoveAction::Split(parts));
                                 best_delta.copy_from_slice(&move_delta);
                                 best_cur_score.copy_from_slice(&cur_score);
+                                if let Some(ctx) = err_ctx.as_mut() {
+                                    ctx.commit_best();
+                                }
                             }
                         }
                     }
@@ -1919,6 +2024,7 @@ impl GreedyEngine {
         let single_unit_exhausted = if unit_count == 1
             && !model.splittable[first_u]
             && (!has_depend || state.depend_all_ok(model))
+            && err_ctx.as_ref().is_none_or(|c| !c.non_finite)
         {
             if anchored.is_empty() {
                 !used_sampling && !gb.hit

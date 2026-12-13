@@ -115,7 +115,9 @@ impl CvrpInstance {
         }
         let mut sec = Section::Header;
         let mut coords: Vec<(f64, f64)> = Vec::new();
+        let mut coords_seen: Vec<bool> = Vec::new();
         let mut demands: Vec<i32> = Vec::new();
+        let mut demands_seen: Vec<bool> = Vec::new();
         let mut depot_id: usize = 1;
         let mut depot_seen = false;
         let mut depot_closed = false;
@@ -174,7 +176,9 @@ impl CvrpInstance {
                                     ));
                                 }
                                 coords = vec![(0.0, 0.0); dimension];
+                                coords_seen = vec![false; dimension];
                                 demands = vec![0; dimension];
+                                demands_seen = vec![false; dimension];
                             }
                             "CAPACITY" => {
                                 capacity = val
@@ -221,7 +225,11 @@ impl CvrpInstance {
                     if !x.is_finite() || !y.is_finite() {
                         return Err(format!("non-finite coordinate for node {id}: ({x}, {y})"));
                     }
+                    if coords_seen[id - 1] {
+                        return Err(format!("duplicate coordinate entry for node {id}"));
+                    }
                     coords[id - 1] = (x, y);
+                    coords_seen[id - 1] = true;
                 }
                 Section::Demands => {
                     let mut parts = trimmed.split_whitespace();
@@ -241,7 +249,11 @@ impl CvrpInstance {
                     if dem < 0 {
                         return Err(format!("negative demand {dem} for node {id}"));
                     }
+                    if demands_seen[id - 1] {
+                        return Err(format!("duplicate demand entry for node {id}"));
+                    }
                     demands[id - 1] = dem;
+                    demands_seen[id - 1] = true;
                 }
                 Section::Depot => {
                     if depot_closed {
@@ -268,6 +280,18 @@ impl CvrpInstance {
         if dimension < 1 || capacity <= 0 {
             return Err(format!(
                 "invalid instance header: dimension={dimension}, capacity={capacity}"
+            ));
+        }
+        if let Some(missing_idx) = coords_seen.iter().position(|&seen| !seen) {
+            return Err(format!(
+                "missing node {} in NODE_COORD_SECTION (expected 1..={dimension})",
+                missing_idx + 1
+            ));
+        }
+        if let Some(missing_idx) = demands_seen.iter().position(|&seen| !seen) {
+            return Err(format!(
+                "missing node {} in DEMAND_SECTION (expected 1..={dimension})",
+                missing_idx + 1
             ));
         }
         if depot_id == 0 || depot_id > dimension {

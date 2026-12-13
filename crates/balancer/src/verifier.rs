@@ -271,10 +271,12 @@ pub fn verify_and_build_solution_with_splits(
     // Only report `Infeasible` when mathematically proved: either exact search exhausted the full
     // space with no feasible solution (`proved_optimal`), or at least one unit has zero statically
     // eligible targets. Heuristic failures and budgeted timeouts return `Partial`.
+    // Never certify `Optimal` if any objective tier score is non-finite.
+    let objective_finite = objective.tiers.values().all(|v| v.is_finite());
     let statically_infeasible =
         (0..model.num_units()).any(|u| model.eligible_targets_for(u).is_empty());
     let status = if violations.is_empty() && unassigned.is_empty() {
-        if proved_optimal {
+        if proved_optimal && objective_finite {
             SolveStatus::Optimal
         } else {
             SolveStatus::Feasible
