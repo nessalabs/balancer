@@ -1216,6 +1216,12 @@ impl LocalSearchEngine {
                 })
                 .collect();
             if !still_unplaced.is_empty() {
+                still_unplaced.sort_by(|&a, &b| {
+                    model.unit_priority[b]
+                        .cmp(&model.unit_priority[a])
+                        .then_with(|| model.sort_demand(b).total_cmp(&model.sort_demand(a)))
+                        .then_with(|| a.cmp(&b))
+                });
                 let mut target_units: Vec<Vec<usize>> = vec![Vec::new(); model.num_targets()];
                 for &u in &movable {
                     if let Some(t) = state.unit_to_target[u] {
@@ -1228,6 +1234,349 @@ impl LocalSearchEngine {
                     }
                     tu[new_t].push(unit);
                 };
+
+                // Multi-resource complementary shape-swap repair: when >= 2 capacity-constrained
+                // resources exist, pair targets with complementary bottlenecks (e.g. RAM-starved
+                // with spare CPU paired against CPU-starved with spare RAM) and perform 1-for-1 /
+                // 1-for-0 hard-feasible swaps that increase combined minimum normalized slack, then
+                // re-admit unassigned units in strict descending `unit_priority` order.
+                if model.unit_target_demand.is_none()
+                    && model.num_resources() >= 2
+                    && !inner_exceeded(evaluations)
+                {
+                    let nr = model.num_resources();
+                    let nt = model.num_targets();
+                    let mut eff_lim = vec![f64::INFINITY; nt * nr];
+                    let mut res_con = vec![false; nr];
+                    for c in &model.constraints {
+                        if let CompiledConstraint::Capacity {
+                            resource_idx,
+                            target_limits,
+                            scope_key: None,
+                            ..
+                        } = c
+                        {
+                            res_con[*resource_idx] = true;
+                            for (t, &lim) in target_limits.iter().enumerate() {
+                                let slot = &mut eff_lim[t * nr + *resource_idx];
+                                *slot = slot.min(lim);
+                            }
+                        }
+                    }
+                    let con_res: Vec<usize> = (0..nr).filter(|&r| res_con[r]).collect();
+                    let mut active_targets: Vec<usize> =
+                        (0..nt).filter(|&t| !model.drained[t]).collect();
+                    if con_res.len() >= 2 && active_targets.len() >= 2 {
+                        let mut inv_mean_cap = vec![1.0_f64; nr];
+                        let at_f = active_targets.len() as f64;
+                        for &r in &con_res {
+                            let sum_c: f64 = active_targets
+                                .iter()
+                                .map(|&t| {
+                                    let lim = eff_lim[t * nr + r];
+                                    if lim.is_finite() {
+                                        lim
+                                    } else {
+                                        model.target_capacity[t * nr + r]
+                                    }
+                                })
+                                .sum();
+                            let mean_c = sum_c / at_f;
+                            if mean_c > EPSILON {
+                                inv_mean_cap[r] = 1.0 / mean_c;
+                            }
+                        }
+                        let mut touched_stamp = vec![0u32; nt];
+                        let mut touched_list: Vec<usize> = Vec::with_capacity(nt);
+                        let mut stamp: u32 = 0;
+
+                        let slack_phi = |t: usize, used: &[f64]| -> (f64, usize) {
+                            let mut min_s = f64::INFINITY;
+                            let mut min_r = con_res[0];
+                            for &r in &con_res {
+                                let lim = eff_lim[t * nr + r];
+                                if !lim.is_finite() {
+                                    continue;
+                                }
+                                let s = (lim - used[t * nr + r]).max(0.0) * inv_mean_cap[r];
+                                if s < min_s {
+                                    min_s = s;
+                                    min_r = r;
+                                }
+                            }
+                            if !min_s.is_finite() {
+                                min_s = 0.0;
+                            }
+                            (min_s * (1.0 + 0.05 * min_s), min_r)
+                        };
+
+                        let num_pairs_res = con_res.len() * (con_res.len() - 1) / 2;
+                        for round in 0..16usize {
+                            if still_unplaced.is_empty() || inner_exceeded(evaluations) {
+                                break;
+                            }
+                            if round % 2 == 0 {
+                                active_targets.sort_unstable_by(|&a, &b| {
+                                    let (pa, ra) = slack_phi(a, &state.target_used);
+                                    let (pb, rb) = slack_phi(b, &state.target_used);
+                                    ra.cmp(&rb).then_with(|| pa.total_cmp(&pb))
+                                });
+                            } else {
+                                let pair_idx = (round / 2) % num_pairs_res.max(1);
+                                let mut ra = con_res[0];
+                                let mut rb = con_res[1];
+                                let mut idx_p = 0usize;
+                                'find_pair: for i in 0..con_res.len() {
+                                    for j in (i + 1)..con_res.len() {
+                                        if idx_p == pair_idx {
+                                            ra = con_res[i];
+                                            rb = con_res[j];
+                                            break 'find_pair;
+                                        }
+                                        idx_p += 1;
+                                    }
+                                }
+                                active_targets.sort_unstable_by(|&a, &b| {
+                                    let da = (eff_lim[a * nr + ra] - state.target_used[a * nr + ra])
+                                        .max(0.0)
+                                        * inv_mean_cap[ra]
+                                        - (eff_lim[a * nr + rb] - state.target_used[a * nr + rb])
+                                            .max(0.0)
+                                            * inv_mean_cap[rb];
+                                    let db = (eff_lim[b * nr + ra] - state.target_used[b * nr + ra])
+                                        .max(0.0)
+                                        * inv_mean_cap[ra]
+                                        - (eff_lim[b * nr + rb] - state.target_used[b * nr + rb])
+                                            .max(0.0)
+                                            * inv_mean_cap[rb];
+                                    da.total_cmp(&db)
+                                });
+                            }
+
+                            stamp = stamp.wrapping_add(1);
+                            if stamp == 0 {
+                                touched_stamp.fill(0);
+                                stamp = 1;
+                            }
+                            touched_list.clear();
+                            let mut swaps_this_round = 0usize;
+                            let m_act = active_targets.len();
+
+                            for p in 0..(m_act / 2) {
+                                if inner_exceeded(evaluations) {
+                                    break;
+                                }
+                                let t1 = active_targets[p];
+                                let t2 = active_targets[m_act - 1 - p];
+                                if t1 == t2 {
+                                    continue;
+                                }
+                                let (phi1, _) = slack_phi(t1, &state.target_used);
+                                let (phi2, _) = slack_phi(t2, &state.target_used);
+                                let mut best_phi = phi1 + phi2 + 1e-9;
+                                let mut best_cand: Option<(Option<usize>, Option<usize>)> = None;
+
+                                let n1 = target_units[t1].len().min(32);
+                                let n2 = target_units[t2].len().min(32);
+                                let off1 = if target_units[t1].len() > n1 {
+                                    (round * 13 + p) % target_units[t1].len()
+                                } else {
+                                    0
+                                };
+                                let off2 = if target_units[t2].len() > n2 {
+                                    (round * 17 + p) % target_units[t2].len()
+                                } else {
+                                    0
+                                };
+
+                                for i1 in 0..=n1 {
+                                    let opt_a = if i1 < n1 {
+                                        let u = target_units[t1][(off1 + i1) % target_units[t1].len()];
+                                        if !model.is_statically_eligible(u, t2) {
+                                            continue;
+                                        }
+                                        Some(u)
+                                    } else {
+                                        None
+                                    };
+                                    for i2 in 0..=n2 {
+                                        if i1 == n1 && i2 == n2 {
+                                            continue;
+                                        }
+                                        let opt_b = if i2 < n2 {
+                                            let v = target_units[t2]
+                                                [(off2 + i2) % target_units[t2].len()];
+                                            if !model.is_statically_eligible(v, t1) {
+                                                continue;
+                                            }
+                                            Some(v)
+                                        } else {
+                                            None
+                                        };
+                                        let mut min1 = f64::INFINITY;
+                                        let mut min2 = f64::INFINITY;
+                                        let mut fits_arith = true;
+                                        for &r in &con_res {
+                                            let l1 = eff_lim[t1 * nr + r];
+                                            let l2 = eff_lim[t2 * nr + r];
+                                            let da = opt_a.map_or(0.0, |u| model.unit_demand[u * nr + r]);
+                                            let db = opt_b.map_or(0.0, |v| model.unit_demand[v * nr + r]);
+                                            let f1 = l1 - (state.target_used[t1 * nr + r] - da + db);
+                                            let f2 = l2 - (state.target_used[t2 * nr + r] - db + da);
+                                            if f1 < -EPSILON || f2 < -EPSILON {
+                                                fits_arith = false;
+                                                break;
+                                            }
+                                            if l1.is_finite() {
+                                                min1 = min1.min(f1.max(0.0) * inv_mean_cap[r]);
+                                            }
+                                            if l2.is_finite() {
+                                                min2 = min2.min(f2.max(0.0) * inv_mean_cap[r]);
+                                            }
+                                        }
+                                        if !fits_arith {
+                                            continue;
+                                        }
+                                        let np1 = if min1.is_finite() {
+                                            min1 * (1.0 + 0.05 * min1)
+                                        } else {
+                                            0.0
+                                        };
+                                        let np2 = if min2.is_finite() {
+                                            min2 * (1.0 + 0.05 * min2)
+                                        } else {
+                                            0.0
+                                        };
+                                        if np1 + np2 > best_phi {
+                                            best_phi = np1 + np2;
+                                            best_cand = Some((opt_a, opt_b));
+                                        }
+                                    }
+                                }
+
+                                if let Some((opt_a, opt_b)) = best_cand {
+                                    evaluations += 1;
+                                    let leave_ok = opt_a
+                                        .is_none_or(|a| state.can_leave_scope(model, a, t1, t2))
+                                        && opt_b
+                                            .is_none_or(|b| state.can_leave_scope(model, b, t2, t1));
+                                    if leave_ok {
+                                        if let Some(a) = opt_a {
+                                            state.unplace(model, a);
+                                        }
+                                        if let Some(b) = opt_b {
+                                            state.unplace(model, b);
+                                        }
+                                        let mut ok = true;
+                                        if let Some(a) = opt_a {
+                                            if state.fast_can_place(model, a, t2) {
+                                                state.place(model, a, t2);
+                                            } else {
+                                                ok = false;
+                                            }
+                                        }
+                                        if ok && let Some(b) = opt_b {
+                                            if state.fast_can_place(model, b, t1) {
+                                                state.place(model, b, t1);
+                                            } else {
+                                                ok = false;
+                                                if let Some(a) = opt_a {
+                                                    state.unplace(model, a);
+                                                }
+                                            }
+                                        }
+                                        if ok
+                                            && !model.depend_table_sizes.is_empty()
+                                            && !state.depend_all_ok(model)
+                                        {
+                                            ok = false;
+                                            if let Some(a) = opt_a {
+                                                state.unplace(model, a);
+                                            }
+                                            if let Some(b) = opt_b {
+                                                state.unplace(model, b);
+                                            }
+                                        }
+                                        if ok {
+                                            if let Some(a) = opt_a {
+                                                move_in_index(&mut target_units, a, t1, t2);
+                                            }
+                                            if let Some(b) = opt_b {
+                                                move_in_index(&mut target_units, b, t2, t1);
+                                            }
+                                            swaps_this_round += 1;
+                                            for t_mark in [t1, t2] {
+                                                if touched_stamp[t_mark] != stamp {
+                                                    touched_stamp[t_mark] = stamp;
+                                                    touched_list.push(t_mark);
+                                                }
+                                            }
+                                        } else {
+                                            if let Some(a) = opt_a {
+                                                state.place(model, a, t1);
+                                            }
+                                            if let Some(b) = opt_b {
+                                                state.place(model, b, t2);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Re-admit unassigned units (strict descending priority) onto targets
+                            // that just gained headroom.
+                            let mut admitted_this_round = 0usize;
+                            if !touched_list.is_empty() {
+                                let mut next_unplaced = Vec::with_capacity(still_unplaced.len());
+                                for &u in &still_unplaced {
+                                    if inner_exceeded(evaluations) {
+                                        next_unplaced.push(u);
+                                        continue;
+                                    }
+                                    let mut placed = false;
+                                    for &t in &touched_list {
+                                        if !model.is_statically_eligible(u, t) {
+                                            continue;
+                                        }
+                                        let mut fits_cap = true;
+                                        for &r in &con_res {
+                                            if state.target_used[t * nr + r]
+                                                + model.unit_demand[u * nr + r]
+                                                > eff_lim[t * nr + r] + EPSILON
+                                            {
+                                                fits_cap = false;
+                                                break;
+                                            }
+                                        }
+                                        if !fits_cap {
+                                            continue;
+                                        }
+                                        evaluations += 1;
+                                        if state.fast_can_place(model, u, t) {
+                                            state.place(model, u, t);
+                                            if model.depend_table_sizes.is_empty()
+                                                || state.depend_all_ok(model)
+                                            {
+                                                target_units[t].push(u);
+                                                placed = true;
+                                                admitted_this_round += 1;
+                                                break;
+                                            }
+                                            state.unplace(model, u);
+                                        }
+                                    }
+                                    if !placed {
+                                        next_unplaced.push(u);
+                                    }
+                                }
+                                still_unplaced = next_unplaced;
+                            }
+                            if swaps_this_round == 0 && admitted_this_round == 0 {
+                                break;
+                            }
+                        }
+                    }
+                }
 
                 let mut changed = true;
                 while changed && !still_unplaced.is_empty() && !time_exceeded(evaluations) {
@@ -7235,6 +7584,48 @@ mod tests {
             assert!(verify_independent(&prob, &sol.assignments).is_empty());
             assert_eq!(sol.assignments.len(), 2);
         }
+    }
+
+    #[test]
+    fn phase_a1_shape_swap_repairs_2d_stranded_fleet() {
+        // Construct a 2D-stranded initial state:
+        // t0 (comp-heavy: 10 cpu, 4 ram) holds m0 (1 cpu, 4 ram) -> 0 ram left, 9 cpu idle.
+        // t1 (mem-heavy:  4 cpu, 10 ram) holds c0 (4 cpu, 1 ram) -> 0 cpu left, 9 ram idle.
+        // Pending units p_comp (4 cpu, 1 ram) and p_mem (1 cpu, 4 ram) cannot fit directly,
+        // nor via 1-hop move, until m0 and c0 swap between t0 and t1.
+        let prob = Problem::builder()
+            .mode(SolveMode::Rebalance)
+            .capacity_limit("cpu", 1.0)
+            .capacity_limit("ram", 1.0)
+            .target("t0")
+            .capacity([("cpu", 10.0), ("ram", 4.0)])
+            .done()
+            .target("t1")
+            .capacity([("cpu", 4.0), ("ram", 10.0)])
+            .done()
+            .unit("m0")
+            .assigned("t0")
+            .demand([("cpu", 1.0), ("ram", 4.0)])
+            .done()
+            .unit("c0")
+            .assigned("t1")
+            .demand([("cpu", 4.0), ("ram", 1.0)])
+            .done()
+            .unit("p_comp")
+            .demand([("cpu", 4.0), ("ram", 1.0)])
+            .priority(10)
+            .done()
+            .unit("p_mem")
+            .demand([("cpu", 1.0), ("ram", 4.0)])
+            .priority(5)
+            .done()
+            .build();
+        let sol = LocalSearchEngine
+            .solve(&prob, Budget::millis(500).with_explanations(false))
+            .expect("solve");
+        assert_eq!(sol.status, SolveStatus::Feasible);
+        assert_eq!(sol.assignments.len(), 4);
+        assert!(crate::verify_independent(&prob, &sol.assignments).is_empty());
     }
 }
 

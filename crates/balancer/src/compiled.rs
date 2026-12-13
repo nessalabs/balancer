@@ -1109,30 +1109,56 @@ impl CompiledModel {
                 }
             };
 
+        // Normalize `unit_sort_demand` by fleet mean target capacity per resource so unit ordering
+        // is scale-invariant across heterogeneous units (e.g. CPU cores vs RAM GB/MB) and places
+        // dominant-resource-heavy units before smaller balanced units (DRF / Tetris principle).
+        let mut res_inv_mean_cap = vec![1.0_f64; num_resources];
+        if num_targets > 0 {
+            let nt_f = num_targets as f64;
+            for r in 0..num_resources {
+                let total_cap: f64 = (0..num_targets)
+                    .map(|t| target_capacity[t * num_resources + r])
+                    .sum();
+                let mean_cap = total_cap / nt_f;
+                if mean_cap > EPSILON {
+                    res_inv_mean_cap[r] = 1.0 / mean_cap;
+                }
+            }
+        }
+
         let mut unit_sort_demand = vec![0.0; num_units];
         let mut unit_peak_demand = vec![0.0; num_units];
         for u_idx in 0..num_units {
             if let Some(ref utd) = unit_target_demand {
-                let mut sum = 0.0;
+                let mut sum_norm = 0.0;
+                let mut max_norm = 0.0_f64;
                 let mut peak = 0.0_f64;
-                for t_idx in 0..num_targets {
-                    for r in 0..num_resources {
+                let inv_nt = 1.0 / (num_targets.max(1) as f64);
+                for r in 0..num_resources {
+                    let mut r_sum = 0.0;
+                    for t_idx in 0..num_targets {
                         let d = utd[(u_idx * num_targets + t_idx) * num_resources + r];
-                        sum += d;
+                        r_sum += d;
                         peak = peak.max(d);
                     }
+                    let norm = (r_sum * inv_nt) * res_inv_mean_cap[r];
+                    sum_norm += norm;
+                    max_norm = max_norm.max(norm);
                 }
-                unit_sort_demand[u_idx] = sum / (num_targets.max(1) as f64);
+                unit_sort_demand[u_idx] = max_norm + 0.01 * sum_norm;
                 unit_peak_demand[u_idx] = peak;
             } else {
-                let mut sum = 0.0;
+                let mut sum_norm = 0.0;
+                let mut max_norm = 0.0_f64;
                 let mut peak = 0.0_f64;
                 for r in 0..num_resources {
                     let d = unit_demand[u_idx * num_resources + r];
-                    sum += d;
+                    let norm = d * res_inv_mean_cap[r];
+                    sum_norm += norm;
+                    max_norm = max_norm.max(norm);
                     peak = peak.max(d);
                 }
-                unit_sort_demand[u_idx] = sum;
+                unit_sort_demand[u_idx] = max_norm + 0.01 * sum_norm;
                 unit_peak_demand[u_idx] = peak;
             }
         }
@@ -8877,6 +8903,42 @@ mod tests {
         // Unplacing big0 must prune its zero-count key from spread_target_sparse.
         state.unplace(&model, big0);
         assert!(state.spread_target_sparse[0].is_empty());
+    }
+
+    #[test]
+    fn sort_demand_is_scale_invariant_across_resource_units() {
+        let p_gb = Problem::builder()
+            .target("n0")
+            .capacity([("cpu", 10.0), ("ram", 100.0)])
+            .done()
+            .unit("cpu_heavy")
+            .demand([("cpu", 8.0), ("ram", 10.0)])
+            .done()
+            .unit("ram_heavy")
+            .demand([("cpu", 1.0), ("ram", 50.0)])
+            .done()
+            .build();
+        let p_mb = Problem::builder()
+            .target("n0")
+            .capacity([("cpu", 10.0), ("ram", 100_000.0)])
+            .done()
+            .unit("cpu_heavy")
+            .demand([("cpu", 8.0), ("ram", 10_000.0)])
+            .done()
+            .unit("ram_heavy")
+            .demand([("cpu", 1.0), ("ram", 50_000.0)])
+            .done()
+            .build();
+        let m_gb = CompiledModel::compile(p_gb).expect("compile gb");
+        let m_mb = CompiledModel::compile(p_mb).expect("compile mb");
+        let c_gb = m_gb.sort_demand(m_gb.unit_index["cpu_heavy"]);
+        let r_gb = m_gb.sort_demand(m_gb.unit_index["ram_heavy"]);
+        let c_mb = m_mb.sort_demand(m_mb.unit_index["cpu_heavy"]);
+        let r_mb = m_mb.sort_demand(m_mb.unit_index["ram_heavy"]);
+        // Dominant share of cpu_heavy is 0.8 vs ram_heavy 0.5 regardless of GB vs MB scale.
+        assert!(c_gb > r_gb, "cpu_heavy ({c_gb}) should outrank ram_heavy ({r_gb})");
+        assert!((c_gb - c_mb).abs() < 1e-12);
+        assert!((r_gb - r_mb).abs() < 1e-12);
     }
 }
 
