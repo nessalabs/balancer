@@ -945,7 +945,7 @@ impl Solver for PopEngine {
         let mut unit_stayed_on_init = vec![false; model.num_units()];
         let mut unassigned_groups: BTreeMap<(i32, usize), Vec<usize>> = BTreeMap::new();
         let no_churn = model.churn_constraints.is_empty();
-        for u_idx in 0..model.num_units() {
+        for (u_idx, stayed) in unit_stayed_on_init.iter_mut().enumerate() {
             if let Some(t_idx) = model.initial_assignment[u_idx] {
                 let eg = model.unit_elig_group[u_idx];
                 let init_shard = target_to_shard[t_idx];
@@ -961,7 +961,7 @@ impl Solver for PopEngine {
                         .push(u_idx);
                 } else {
                     shard_units[init_shard].push(u_idx);
-                    unit_stayed_on_init[u_idx] = true;
+                    *stayed = true;
                 }
             } else {
                 unassigned_groups

@@ -219,12 +219,12 @@ impl SingleUnitErrCtx {
         if !cur_score.iter().all(|v| v.is_finite()) {
             self.non_finite = true;
         }
-        for k in 0..self.cur_err.len() {
+        for (k, error) in self.cur_err.iter_mut().enumerate() {
             if self.tier_single_exact[k] && self.base_err[k] == 0.0 {
-                self.cur_err[k] = 0.0;
+                *error = 0.0;
             } else {
                 let d = cand_delta.get(k).copied().unwrap_or(0.0).abs();
-                self.cur_err[k] = self.base_err[k] + 4.0 * f64::EPSILON * cur_score[k].abs().max(d);
+                *error = self.base_err[k] + 4.0 * f64::EPSILON * cur_score[k].abs().max(d);
             }
         }
     }
@@ -326,11 +326,11 @@ fn is_last_resort_overloaded(model: &CompiledModel, units: &[usize]) -> bool {
     let nr = model.num_resources();
     let mut primary_targets = Vec::new();
     let mut has_spillover = false;
-    for t in 0..nt {
+    for (t, &penalty) in lr_pen[..nt].iter().enumerate() {
         if model.drained[t] {
             continue;
         }
-        if lr_pen[t] > EPSILON {
+        if penalty > EPSILON {
             has_spillover = true;
         } else {
             primary_targets.push(t);

@@ -4405,8 +4405,8 @@ fn try_assign_open_set(
             }
             let mut residual_open_cap = 0.0_f64;
             let mut all_finite = true;
-            for t in 0..m {
-                if open_mask[t] && !model.drained[t] {
+            for (t, &open) in open_mask[..m].iter().enumerate() {
+                if open && !model.drained[t] {
                     let slot = t * nr + r;
                     let lim = eff_lim[slot];
                     if !lim.is_finite() {
@@ -4687,8 +4687,8 @@ fn run_dual_field_multistart(
         }
     }
     let mut non_movable_used = vec![0.0_f64; m * nr];
-    for u in 0..model.num_units() {
-        if is_movable[u] {
+    for (u, &movable) in is_movable[..model.num_units()].iter().enumerate() {
+        if movable {
             continue;
         }
         if let Some(t) = state.unit_to_target[u] {
@@ -4745,8 +4745,8 @@ fn run_dual_field_multistart(
                         return true;
                     }
                     let mut cap_sum = 0.0_f64;
-                    for i in 0..m {
-                        if mask[i] && !model.drained[i] {
+                    for (i, &open) in mask[..m].iter().enumerate() {
+                        if open && !model.drained[i] {
                             let slot = i * nr + r;
                             if !eff_lim[slot].is_finite() {
                                 return true;
@@ -4839,11 +4839,11 @@ fn polish_open_targets(
     for _round in 0..4 {
         let mut improved = false;
         // 1-move across currently open targets.
-        for u in 0..model.num_units() {
+        for (u, &movable) in is_movable[..model.num_units()].iter().enumerate() {
             if time_exceeded(*evaluations) {
                 break;
             }
-            if !is_movable[u] {
+            if !movable {
                 continue;
             }
             let Some(cur_t) = state.unit_to_target[u] else {
@@ -4889,8 +4889,8 @@ fn polish_open_targets(
             && open_list.len() <= 40
         {
             let mut by_target: Vec<Vec<usize>> = vec![Vec::new(); m];
-            for u in 0..model.num_units() {
-                if is_movable[u]
+            for (u, &movable) in is_movable[..model.num_units()].iter().enumerate() {
+                if movable
                     && let Some(t) = state.unit_to_target[u]
                 {
                     by_target[t].push(u);
@@ -4908,11 +4908,11 @@ fn polish_open_targets(
                         )
                 });
             let mut top_t: Vec<(f64, usize)> = Vec::with_capacity(open_list.len());
-            'u1_loop: for u1 in 0..model.num_units() {
+            'u1_loop: for (u1, &movable) in is_movable[..model.num_units()].iter().enumerate() {
                 if time_exceeded(*evaluations) {
                     break;
                 }
-                if !is_movable[u1] {
+                if !movable {
                     continue;
                 }
                 let Some(t1) = state.unit_to_target[u1] else {
@@ -5005,11 +5005,11 @@ fn pull_units_into_target(
     time_exceeded: &impl Fn(u64) -> bool,
 ) -> Vec<(usize, usize)> {
     let mut cands: Vec<(f64, usize, usize)> = Vec::new();
-    for u in 0..model.num_units() {
+    for (u, &movable) in is_movable[..model.num_units()].iter().enumerate() {
         if time_exceeded(*evaluations) {
             return Vec::new();
         }
-        if !is_movable[u] {
+        if !movable {
             continue;
         }
         let Some(cur_t) = state.unit_to_target[u] else {
@@ -5070,14 +5070,14 @@ fn fixed_cost_vnd_pass(
     let m = model.num_targets();
     let mut open_targets = Vec::new();
     let mut closed_targets = Vec::new();
-    for t in 0..m {
+    for (t, units) in target_units[..m].iter().enumerate() {
         if model.drained[t] {
             continue;
         }
         if state.target_unit_count[t] > 0 {
             // Only targets whose every unit is an atomic movable unit in `target_units[t]` can
             // actually be closed (excludes targets holding pinned, non-movable, or split units).
-            if state.target_unit_count[t] == target_units[t].len() {
+            if state.target_unit_count[t] == units.len() {
                 open_targets.push(t);
             }
         } else {
@@ -5109,9 +5109,9 @@ fn fixed_cost_vnd_pass(
             return (false, false);
         }
         allowed.fill(false);
-        for t in 0..m {
+        for (t, allow) in allowed.iter_mut().enumerate() {
             if t != t_close && !model.drained[t] && state.target_unit_count[t] > 0 {
-                allowed[t] = true;
+                *allow = true;
             }
         }
         unit_buf.clear();
@@ -5253,11 +5253,11 @@ fn fixed_cost_vnd_pass(
                 }
                 let t_open = closed_targets[(closed_start + ci) % closed_targets.len()];
                 allowed.fill(false);
-                for t in 0..m {
+                for (t, allow) in allowed.iter_mut().enumerate() {
                     if t == t_open
                         || (t != t_close && !model.drained[t] && state.target_unit_count[t] > 0)
                     {
-                        allowed[t] = true;
+                        *allow = true;
                     }
                 }
                 for &u in &unit_buf {
@@ -5340,9 +5340,9 @@ fn fixed_cost_vnd_pass(
                     break;
                 }
                 allowed.fill(false);
-                for t in 0..m {
+                for (t, allow) in allowed.iter_mut().enumerate() {
                     if !model.drained[t] && state.target_unit_count[t] > 0 {
-                        allowed[t] = true;
+                        *allow = true;
                     }
                 }
 
@@ -5455,12 +5455,12 @@ fn fixed_cost_vnd_pass(
                     .unwrap_or(Ordering::Equal)
             });
             allowed.fill(false);
-            for t in 0..m {
+            for (t, allow) in allowed.iter_mut().enumerate() {
                 if t == t_open1
                     || t == t_open2
                     || (t != t_close && !model.drained[t] && state.target_unit_count[t] > 0)
                 {
-                    allowed[t] = true;
+                    *allow = true;
                 }
             }
             for &u in &unit_buf {

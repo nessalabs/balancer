@@ -2602,10 +2602,10 @@ fn init_power_diagram_clusters(
     let first = 1 + rng.gen_range(m);
     cent.push(inst.coords[first]);
     let mut min_d2 = vec![f64::INFINITY; n];
-    for u in 1..n {
+    for (u, distance) in min_d2.iter_mut().enumerate().skip(1) {
         let dx = inst.coords[u].0 - cent[0].0;
         let dy = inst.coords[u].1 - cent[0].1;
-        min_d2[u] = dx * dx + dy * dy;
+        *distance = dx * dx + dy * dy;
     }
     for _ in 1..k_target {
         let sum_d2: f64 = min_d2[1..n].iter().sum();
@@ -2714,8 +2714,7 @@ fn init_power_diagram_clusters(
         if t < 25 && t % 5 == 4 {
             sx.fill(0.0);
             sy.fill(0.0);
-            for u in 1..n {
-                let r = assign[u];
+            for (u, &r) in assign.iter().enumerate().skip(1) {
                 let w = inst.demands[u] as f64;
                 sx[r] += w * inst.coords[u].0;
                 sy[r] += w * inst.coords[u].1;
@@ -3254,10 +3253,10 @@ fn init_stratified_dc_lap(
     let first = 1 + rng.gen_range(m);
     cent.push(inst.coords[first]);
     let mut min_d2 = vec![f64::INFINITY; n];
-    for u in 1..n {
+    for (u, distance) in min_d2.iter_mut().enumerate().skip(1) {
         let dx = inst.coords[u].0 - cent[0].0;
         let dy = inst.coords[u].1 - cent[0].1;
-        min_d2[u] = dx * dx + dy * dy;
+        *distance = dx * dx + dy * dy;
     }
     for _ in 1..k_target {
         let sum_d2: f64 = min_d2[1..n].iter().sum();

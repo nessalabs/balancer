@@ -6249,8 +6249,8 @@ impl AssignmentState {
                     penalty,
                     ..
                 } => {
-                    for u in 0..nu {
-                        if unit_exempt[u] {
+                    for (u, &exempt) in unit_exempt[..nu].iter().enumerate() {
+                        if exempt {
                             continue;
                         }
                         if let Some(t) = self.unit_to_target[u] {
@@ -6277,8 +6277,7 @@ impl AssignmentState {
                     if key_ranks.is_none() {
                         has_inexact_op = true;
                     }
-                    for u in 0..nu {
-                        let kid = unit_key_id[u];
+                    for (u, &kid) in unit_key_id[..nu].iter().enumerate() {
                         let eval_base = |t: usize| -> f64 {
                             if let Some(ranks) = key_ranks {
                                 ranks[kid][t] as f64

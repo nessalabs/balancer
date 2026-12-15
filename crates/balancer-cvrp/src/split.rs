@@ -52,8 +52,7 @@ impl SplitWorkspace {
             let mut load: i64 = 0;
             let mut dist_acc: i64 = 0;
             let mut prev_node = 0usize;
-            for j in i..n {
-                let u = tour[j];
+            for (j, &u) in tour.iter().enumerate().skip(i) {
                 load += inst.demands[u] as i64;
                 if j > i && load > max_load {
                     break;

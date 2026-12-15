@@ -179,8 +179,8 @@ pub(crate) fn compute_dual_field(
     // Subtract non-movable placed units from residual capacity and track targets already opened
     // by pinned/non-movable units (their fixed cost is already sunk).
     let mut target_has_non_movable = vec![false; num_t];
-    for u in 0..model.num_units() {
-        if is_movable[u] {
+    for (u, &movable) in is_movable[..model.num_units()].iter().enumerate() {
+        if movable {
             continue;
         }
         if let Some(t) = state.unit_to_target[u] {
